@@ -498,6 +498,25 @@ impl Scope {
         }
     }
 
+    /// `steps.<loop>.counts`, or one field of it, for a loop that ran.
+    pub(crate) fn is_loop_counts(&self, path: &[String]) -> bool {
+        let [root, id, counts, field @ ..] = path else {
+            return false;
+        };
+        if root != "steps" || counts != "counts" || field.len() > 1 {
+            return false;
+        }
+        let Some(rec) = self.frames.iter().rev().find_map(|f| f.steps.get(id)) else {
+            return false;
+        };
+        rec.kind == StepKind::Each
+            && rec.counts.as_ref().is_some_and(|c| {
+                field.first().is_none_or(|f| {
+                    serde_json::to_value(c).is_ok_and(|v| v.get(f.as_str()).is_some())
+                })
+            })
+    }
+
     pub(crate) fn value_is_partial_failure(&self, raw: &Value) -> bool {
         match raw {
             Value::String(s) => ritual::template_refs(s)
@@ -1247,7 +1266,12 @@ impl Run {
                 // counts but not what a nested loop or a child ritual
                 // recorded, so when this ritual could have one at any depth,
                 // every restored step is behind it.
-                if !scope.frames[0].steps.is_empty() && may_have_continue_loop(&steps) {
+                // Cleanup steps are checkpointed and restored like any other.
+                let cleanup_may_have_one = plan::compile(&self.def.finally)
+                    .is_ok_and(|f| may_have_continue_loop(&f));
+                if !scope.frames[0].steps.is_empty()
+                    && (may_have_continue_loop(&steps) || cleanup_may_have_one)
+                {
                     let restored: Vec<String> = scope.frames[0].steps.keys().cloned().collect();
                     scope.frames[0].partial_failure_steps.extend(restored);
                     scope.frames[0].partial_failure_sticky = true;
@@ -1265,6 +1289,7 @@ impl Run {
             || scope.frames[0].partial_failure_sticky
             || self.partial_failure_control
             || !self.input_partial_failure.is_empty();
+        let body_ran = ran.is_ok();
         let fin = self.finish_main(ran, &scope);
         let ret_raw = Value::Object(
             self.def
@@ -1276,10 +1301,17 @@ impl Run {
         // A return that reads a partial failure and can be refused (by the
         // output schema, or as text that must render) is a gate like an
         // assertion: a caller that goes on does so because it passed.
+        // Only a loop's own counts, returned whole, cannot be refused.
         if scope.value_is_partial_failure(&ret_raw)
-            && (self.def.output_schema.is_some() || interpolates_a_partial_failure(&ret_raw, &scope))
+            && (self.def.output_schema.is_some() || return_can_be_refused(&ret_raw, &scope))
         {
             self.body_partial_failure_sticky = true;
+            // And when it was refused, the body failed on it: cleanup is
+            // behind it.
+            if body_ran && fin.outcome == Outcome::Failed {
+                self.mark_partial_failure_work();
+                scope.frames[0].partial_failure_sticky = true;
+            }
         }
         self.output_model_tainted = scope.is_control_tainted()
             || scope.value_is_model_tainted(&ret_raw)
@@ -3895,19 +3927,23 @@ struct Recovered {
     partial_failure: bool,
 }
 
-/// Whether a template somewhere in `raw` puts a partial-failure value into
-/// text. Unlike a lone `${reference}`, that can fail on the value's type.
-fn interpolates_a_partial_failure(raw: &Value, scope: &Scope) -> bool {
+/// Whether rendering `raw` can fail on a value that depends on a partial
+/// failure. Everything can (a field or an index that is not there, a value
+/// that will not go into text) except a lone reference to a loop's own
+/// `counts`, or one of its fields: every loop has all of them.
+fn return_can_be_refused(raw: &Value, scope: &Scope) -> bool {
     match raw {
         Value::String(s) => {
+            let Ok(refs) = ritual::template_refs(s) else {
+                return true;
+            };
             let t = s.trim();
-            let lone = t.starts_with("${") && t.ends_with('}') && t.matches("${").count() == 1;
-            !lone
-                && ritual::template_refs(s)
-                    .is_ok_and(|refs| refs.iter().any(|p| scope.path_is_partial_failure(p)))
+            let lone = refs.len() == 1 && t.starts_with("${") && t.ends_with('}');
+            refs.iter()
+                .any(|p| scope.path_is_partial_failure(p) && !(lone && scope.is_loop_counts(p)))
         }
-        Value::Array(a) => a.iter().any(|v| interpolates_a_partial_failure(v, scope)),
-        Value::Object(m) => m.values().any(|v| interpolates_a_partial_failure(v, scope)),
+        Value::Array(a) => a.iter().any(|v| return_can_be_refused(v, scope)),
+        Value::Object(m) => m.values().any(|v| return_can_be_refused(v, scope)),
         _ => false,
     }
 }

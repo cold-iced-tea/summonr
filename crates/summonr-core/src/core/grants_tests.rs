@@ -4754,6 +4754,180 @@ fn a_childs_schema_on_a_partial_failure_reaches_its_caller() {
     assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{run}");
 }
 
+fn child_and_writing_parent(home: &Home, root: &str, name: &str, child_extra: Value) {
+    let child = format!("{name}-child");
+    let mut def = json!({
+        "ritual": child,
+        "inputs": {"rows": {"type": "list"}},
+        "steps": [inner_continue_loop("inputs.rows")],
+    });
+    for (k, v) in child_extra.as_object().unwrap() {
+        def[k] = v.clone();
+    }
+    home.inscribe_def(def, false);
+    home.inscribe_def(json!({
+        "ritual": name,
+        "inputs": {"rows": {"type": "list"}, "out": {"type": "string"}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "steps": [
+            {"id": "sub", "ritual": child, "version": 1, "arguments": {"rows": "${inputs.rows}"}},
+            literal_write(root),
+        ],
+    }), false);
+    grant_never(home, name, root);
+}
+
+/// A lone reference can be refused too, on a field or an index that is
+/// not there: a child that returns one read from a partial result got
+/// through because of what was lost. Only the loop's counts cannot fail.
+#[test]
+fn a_childs_lone_reference_return_reaches_its_caller_unless_it_is_counts() {
+    let home = Home::new("");
+    let dir = home.root.join("pf-child-lone");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    // `values.0.a.key` exists only because the first item, which has no
+    // `key`, failed and dropped out.
+    child_and_writing_parent(&home, root, "pf-lone", json!({
+        "return": {"key": "${steps.inner.values.0.a.key}", "failed": "${steps.inner.counts.failed}"},
+    }));
+    let run = home.run(json!({"target": "pf-lone", "args": {"rows": [{"b": 1}, {"a": {"key": "v"}}], "out": "lone.txt"}}));
+    assert!(!dir.join("lone.txt").exists(), "the caller wrote unheld: {run}");
+    assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{run}");
+
+    // Counts alone say what happened and gate nothing: the caller's
+    // unrelated write is not held.
+    child_and_writing_parent(&home, root, "pf-counts", json!({
+        "return": {"invalid": "${steps.inner.counts.invalid}", "failed": "${steps.inner.counts.failed}"},
+    }));
+    let run = home.run(json!({"target": "pf-counts", "args": {"rows": [{"b": 1}, {"a": 2}], "out": "counts.txt"}}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    assert_eq!(std::fs::read_to_string(dir.join("counts.txt")).unwrap(), "literal");
+}
+
+/// A return refused because of a partial failure fails the body on it:
+/// cleanup is behind it.
+#[test]
+fn cleanup_after_a_return_refused_on_a_partial_failure_holds_its_write() {
+    let home = Home::new("");
+    let dir = home.root.join("pf-return-refused");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    partial_failure_ritual(&home, "pf-return-refused", root, json!([]), json!({
+        "return": {"invalid": "${steps.scan.counts.invalid}", "failed": "${steps.scan.counts.failed}"},
+        "output_schema": {"type": "object", "properties": {"invalid": {"type": "integer", "maximum": 0}}},
+        "finally": [literal_write(root)],
+    }));
+    let run = home.run(json!({"target": "pf-return-refused", "args": {"rows": [{"a": 1}], "out": "clean.txt"}}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    assert_eq!(std::fs::read_to_string(dir.join("clean.txt")).unwrap(), "literal");
+    let run = home.run(json!({"target": "pf-return-refused", "args": {"rows": [{"a": 1}, {"b": 2}], "out": "refused.txt"}}));
+    assert_ne!(run["outcome"], "returned", "{run}");
+    assert!(!dir.join("refused.txt").exists(), "cleanup wrote unheld: {run}");
+    assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{run}");
+}
+
+/// A continue-loop that exists only in cleanup is restored on revive like
+/// any other: what follows it is behind what it may have lost.
+#[test]
+fn revive_marks_a_continue_loop_that_is_only_in_cleanup() {
+    let home = Home::new("");
+    let dir = home.root.join("pf-revive-finally");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(json!({
+        "ritual": "pf-revive-finally",
+        "model": "mock/keyword",
+        "inputs": {"rows": {"type": "list"}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "mana": {"requests": 1, "time": "10s"},
+        "steps": [{"id": "ask", "model": {"prompt": "one"}}],
+        "finally": [
+            inner_continue_loop("inputs.rows"),
+            {"id": "pad", "model": {"prompt": "exhaust"}},
+            {"if": "steps.inner.counts.invalid > 0", "then": [
+                {"id": "write", "operation": "file.write_text",
+                 "arguments": {"root": root, "path": "cleanup.txt", "text": "literal"}}
+            ]},
+        ],
+    }), false);
+    grant_never(&home, "pf-revive-finally", root);
+    let first = home.run(json!({"target": "pf-revive-finally", "args": {"rows": [{"a": 1}, {"b": 2}]}}));
+    assert_ne!(first["outcome"], "returned", "{first}");
+    assert!(!dir.join("cleanup.txt").exists(), "{first}");
+    let revived = home.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = home.wait_run(revived["summon"].as_str().unwrap());
+    assert!(!dir.join("cleanup.txt").exists(), "cleanup wrote unheld after revive: {done}");
+    assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{done}");
+}
+
+fn later_item_loop(name: &str, root: &str, extra: Value) -> Value {
+    let mut outer = json!({"id": "outer", "each": "g in inputs.groups", "steps": [
+        inner_continue_loop("g.rows"),
+        {"assert": "steps.inner.counts.invalid > 0 or g.last", "message": "nothing failed"},
+        {"id": "ask", "model": {"prompt": "one"}},
+        {"if": "g.last", "then": [
+            {"id": "write", "operation": "file.write_text",
+             "arguments": {"root": root, "path": "later.txt", "text": "literal"}}
+        ]},
+    ]});
+    let mut def = json!({
+        "ritual": name,
+        "model": "mock/keyword",
+        "inputs": {"groups": {"type": "list"}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        if k == "parallel" {
+            outer[k] = v.clone();
+        } else {
+            def[k] = v.clone();
+        }
+    }
+    def["steps"] = json!([outer]);
+    def
+}
+
+/// The later item of a stop-on-failure loop, run after a revive restored
+/// the earlier one from a checkpoint.
+#[test]
+fn an_item_run_after_a_revive_is_behind_the_restored_ones() {
+    let home = Home::new("");
+    let dir = home.root.join("pf-later-revive");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(later_item_loop("pf-later-revive", root, json!({"mana": {"requests": 1, "time": "10s"}})), false);
+    grant_never(&home, "pf-later-revive", root);
+    let first = home.run(json!({"target": "pf-later-revive", "args": {"groups": [
+        {"rows": [{"b": 2}], "last": false},
+        {"rows": [{"a": 1}], "last": true},
+    ]}}));
+    assert_eq!(first["outcome"], "exhausted", "{first}");
+    let revived = home.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = home.wait_run(revived["summon"].as_str().unwrap());
+    assert!(!dir.join("later.txt").exists(), "the later item wrote unheld after revive: {done}");
+    assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{done}");
+}
+
+/// The same in a parallel loop: with two workers, the third item starts
+/// only after one of the first two, each behind a partial failure, is done.
+#[test]
+fn a_later_parallel_item_is_behind_earlier_partial_failures() {
+    let home = Home::new("");
+    let dir = home.root.join("pf-later-parallel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(later_item_loop("pf-later-parallel", root, json!({"parallel": 2})), false);
+    grant_never(&home, "pf-later-parallel", root);
+    let run = home.run(json!({"target": "pf-later-parallel", "args": {"groups": [
+        {"rows": [{"b": 2}], "last": false},
+        {"rows": [{"b": 3}], "last": false},
+        {"rows": [{"a": 1}], "last": true},
+    ]}}));
+    assert!(!dir.join("later.txt").exists(), "the later item wrote unheld: {run}");
+    assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{run}");
+}
+
 #[test]
 fn data_arg_grounded_and_switch_drive_zero_mana_tribunal_verdict() {
     let home = Home::new("");
