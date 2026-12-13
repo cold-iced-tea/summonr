@@ -966,7 +966,7 @@ impl Core {
             .load_ritual(&req.ritual, None)?
             .ok_or_else(|| RpcErr::not_found(format!("no ritual `{}` in the grimoire", req.ritual)))?;
         let inputs = ritual::resolve_authority_inputs(&def, &req.args).map_err(RpcErr::invalid)?;
-        let rendered = Self::render_requires(&def.requires, &inputs)?;
+        let rendered = Self::render_requires(&def.requires, &inputs, self.cfg.data_bytes())?;
         let grants = self.grants_for(&def.ritual, &hash)?;
         let missing: Vec<Grant> = rendered
             .iter()

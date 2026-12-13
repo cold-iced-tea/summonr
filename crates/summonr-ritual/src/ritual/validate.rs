@@ -2195,7 +2195,7 @@ impl V<'_, '_> {
             unbound: false,
             open_target: false,
             notes: vec![if pure_body {
-                "pure body: spends no items; bounded by mana.time, or without it by limits.data_bytes on its results".into()
+                "pure body: spends no items; its results are bounded by limits.data_bytes".into()
             } else {
                 "each iteration spends one item".into()
             }],

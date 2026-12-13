@@ -543,7 +543,7 @@ impl Env for Scope {
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
         let shown = || path.join(".");
         match path[0].as_str() {
-            "inputs" => ritual::descend(self.inputs.clone(), &path[1..], path),
+            "inputs" => ritual::descend(&self.inputs, &path[1..], path),
             "steps" => {
                 let id = path
                     .get(1)
@@ -562,7 +562,7 @@ impl Env for Scope {
                         if v.kind == StepKind::Each
                             && path.get(2).map(String::as_str) == Some("values")
                         {
-                            let unwrapped: Vec<Value> = v
+                            let returned: Vec<&Value> = v
                                 .output
                                 .as_array()
                                 .into_iter()
@@ -570,17 +570,41 @@ impl Env for Scope {
                                 .filter(|item| {
                                     item.get("status").and_then(Value::as_str) == Some("returned")
                                 })
-                                .map(|item| {
-                                    item.get("outputs").cloned().unwrap_or(Value::Null)
-                                })
+                                .map(|item| item.get("outputs").unwrap_or(&Value::Null))
                                 .collect();
-                            return ritual::descend(Value::Array(unwrapped), &path[3..], path);
+                            // One item's part is taken from that item; only
+                            // the list asked for whole is copied whole.
+                            let Some(seg) = path.get(3) else {
+                                return Ok(Value::Array(returned.into_iter().cloned().collect()));
+                            };
+                            let i: usize = seg
+                                .parse()
+                                .map_err(|_| format!("`{}`: `{seg}` is not a list index", shown()))?;
+                            let item = returned
+                                .get(i)
+                                .ok_or_else(|| format!("`{}`: index {i} is out of range", shown()))?;
+                            return ritual::descend(item, &path[4..], path);
                         }
-                        ritual::descend(
-                            serde_json::to_value(v).expect("step record serializes"),
-                            &path[2..],
-                            path,
-                        )
+                        // The output is read where it is; the record's other
+                        // fields are small, and are read without it.
+                        match path.get(2).map(String::as_str) {
+                            Some("output") => ritual::descend(&v.output, &path[3..], path),
+                            None => Ok(serde_json::to_value(v).expect("step record serializes")),
+                            Some(_) => {
+                                let rest = StepRecord {
+                                    status: v.status,
+                                    kind: v.kind,
+                                    output: Value::Null,
+                                    counts: v.counts.clone(),
+                                    direct: v.direct,
+                                };
+                                ritual::descend(
+                                    &serde_json::to_value(&rest).expect("step record serializes"),
+                                    &path[2..],
+                                    path,
+                                )
+                            }
+                        }
                     }
                     None => Err(format!(
                         "`{}`: step `{id}` has not produced a value",
@@ -589,7 +613,7 @@ impl Env for Scope {
                 }
             }
             var => match self.frames.iter().rev().find_map(|f| f.vars.get(var)) {
-                Some(v) => ritual::descend(v.clone(), &path[1..], path),
+                Some(v) => ritual::descend(&v, &path[1..], path),
                 None => Err(format!("`{}` is not a known reference", shown())),
             },
         }
@@ -698,8 +722,8 @@ pub struct Run {
     /// Set during `finish_main` when this run's returned result depended on a
     /// model step (directly or via tainted inputs/control flow).
     pub output_model_tainted: bool,
-    /// The loops with a pure body this work runs inside, innermost last,
-    /// when the run has no time ceiling. Their iterations spend no items, so
+    /// The loops with a pure body this work runs inside, innermost last.
+    /// Their iterations spend no items, so
     /// what they record is bounded as data: see `Run::charge_pure_loops`.
     pub pure_loops: Vec<Arc<PureLoop>>,
     /// A step in this run's body abstained, whatever the run's outcome.
@@ -3258,7 +3282,7 @@ impl Run {
         meters.extend(self.meters.iter().cloned());
         // The child's own requirements, rendered with its inputs, so a root
         // it takes as an input narrows to the directory it was given.
-        let child_requires = crate::core::Core::render_requires(&def.requires, &inputs).map_err(|e| Fail::Invalid(e.message))?;
+        let child_requires = crate::core::Core::render_requires(&def.requires, &inputs, self.core.cfg.data_bytes()).map_err(|e| Fail::Invalid(e.message))?;
         let child_grants = ritual::narrow_grants(&self.grants, &child_requires);
         let mut child_input_tainted = HashSet::new();
         for (k, raw_v) in &s.arguments {
@@ -3611,10 +3635,10 @@ impl Run {
         // that is not pure; a pure body is bounded by time and data instead.
         let loop_site = self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:each"));
         let pure_body = self.steps_pure(body, 0);
-        // A pure loop is bounded by the ritual's own `mana.time`; with only
-        // the owner's `limits.run_time`, what it records is bounded as data too.
-        let bounded_as_data = pure_body
-            && self.meters.iter().all(|m| m.deadline.is_none() || m.deadline_is_default);
+        // A pure loop spends no items, so what it records is bounded as
+        // data, whatever time the run has: time bounds how long it works,
+        // not how much it keeps.
+        let bounded_as_data = pure_body;
         if bounded_as_data {
             self.pure_loops.push(Arc::new(PureLoop {
                 site: spender_site(&loop_site),
@@ -3686,6 +3710,13 @@ impl Run {
                 let slots: Mutex<Vec<ParallelSlot>> =
                     Mutex::new((0..rem_len).map(|_| None).collect());
                 let pre_stop: Mutex<Option<(usize, Fail)>> = Mutex::new(None);
+                // What the finished items of a pure loop hold before they
+                // are recorded and charged, so the workers stop when it
+                // passes the limit instead of producing every item first.
+                // Never more than the records will come to.
+                let waiting = AtomicU64::new(0);
+                let data_limit = self.core.cfg.data_bytes() as u64;
+                let keep = s.keep.as_deref();
                 std::thread::scope(|sc| {
                     for _ in 0..workers {
                         sc.spawn(|| {
@@ -3703,6 +3734,13 @@ impl Run {
                                 if let Err(f) = worker
                                     .check_live()
                                     .and_then(|_| worker.pure_loops_over())
+                                    .and_then(|_| {
+                                        if waiting.load(Ordering::SeqCst) > data_limit {
+                                            Err(pure_loop_over(&spender_site(&loop_site), data_limit))
+                                        } else {
+                                            Ok(())
+                                        }
+                                    })
                                     .and_then(|_| worker.admit_loop_item(pure_body, &loop_site))
                                 {
                                     let mut ps = pre_stop.lock().unwrap();
@@ -3729,6 +3767,9 @@ impl Run {
                                 }
                                 if !keep_going && frame.partial_failure_sticky {
                                     items_behind_pf.store(true, Ordering::SeqCst);
+                                }
+                                if bounded_as_data {
+                                    waiting.fetch_add(kept_output_bytes(&frame, keep), Ordering::SeqCst);
                                 }
                                 slots.lock().unwrap()[pos] = Some((label, frame, ran));
                             }
@@ -3842,9 +3883,21 @@ impl Run {
     }
 }
 
+/// The encoded size of what an item's record will keep of `frame`: the
+/// outputs `record_batch_item` copies, and so never more than the record.
+fn kept_output_bytes(frame: &Frame, keep: Option<&[String]>) -> u64 {
+    frame
+        .steps
+        .iter()
+        .filter(|(_, v)| v.kind.produces_result())
+        .filter(|(k, _)| keep.is_none_or(|ks| ks.iter().any(|x| x == *k)))
+        .map(|(_, v)| serde_json::to_string(&v.output).map_or(0, |t| t.len() as u64))
+        .sum()
+}
+
 fn pure_loop_over(site: &str, limit: u64) -> Fail {
     Fail::Invalid(format!(
-        "each {site}: a loop with a pure body spends no items, so with no mana.time its results are bounded by the data limit, and they passed {limit} bytes (limits.data_bytes); set mana.time to bound it by time instead, raise limits.data_bytes in config.yaml, or narrow the list first"
+        "each {site}: a loop with a pure body spends no items, so its results are bounded by the data limit, and they passed {limit} bytes (limits.data_bytes); raise limits.data_bytes in config.yaml, keep less of each item (`keep:`), or narrow the list first"
     ))
 }
 
@@ -3890,7 +3943,7 @@ struct AbstainEnv<'a> {
 impl Env for AbstainEnv<'_> {
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
         if path[0] == "output" {
-            ritual::descend(self.output.clone(), &path[1..], path)
+            ritual::descend(&self.output, &path[1..], path)
         } else {
             self.inner.lookup(path)
         }

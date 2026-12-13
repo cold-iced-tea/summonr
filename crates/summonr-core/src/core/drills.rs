@@ -198,7 +198,7 @@ impl Core {
             let inputs = ritual::resolve_inputs(&def, &case.inputs).map_err(|e| {
                 RpcErr::invalid(format!("case `{}`: {e}", case.id))
             })?;
-            for r in Self::render_requires(&def.requires, &inputs)? {
+            for r in Self::render_requires(&def.requires, &inputs, self.cfg.data_bytes())? {
                 if let Some(root) = r.on.get("root") {
                     if !roots.contains(root) {
                         roots.push(root.clone());

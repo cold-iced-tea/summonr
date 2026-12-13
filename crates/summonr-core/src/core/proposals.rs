@@ -456,7 +456,7 @@ impl Core {
                                             let matched = expect.iter().all(|(k, want)| {
                                                 let path: Vec<String> =
                                                     k.split('.').map(String::from).collect();
-                                                ritual::descend(got.clone(), &path, &path)
+                                                ritual::descend(&got, &path, &path)
                                                     .map(|actual| {
                                                         ritual::values_equal(&actual, want)
                                                     })

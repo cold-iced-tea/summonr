@@ -147,7 +147,7 @@ impl Core {
                         return false;
                     }
                     let path: Vec<String> = k.split('.').map(String::from).collect();
-                    ritual::descend(fin.result.clone(), &path, &path)
+                    ritual::descend(&fin.result, &path, &path)
                         .map(|got| &got == want)
                         .unwrap_or(false)
                 });

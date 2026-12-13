@@ -810,7 +810,7 @@ fn eval3(
             impl Env for BoundEnv<'_> {
                 fn lookup(&self, path: &[String]) -> Result<Value, String> {
                     if path.first().map(String::as_str) == Some(self.var) {
-                        descend(self.val.clone(), &path[1..], path)
+                        descend(self.val, &path[1..], path)
                     } else {
                         self.inner.lookup(path)
                     }
@@ -968,7 +968,10 @@ pub fn show(e: &Expr) -> String {
 /// Walk a value by path. Reading a field or index into null, a missing key in
 /// an object, or an out-of-range index is an error. (Skipped steps are handled
 /// by `Scope::lookup` before descending.)
-pub fn descend(mut v: Value, path: &[String], full: &[String]) -> Result<Value, String> {
+pub fn descend(root: &Value, path: &[String], full: &[String]) -> Result<Value, String> {
+    // Walked by reference: only the part asked for is copied, however
+    // large the value it is taken from.
+    let mut v = root;
     for seg in path {
         v = match v {
             Value::Null => {
@@ -977,17 +980,15 @@ pub fn descend(mut v: Value, path: &[String], full: &[String]) -> Result<Value, 
                     full.join(".")
                 ))
             }
-            Value::Object(mut m) => m
-                .remove(seg)
+            Value::Object(m) => m
+                .get(seg)
                 .ok_or_else(|| format!("`{}` has no field `{seg}`", full.join(".")))?,
-            Value::Array(mut a) => {
+            Value::Array(a) => {
                 let i: usize = seg
                     .parse()
                     .map_err(|_| format!("`{}`: `{seg}` is not a list index", full.join(".")))?;
-                if i >= a.len() {
-                    return Err(format!("`{}`: index {i} is out of range", full.join(".")));
-                }
-                a.swap_remove(i)
+                a.get(i)
+                    .ok_or_else(|| format!("`{}`: index {i} is out of range", full.join(".")))?
             }
             _ => {
                 return Err(format!(
@@ -997,7 +998,7 @@ pub fn descend(mut v: Value, path: &[String], full: &[String]) -> Result<Value, 
             }
         };
     }
-    Ok(v)
+    Ok(v.clone())
 }
 
 /// Parse and validate a `lot.draw` `distinct_by` expression (must reference only `item` or `index`).
@@ -1106,7 +1107,6 @@ mod quant_bound_tests {
             let root = self
                 .0
                 .get(first)
-                .cloned()
                 .ok_or_else(|| format!("unknown `{first}`"))?;
             descend(root, &path[1..], path)
         }

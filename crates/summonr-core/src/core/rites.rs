@@ -40,9 +40,16 @@ impl ritual::Env for RiteEnv {
 
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
         match path.first().map(String::as_str) {
-            Some("inputs") => ritual::descend(self.inputs.clone(), &path[1..], path),
+            Some("inputs") => ritual::descend(&self.inputs, &path[1..], path),
             Some("stages") => {
-                ritual::descend(Value::Object(self.stages.clone()), &path[1..], path)
+                let Some(id) = path.get(1) else {
+                    return Ok(Value::Object(self.stages.clone()));
+                };
+                let stage = self
+                    .stages
+                    .get(id)
+                    .ok_or_else(|| format!("`{}` has no field `{id}`", path.join(".")))?;
+                ritual::descend(stage, &path[2..], path)
             }
             _ => Err(format!("unknown rite reference `{}`", path.join("."))),
         }

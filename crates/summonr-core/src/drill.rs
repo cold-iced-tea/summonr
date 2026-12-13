@@ -247,7 +247,7 @@ pub fn judge(
     };
     for (path, want) in e.result.iter().flatten().chain(computed.iter().flatten()) {
         let segs: Vec<String> = path.split('.').map(String::from).collect();
-        match ritual::descend(fin.result.clone(), &segs, &segs) {
+        match ritual::descend(&fin.result, &segs, &segs) {
             Ok(got) if subset(want, &got) => {}
             Ok(got) => reasons.push(format!("result.{path}: expected {want}, got {got}")),
             Err(err) => reasons.push(format!("result.{path}: {err}")),

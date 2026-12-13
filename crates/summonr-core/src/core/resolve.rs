@@ -336,7 +336,7 @@ impl Core {
         } else {
             Vec::new()
         };
-        let rendered_requires = Self::render_requires(&def.requires, &inputs)?;
+        let rendered_requires = Self::render_requires(&def.requires, &inputs, self.cfg.data_bytes())?;
         let missing: Vec<Grant> = rendered_requires
             .iter()
             .flat_map(Requirement::atoms)
@@ -435,9 +435,10 @@ impl Core {
     pub(crate) fn render_requires(
         requires: &[Requirement],
         inputs: &Value,
+        data_bytes: usize,
     ) -> Result<Vec<Requirement>, RpcErr> {
         let input_scope = crate::exec::Scope {
-            data_bytes: ritual::TEMPLATE_REPEAT_BYTES,
+            data_bytes,
             inputs: inputs.clone(),
             frames: vec![],
             input_tainted: HashSet::new(),

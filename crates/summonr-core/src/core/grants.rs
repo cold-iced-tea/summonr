@@ -51,11 +51,11 @@ fn is_template(v: &str) -> bool {
 /// The ritual's requirements rendered as run admission renders them: with
 /// `inputs`, or with none when no requirement is scoped by an input. `None`
 /// when they depend on inputs that are not known.
-fn rendered_requires(def: &Ritual, inputs: Option<&Value>) -> Result<Option<Vec<Requirement>>, RpcErr> {
+fn rendered_requires(def: &Ritual, inputs: Option<&Value>, data_bytes: usize) -> Result<Option<Vec<Requirement>>, RpcErr> {
     match inputs {
-        Some(inputs) => Core::render_requires(&def.requires, inputs).map(Some),
+        Some(inputs) => Core::render_requires(&def.requires, inputs, data_bytes).map(Some),
         None if def.requires.iter().any(Requirement::is_templated) => Ok(None),
-        None => Core::render_requires(&def.requires, &json!({})).map(Some),
+        None => Core::render_requires(&def.requires, &json!({}), data_bytes).map(Some),
     }
 }
 
@@ -904,7 +904,7 @@ impl Core {
         if let Some(root) = &p.ritual {
             if let Some((_, hash, def)) = self.load_ritual(root, None)? {
                 let grants = self.grants_for(root, &hash)?;
-                let effective = rendered_requires(&def, root_inputs.as_ref())?
+                let effective = rendered_requires(&def, root_inputs.as_ref(), self.cfg.data_bytes())?
                     .map(|rendered| ritual::narrow_grants(&grants, &rendered));
                 self.check_calls(&def, root_inputs.as_ref(), effective.as_deref(), 0, &mut under_caller)?;
             }
@@ -917,7 +917,7 @@ impl Core {
             let mut missing: Vec<Grant> = Vec::new();
             let mut depends: Vec<Grant> = Vec::new();
             let mut scoped: Vec<String> = Vec::new();
-            match rendered_requires(&def, inputs)? {
+            match rendered_requires(&def, inputs, self.cfg.data_bytes())? {
                 // Rendered as run admission renders them: a definite answer.
                 Some(rendered) => missing.extend(
                     rendered
@@ -1012,7 +1012,7 @@ impl Core {
                 let args = ritual::render_value(&raw, &scope).ok()?;
                 ritual::resolve_inputs(&child, args.as_object()?).ok()
             });
-            let rendered = rendered_requires(&child, child_inputs.as_ref()).ok().flatten();
+            let rendered = rendered_requires(&child, child_inputs.as_ref(), self.cfg.data_bytes()).ok().flatten();
             let entry = out.entry(name.to_string()).or_default();
             let child_effective = match (effective, rendered) {
                 (Some(effective), Some(rendered)) => {
