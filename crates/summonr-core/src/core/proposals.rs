@@ -2258,6 +2258,39 @@ steps:
     /// version's hash, and grants are bound to hashes: the old grants would
     /// take effect again the moment it is accepted. The owner must be told
     /// and must confirm.
+    /// Saving content that was saved before brings back the grants made
+    /// for it. The owner asked for the save, so it goes through, and is told.
+    #[test]
+    fn replacing_with_older_content_says_which_grants_apply_again() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root_str = root_dir.to_string_lossy().to_string();
+        let yaml = |default: &str| {
+            format!(
+                "ritual: back-again\ninputs:\n  text: {{type: string, default: {default}}}\nreagents:\n  file: {{select: [write_text]}}\nrequires:\n  - {{reagent: file, action: write_text, on: {{root: \"{root_str}\"}}}}\nmana: {{requests: 0, tool_calls: 2}}\nsteps:\n  - id: write\n    operation: file.write_text\n    arguments: {{root: \"{root_str}\", path: out.txt, text: '${{inputs.text}}'}}\n"
+            )
+        };
+        let save = |file: &str, body: &str, replace: bool| {
+            let path = home.root.join(file);
+            std::fs::write(&path, body).unwrap();
+            home.call("inscribe", json!({"path": path.to_str().unwrap(), "replace": replace})).unwrap()
+        };
+        let first = save("ba-1.yaml", &yaml("first"), false);
+        assert_eq!(first["reactivated_grants"], 0, "{first}");
+        home.grant_file_write("back-again", &root_str, None);
+        let second = save("ba-2.yaml", &yaml("second"), true);
+        assert_eq!(second["reactivated_grants"], 0, "{second}");
+        let back = save("ba-3.yaml", &yaml("first"), true);
+        assert_eq!(back["hash"], first["hash"], "{back}");
+        assert_eq!(back["reactivated_grants"], 1, "{back}");
+        assert!(
+            back["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("applies again")),
+            "{back}"
+        );
+        assert_eq!(home.core.grants_for("back-again", first["hash"].as_str().unwrap()).unwrap().len(), 1);
+    }
+
     #[test]
     fn a_revision_restoring_an_older_hash_must_be_confirmed_to_reactivate_its_grants() {
         let home = Home::new("");

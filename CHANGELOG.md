@@ -59,6 +59,7 @@ All notable changes to Summonr are documented in this file.
 
 ### Security & Fixes
 
+- **Saving a ritual says when earlier grants apply again.** Grants are bound to content, so saving content that was saved before (for example `inscribe --replace` back to an older definition) brings back the grants made for it. The save now reports `reactivated_grants` and a warning that names how many, instead of saying nothing.
 - **A restricted proposer's proof sample no longer reflects runs it cannot see.** The sample of past runs is now filtered by visibility in the query itself, so other principals' runs cannot push the proposer's own out of the sample (which showed how active they had been), and no run is checked one at a time. A full proposal queue is refused before the proof is computed.
 - **A deeply nested mismatch can no longer make a proposal review unreadable.** A mismatch value nested more than 16 levels is shown as text, and a completed proof that could not be read back is refused instead of replacing a readable review.
 - **Revive keeps model and abstention marks for cleanup-only steps.** A model step, or an abstention, that exists only in `finally` is restored from a checkpoint on revive; the revived run now treats it as model-dependent (and as possibly abstained), as it already did for steps in the main body, so a write that depends on it is still held.

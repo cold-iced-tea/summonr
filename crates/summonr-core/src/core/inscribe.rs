@@ -289,7 +289,20 @@ impl Core {
             };
             let pinned_work = Store::older_pinned_work(tx, &def.ritual, version)?;
             let suspended = Self::pending_bindings(tx, &def.ritual, &hash)?.len();
+            // Grants are bound to content: content that was saved before
+            // comes back with the grants made for it.
+            let reactivated = Store::grant_bindings(tx, &def.ritual)?
+                .iter()
+                .filter(|(_, bound)| bound.as_deref() == Some(hash.as_str()))
+                .count();
             let mut warnings: Vec<_> = pinned_work_warnings(&pinned_work).collect();
+            if reactivated > 0 {
+                let (noun, verb) = if reactivated == 1 { ("grant", "applies") } else { ("grants", "apply") };
+                warnings.insert(0, format!(
+                    "{reactivated} {noun} made for this same content earlier {verb} again. Review with `summonr allow list {}`.",
+                    def.ritual,
+                ));
+            }
             if suspended > 0 {
                 let noun = if suspended == 1 { "grant" } else { "grants" };
                 warnings.insert(0, format!(
@@ -313,7 +326,8 @@ impl Core {
                 json!({
                     "ritual": def.ritual, "version": version, "hash": hash,
                     "unchanged": false, "effects": effects, "warnings": warnings,
-                    "suspended_grants": suspended, "pinned_work": pinned_work,
+                    "suspended_grants": suspended, "reactivated_grants": reactivated,
+                    "pinned_work": pinned_work,
                 }),
                 true,
             ))
