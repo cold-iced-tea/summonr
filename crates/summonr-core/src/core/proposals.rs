@@ -78,7 +78,7 @@ impl requests::Validate for Accept {
 /// The sample query: the newest finished top-level runs of one version.
 fn sample_sql(visible: &str) -> String {
     format!(
-        "SELECT id FROM summons WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL AND {visible} ORDER BY ended DESC, id DESC LIMIT ?3"
+        "SELECT id FROM summons WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL AND {visible} ORDER BY ended DESC, id DESC LIMIT ?3 OFFSET ?4"
     )
 }
 
@@ -175,27 +175,46 @@ impl Core {
         base_version: u32,
         viewer: Option<&principal::PrincipalId>,
     ) -> Result<Vec<HistoricalRun>, RpcErr> {
-        // Visibility is part of the query, so the limit counts only runs
-        // the viewer may see: runs it may not see cannot push its own out
-        // of the sample, and none of them is looked at one by one.
-        let (visible, visible_params) = match viewer {
-            Some(who) => self.sql_visibility(who, false).summon_sql_clause("", 4),
+        // Visibility is part of the query, so runs the viewer may not see
+        // cannot push its own out of the sample. The query only narrows:
+        // each run it returns is still decided by `summon_visible_to`, as
+        // every other read is, and a page that loses runs to that check is
+        // followed by the next one.
+        let restricted = viewer.filter(|who| !self.can_see_all(who));
+        let (visible, visible_params) = match restricted {
+            Some(who) => self.sql_visibility(who, false).summon_sql_clause("", 5),
             None => ("1=1".to_string(), Vec::new()),
         };
-        let ids: Vec<String> = {
-            let db = self.db.lock().unwrap();
-            let mut st = db.prepare(&sample_sql(&visible)).map_err(storage_error)?;
-            let mut bound: Vec<rusqlite::types::Value> = vec![
-                name.to_string().into(),
-                i64::from(base_version).into(),
-                MAX_HISTORICAL_RUNS.into(),
-            ];
-            bound.extend(visible_params.into_iter().map(Into::into));
-            let rows = st
-                .query_map(rusqlite::params_from_iter(bound), |r| r.get(0))
-                .map_err(storage_error)?;
-            rows.collect::<Result<_, _>>().map_err(storage_error)?
-        };
+        let sql = sample_sql(&visible);
+        let mut ids: Vec<String> = Vec::new();
+        let mut offset = 0i64;
+        loop {
+            let page: Vec<String> = {
+                let db = self.db.lock().unwrap();
+                let mut st = db.prepare(&sql).map_err(storage_error)?;
+                let mut bound: Vec<rusqlite::types::Value> = vec![
+                    name.to_string().into(),
+                    i64::from(base_version).into(),
+                    MAX_HISTORICAL_RUNS.into(),
+                    offset.into(),
+                ];
+                bound.extend(visible_params.iter().cloned().map(Into::into));
+                let rows = st
+                    .query_map(rusqlite::params_from_iter(bound), |r| r.get(0))
+                    .map_err(storage_error)?;
+                rows.collect::<Result<_, _>>().map_err(storage_error)?
+            };
+            let fetched = page.len() as i64;
+            offset += fetched;
+            ids.extend(
+                page.into_iter()
+                    .filter(|id| restricted.is_none_or(|who| self.summon_visible_to(who, id, false))),
+            );
+            if ids.len() >= MAX_HISTORICAL_RUNS as usize || fetched < MAX_HISTORICAL_RUNS {
+                break;
+            }
+        }
+        ids.truncate(MAX_HISTORICAL_RUNS as usize);
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
@@ -731,14 +750,16 @@ impl Core {
             }
             None => sha256_hex(definition.as_bytes()),
         };
-        if let Some(proposal) =
-            Store::proposal_replay(&self.db.lock().unwrap(), caller, &source_hash)?
         {
-            return Ok(proposal.summary());
+            // One look at both: a full queue still answers a replay.
+            let db = self.db.lock().unwrap();
+            if let Some(proposal) = Store::proposal_replay(&db, caller, &source_hash)? {
+                return Ok(proposal.summary());
+            }
+            // Checked again when it is stored; here it keeps a full queue
+            // from paying for a proof that will be refused.
+            self.refuse_when_queue_is_full(&db)?;
         }
-        // Checked again when it is stored; here it keeps a full queue from
-        // paying for a proof that will be refused.
-        self.refuse_when_queue_is_full(&self.db.lock().unwrap())?;
 
         let InlineContract {
             def,
@@ -2033,6 +2054,39 @@ return:
             .signed_call(&fam_key, "propose_ritual", json!({"definition": candidate, "revises_hash": v1_hash}))
             .unwrap();
         assert_eq!(told["proof_summary"]["runs_sampled"], 1, "{told}");
+    }
+
+    /// The query narrows the sample; whether a run may be seen is still
+    /// decided where every other read decides it. A familiar that happens
+    /// to be named `agent` is not the anonymous agent.
+    #[test]
+    fn a_familiar_named_agent_does_not_sample_the_agents_runs() {
+        let home = Home::new("");
+        let body = |extra: &str| {
+            format!(
+                "ritual: name-clash\ninputs: {{text: {{type: string}}}}\nsteps:\n  - {{id: trim, operation: data.trim, arguments: {{text: '${{inputs.text}}'}}}}\n{extra}return: {{out: '${{steps.trim.output}}'}}\n"
+            )
+        };
+        let (_, v1_hash) = home.inscribe_yaml_version("name-clash.yaml", &body(""), false);
+        let fam_key = home.familiar_with_key("agent", &["name-clash"]);
+        let started = {
+            let _agent = principal::PrincipalGuard::enter(principal::PrincipalId::Agent);
+            home.core
+                .dispatch("invoke", json!({"target": "name-clash", "args": {"text": " agent secret "}, "caller": "agent"}))
+                .unwrap()
+        };
+        let done = home.wait_run(started["summon"].as_str().unwrap());
+        assert_eq!(done["outcome"], "returned", "{done}");
+        assert!(!home.core.summon_visible_to(
+            &principal::PrincipalId::Familiar("agent".into()),
+            started["summon"].as_str().unwrap(),
+            false
+        ));
+        let candidate = body("  - {id: again, operation: data.trim, arguments: {text: '${steps.trim.output}'}}\n");
+        let told = home
+            .signed_call(&fam_key, "propose_ritual", json!({"definition": candidate, "revises_hash": v1_hash}))
+            .unwrap();
+        assert_eq!(told["proof_summary"]["runs_sampled"], 0, "{told}");
     }
 
     /// A mismatch nested deeper than a stored review can be read back is
