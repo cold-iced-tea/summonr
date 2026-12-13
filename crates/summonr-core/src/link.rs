@@ -163,6 +163,27 @@ pub fn resolve_agent_socket(
     Ok(None)
 }
 
+/// The error for an `agent.sock` nobody asked for: it was tried only because
+/// `core.sock` did not answer, so say that first. The agent socket drops an
+/// unmapped OS user without a reply, which alone reads as "lost the core".
+fn discovered_agent_socket_failure(
+    paths: &Paths,
+    agent_sock: &std::path::Path,
+    cause: &str,
+    hint: Option<String>,
+) -> String {
+    let mut message = format!(
+        "no core answers on {}; the agent socket {} was tried instead and refused ({cause}): it serves only OS users mapped in `agents.users`",
+        paths.socket().display(),
+        agent_sock.display()
+    );
+    if let Some(hint) = hint {
+        message.push_str("; ");
+        message.push_str(&hint);
+    }
+    message
+}
+
 /// Like `factory`, with support for connecting to an owner's `agent.sock` via
 /// `--socket PATH`, `SUMMONR_SOCKET`, or auto-discovery when `core.sock` is not readable.
 /// Returns `(factory, Some((os_user, familiar)))` when using `agent.sock`.
@@ -174,8 +195,18 @@ pub fn factory_with_socket(
 ) -> Result<(LinkFactory, Option<(String, String)>), String> {
     let resolved_sock = resolve_agent_socket(paths, peer, socket)?;
     if let Some(sock_path) = resolved_sock {
-        let mut client = Client::connect_socket(&sock_path).map_err(|e| e.message)?;
-        let who = client.call("agent_whoami", json!({})).map_err(|e| e.message)?;
+        // Named by the caller, or found because `core.sock` did not answer?
+        let discovered = socket.is_none()
+            && std::env::var_os("SUMMONR_SOCKET").is_none_or(|s| s.to_string_lossy().trim().is_empty());
+        let explain = |e: RpcErr| {
+            if discovered {
+                discovered_agent_socket_failure(paths, &sock_path, &e.message, crate::util::runtime_dir_hint())
+            } else {
+                e.message
+            }
+        };
+        let mut client = Client::connect_socket(&sock_path).map_err(explain)?;
+        let who = client.call("agent_whoami", json!({})).map_err(explain)?;
         crate::rpc::report_core_version(&who);
         let fam = who["familiar"]
             .as_str()
@@ -218,6 +249,18 @@ pub fn factory(paths: &Paths, name: Option<&str>, peer: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovered_agent_socket_failure_names_the_missing_core_socket_first() {
+        let p = Paths { runtime: "/s/run".into(), state: "/s/state".into(), config: "/s/config".into() };
+        let sock = std::path::Path::new("/run/summonr-agents/agent.sock");
+        let plain = discovered_agent_socket_failure(&p, sock, "lost the core: Connection reset by peer (os error 104)", None);
+        assert!(plain.starts_with("no core answers on /s/run/core.sock; the agent socket /run/summonr-agents/agent.sock was tried instead"), "{plain}");
+        assert!(plain.contains("Connection reset by peer"), "{plain}");
+        assert!(plain.contains("agents.users"), "{plain}");
+        let hinted = discovered_agent_socket_failure(&p, sock, "x", Some("XDG_RUNTIME_DIR is not set".into()));
+        assert!(hinted.ends_with("; XDG_RUNTIME_DIR is not set"), "{hinted}");
+    }
     use base64::Engine;
     use crate::core::Core;
     use crate::util::{new_id, Paths};
