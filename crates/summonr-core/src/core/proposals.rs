@@ -78,7 +78,7 @@ impl requests::Validate for Accept {
 /// The sample query: the newest finished top-level runs of one version.
 fn sample_sql(visible: &str) -> String {
     format!(
-        "SELECT id FROM summons WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL AND {visible} ORDER BY ended DESC, id DESC LIMIT ?3 OFFSET ?4"
+        "SELECT id FROM summons WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL AND {visible} ORDER BY ended DESC, id DESC LIMIT ?3"
     )
 }
 
@@ -175,46 +175,34 @@ impl Core {
         base_version: u32,
         viewer: Option<&principal::PrincipalId>,
     ) -> Result<Vec<HistoricalRun>, RpcErr> {
-        // Visibility is part of the query, so runs the viewer may not see
-        // cannot push its own out of the sample. The query only narrows:
-        // each run it returns is still decided by `summon_visible_to`, as
-        // every other read is, and a page that loses runs to that check is
-        // followed by the next one.
+        // Visibility is part of the query, so the limit counts only runs
+        // the viewer may see: runs it may not see cannot push its own out
+        // of the sample. One query, so the work is bounded by the limit.
         let restricted = viewer.filter(|who| !self.can_see_all(who));
         let (visible, visible_params) = match restricted {
-            Some(who) => self.sql_visibility(who, false).summon_sql_clause("", 5),
+            Some(who) => self.sql_visibility(who, false).summon_sql_clause("", 4),
             None => ("1=1".to_string(), Vec::new()),
         };
-        let sql = sample_sql(&visible);
-        let mut ids: Vec<String> = Vec::new();
-        let mut offset = 0i64;
-        loop {
-            let page: Vec<String> = {
-                let db = self.db.lock().unwrap();
-                let mut st = db.prepare(&sql).map_err(storage_error)?;
-                let mut bound: Vec<rusqlite::types::Value> = vec![
-                    name.to_string().into(),
-                    i64::from(base_version).into(),
-                    MAX_HISTORICAL_RUNS.into(),
-                    offset.into(),
-                ];
-                bound.extend(visible_params.iter().cloned().map(Into::into));
-                let rows = st
-                    .query_map(rusqlite::params_from_iter(bound), |r| r.get(0))
-                    .map_err(storage_error)?;
-                rows.collect::<Result<_, _>>().map_err(storage_error)?
-            };
-            let fetched = page.len() as i64;
-            offset += fetched;
-            ids.extend(
-                page.into_iter()
-                    .filter(|id| restricted.is_none_or(|who| self.summon_visible_to(who, id, false))),
-            );
-            if ids.len() >= MAX_HISTORICAL_RUNS as usize || fetched < MAX_HISTORICAL_RUNS {
-                break;
-            }
-        }
-        ids.truncate(MAX_HISTORICAL_RUNS as usize);
+        let ids: Vec<String> = {
+            let db = self.db.lock().unwrap();
+            let mut st = db.prepare(&sample_sql(&visible)).map_err(storage_error)?;
+            let mut bound: Vec<rusqlite::types::Value> = vec![
+                name.to_string().into(),
+                i64::from(base_version).into(),
+                MAX_HISTORICAL_RUNS.into(),
+            ];
+            bound.extend(visible_params.into_iter().map(Into::into));
+            let rows = st
+                .query_map(rusqlite::params_from_iter(bound), |r| r.get(0))
+                .map_err(storage_error)?;
+            rows.collect::<Result<_, _>>().map_err(storage_error)?
+        };
+        // The query narrows; what may be seen is still decided where every
+        // other read decides it.
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| restricted.is_none_or(|who| self.summon_visible_to(who, id, false)))
+            .collect();
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
@@ -2087,6 +2075,25 @@ return:
             .signed_call(&fam_key, "propose_ritual", json!({"definition": candidate, "revises_hash": v1_hash}))
             .unwrap();
         assert_eq!(told["proof_summary"]["runs_sampled"], 0, "{told}");
+        // Nor do the agent's runs push the familiar's own out of its sample.
+        let own = home
+            .signed_call(&fam_key, "invoke", json!({"target": "name-clash", "args": {"text": " mine "}}))
+            .unwrap();
+        home.wait_run(own["summon"].as_str().unwrap());
+        {
+            let db = home.core.db.lock().unwrap();
+            db.execute_batch("BEGIN; CREATE TEMP TABLE one AS SELECT * FROM summons WHERE 0;").unwrap();
+            for n in 0..40 {
+                db.execute("INSERT INTO one SELECT * FROM summons WHERE id=?1", [started["summon"].as_str().unwrap()]).unwrap();
+                db.execute("UPDATE one SET id=?1, ended=ended+?2", params![format!("agent-copy-{n}"), n + 100_000]).unwrap();
+                db.execute_batch("INSERT INTO summons SELECT * FROM one; DELETE FROM one;").unwrap();
+            }
+            db.execute_batch("DROP TABLE one; COMMIT;").unwrap();
+        }
+        let told = home
+            .signed_call(&fam_key, "propose_ritual", json!({"definition": format!("{candidate}# again\n"), "revises_hash": v1_hash}))
+            .unwrap();
+        assert_eq!(told["proof_summary"]["runs_sampled"], 1, "{told}");
     }
 
     /// A mismatch nested deeper than a stored review can be read back is
