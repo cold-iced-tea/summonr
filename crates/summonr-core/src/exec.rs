@@ -3938,7 +3938,9 @@ fn return_can_be_refused(raw: &Value, scope: &Scope) -> bool {
                 return true;
             };
             let t = s.trim();
-            let lone = refs.len() == 1 && t.starts_with("${") && t.ends_with('}');
+            // Lone means the reference is the whole string: its first
+            // closing brace is its last character.
+            let lone = refs.len() == 1 && t.starts_with("${") && t.find('}') == Some(t.len() - 1);
             refs.iter()
                 .any(|p| scope.path_is_partial_failure(p) && !(lone && scope.is_loop_counts(p)))
         }

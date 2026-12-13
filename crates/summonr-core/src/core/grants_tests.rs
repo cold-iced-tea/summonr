@@ -4803,6 +4803,14 @@ fn a_childs_lone_reference_return_reaches_its_caller_unless_it_is_counts() {
     let run = home.run(json!({"target": "pf-counts", "args": {"rows": [{"b": 1}, {"a": 2}], "out": "counts.txt"}}));
     assert_eq!(run["outcome"], "returned", "{run}");
     assert_eq!(std::fs::read_to_string(dir.join("counts.txt")).unwrap(), "literal");
+
+    // Counts put into text are not a lone reference, even when the text
+    // begins with one and ends with a brace.
+    child_and_writing_parent(&home, root, "pf-counts-text", json!({
+        "return": {"summary": "${steps.inner.counts.invalid} invalid}", "failed": "${steps.inner.counts.failed}"},
+    }));
+    let run = home.run(json!({"target": "pf-counts-text", "args": {"rows": [{"b": 1}, {"a": 2}], "out": "text.txt"}}));
+    assert!(!dir.join("text.txt").exists(), "the caller wrote unheld: {run}");
 }
 
 /// A return refused because of a partial failure fails the body on it:
