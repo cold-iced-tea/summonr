@@ -9,10 +9,10 @@ const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 const MAX_PENDING: i64 = 256;
 const MAX_HISTORICAL_RUNS: i64 = 32;
 /// How many recent runs are looked through for ones a restricted proposer may see.
-const MAX_VISIBILITY_SCAN: i64 = 4096;
 const MAX_BASELINE_CASES: usize = 64;
 const MAX_MISMATCHES_RECORDED: usize = 8;
 const MAX_MISMATCH_VALUE_BYTES: usize = 512;
+const MAX_MISMATCH_VALUE_DEPTH: usize = 16;
 pub(super) const REVIEW_UNAVAILABLE: &str =
     "local proposal review is unavailable in signed-only mode (rbac.enforce is enabled)";
 
@@ -75,9 +75,28 @@ impl requests::Validate for Accept {
     }
 }
 
+/// The sample query: the newest finished top-level runs of one version.
+fn sample_sql(visible: &str) -> String {
+    format!(
+        "SELECT id FROM summons WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL AND {visible} ORDER BY ended DESC, id DESC LIMIT ?3"
+    )
+}
+
+/// Whether `v` nests deeper than `left` levels.
+fn nests_deeper_than(v: &Value, left: usize) -> bool {
+    match v {
+        Value::Array(a) => left == 0 || a.iter().any(|x| nests_deeper_than(x, left - 1)),
+        Value::Object(m) => left == 0 || m.values().any(|x| nests_deeper_than(x, left - 1)),
+        _ => false,
+    }
+}
+
+/// A mismatch value as it is shown in a review: whole when it is small and
+/// shallow, and as text otherwise. A small value can still nest deeper
+/// than a stored review can be read back.
 fn bounded_preview(v: &Value) -> Value {
     let s = serde_json::to_string(v).unwrap_or_default();
-    if s.len() <= MAX_MISMATCH_VALUE_BYTES {
+    if s.len() <= MAX_MISMATCH_VALUE_BYTES && !nests_deeper_than(v, MAX_MISMATCH_VALUE_DEPTH) {
         v.clone()
     } else {
         let mut end = MAX_MISMATCH_VALUE_BYTES;
@@ -156,28 +175,26 @@ impl Core {
         base_version: u32,
         viewer: Option<&principal::PrincipalId>,
     ) -> Result<Vec<HistoricalRun>, RpcErr> {
-        const WHERE: &str = "ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL";
-        let restricted = viewer.filter(|who| !self.can_see_all(who));
+        // Visibility is part of the query, so the limit counts only runs
+        // the viewer may see: runs it may not see cannot push its own out
+        // of the sample, and none of them is looked at one by one.
+        let (visible, visible_params) = match viewer {
+            Some(who) => self.sql_visibility(who, false).summon_sql_clause("", 4),
+            None => ("1=1".to_string(), Vec::new()),
+        };
         let ids: Vec<String> = {
             let db = self.db.lock().unwrap();
-            let limit = if restricted.is_some() { MAX_VISIBILITY_SCAN } else { MAX_HISTORICAL_RUNS };
-            let mut st = db
-                .prepare(&format!(
-                    "SELECT id FROM summons WHERE {WHERE} ORDER BY ended DESC, id DESC LIMIT ?3"
-                ))
-                .map_err(storage_error)?;
+            let mut st = db.prepare(&sample_sql(&visible)).map_err(storage_error)?;
+            let mut bound: Vec<rusqlite::types::Value> = vec![
+                name.to_string().into(),
+                i64::from(base_version).into(),
+                MAX_HISTORICAL_RUNS.into(),
+            ];
+            bound.extend(visible_params.into_iter().map(Into::into));
             let rows = st
-                .query_map(params![name, base_version, limit], |r| r.get(0))
+                .query_map(rusqlite::params_from_iter(bound), |r| r.get(0))
                 .map_err(storage_error)?;
             rows.collect::<Result<_, _>>().map_err(storage_error)?
-        };
-        let ids: Vec<String> = match restricted {
-            Some(who) => ids
-                .into_iter()
-                .filter(|id| self.summon_visible_to(who, id, false))
-                .take(MAX_HISTORICAL_RUNS as usize)
-                .collect(),
-            None => ids,
         };
         let db = self.db.lock().unwrap();
         let mut st = db
@@ -212,6 +229,18 @@ impl Core {
             runs.extend(run);
         }
         Ok(runs)
+    }
+
+    fn refuse_when_queue_is_full(&self, db: &rusqlite::Connection) -> Result<(), RpcErr> {
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM ritual_proposals WHERE status='pending'", [], |row| row.get(0))
+            .map_err(storage_error)?;
+        if count >= MAX_PENDING {
+            return Err(RpcErr::conflict(format!(
+                "the ritual proposal queue is full ({MAX_PENDING} pending proposals)"
+            )));
+        }
+        Ok(())
     }
 
     fn run_sealed_candidate(
@@ -707,6 +736,9 @@ impl Core {
         {
             return Ok(proposal.summary());
         }
+        // Checked again when it is stored; here it keeps a full queue from
+        // paying for a proof that will be refused.
+        self.refuse_when_queue_is_full(&self.db.lock().unwrap())?;
 
         let InlineContract {
             def,
@@ -823,16 +855,7 @@ impl Core {
             if let Some(prior) = Store::proposal_replay(tx, caller, &source_hash)? {
                 return Ok(prior.summary());
             }
-            let count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM ritual_proposals WHERE status='pending'",
-                [],
-                |row| row.get(0),
-            )?;
-            if count >= MAX_PENDING {
-                return Err(RpcErr::conflict(format!(
-                    "the ritual proposal queue is full ({MAX_PENDING} pending proposals)"
-                )));
-            }
+            self.refuse_when_queue_is_full(tx)?;
             tx.execute(
                 "INSERT INTO ritual_proposals
                     (id, caller, submitter, source_hash, name, hash, source, def, review, status, created, revises_version, revises_hash)
@@ -954,6 +977,10 @@ impl Core {
         review["proof_summary"] = summary;
         review["proof_scope"] = json!("all");
         let review = review.to_string();
+        // What replaces a readable review must be readable too.
+        if serde_json::from_str::<Value>(&review).is_err() {
+            return Err(RpcErr::invalid("the full proof cannot be stored: it nests too deeply to be read back"));
+        }
         if canonical.len() + review.len() > MAX_SNAPSHOT_BYTES {
             return Err(RpcErr::invalid(format!(
                 "compiled proposal and review exceed {MAX_SNAPSHOT_BYTES} bytes"
@@ -1969,6 +1996,59 @@ return:
         let all = propose(None, &format!("{candidate}# owner\n"));
         assert_eq!(all["proof_summary"]["runs_sampled"], 2, "{all}");
         assert!(all["proof_summary"]["proof_digest"].is_string(), "{all}");
+    }
+
+    /// Runs the proposer cannot see must not push its own run out of the
+    /// sample: how many it is told were sampled would say how busy the
+    /// others have been.
+    #[test]
+    fn private_runs_do_not_displace_a_familiars_own_run_from_its_sample() {
+        let home = Home::new("");
+        let body = |extra: &str| {
+            format!(
+                "ritual: crowd-me\ninputs: {{text: {{type: string}}}}\nsteps:\n  - {{id: trim, operation: data.trim, arguments: {{text: '${{inputs.text}}'}}}}\n{extra}return: {{out: '${{steps.trim.output}}'}}\n"
+            )
+        };
+        let (_, v1_hash) = home.inscribe_yaml_version("crowd-me.yaml", &body(""), false);
+        let fam_key = home.familiar_with_key("crowd", &["crowd-me"]);
+        let started = home
+            .signed_call(&fam_key, "invoke", json!({"target": "crowd-me", "args": {"text": " mine "}}))
+            .unwrap();
+        home.wait_run(started["summon"].as_str().unwrap());
+        let run = home.run(json!({"target": "crowd-me", "args": {"text": " owner "}}));
+        assert_eq!(run["outcome"], "returned", "{run}");
+        // Many later copies of the owner's run.
+        {
+            let db = home.core.db.lock().unwrap();
+            db.execute_batch("BEGIN; CREATE TEMP TABLE one AS SELECT * FROM summons WHERE 0;").unwrap();
+            for n in 0..5000 {
+                db.execute("INSERT INTO one SELECT * FROM summons WHERE id=?1", [run["id"].as_str().unwrap()]).unwrap();
+                db.execute("UPDATE one SET id=?1, ended=ended+?2", params![format!("copy-{n}"), n + 1]).unwrap();
+                db.execute_batch("INSERT INTO summons SELECT * FROM one; DELETE FROM one;").unwrap();
+            }
+            db.execute_batch("DROP TABLE one; COMMIT;").unwrap();
+        }
+        let candidate = body("  - {id: again, operation: data.trim, arguments: {text: '${steps.trim.output}'}}\n");
+        let told = home
+            .signed_call(&fam_key, "propose_ritual", json!({"definition": candidate, "revises_hash": v1_hash}))
+            .unwrap();
+        assert_eq!(told["proof_summary"]["runs_sampled"], 1, "{told}");
+    }
+
+    /// A mismatch nested deeper than a stored review can be read back is
+    /// shown as text, so the review it is put in still parses.
+    #[test]
+    fn a_deeply_nested_mismatch_keeps_the_review_readable() {
+        let mut deep = json!(1);
+        for _ in 0..200 {
+            deep = json!([deep]);
+        }
+        assert!(serde_json::to_string(&deep).unwrap().len() <= MAX_MISMATCH_VALUE_BYTES);
+        let review = json!({"transmutation_proof": {"runs": [{"mismatch": {"base": bounded_preview(&deep)}}]}});
+        let stored = review.to_string();
+        assert!(serde_json::from_str::<Value>(&stored).is_ok(), "the review no longer parses");
+        // A shallow value is kept as it is.
+        assert_eq!(bounded_preview(&json!({"a": [1, {"b": 2}]})), json!({"a": [1, {"b": 2}]}));
     }
 
     #[test]
