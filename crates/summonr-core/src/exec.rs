@@ -1271,8 +1271,14 @@ impl Run {
                 // Nor do checkpoints keep what a restored step read from a
                 // file: a held write of this run cannot say its evidence
                 // still stands.
-                let restored: BTreeSet<&str> =
-                    scope.frames[0].steps.keys().map(String::as_str).collect();
+                // A step recorded as skipped was on a branch not taken: it
+                // ran nothing, so it read nothing.
+                let restored: BTreeSet<&str> = scope.frames[0]
+                    .steps
+                    .iter()
+                    .filter(|(_, record)| record.status != StepStatus::Skipped)
+                    .map(|(id, _)| id.as_str())
+                    .collect();
                 let cfg = &self.core.cfg;
                 if restored_observed_files(cfg, &steps, &restored)
                     || restored_observed_files(cfg, &cleanup, &restored)
@@ -2176,11 +2182,17 @@ impl Run {
             // A loop, a child ritual and a fallback can each hold such a
             // condition. That the step came through is a premise of what
             // follows: its name leads to everything that ran inside it.
+            // A loop's body runs in this executor, so what its conditions
+            // read is already among the loop's own deps and is carried as
+            // such: naming the loop would pin every file its items read.
+            if matches!(s, Step::Each(_)) {
+                parent.deps.extend(self.flow.deps.iter().cloned());
+            }
             let nests = match s {
-                Step::Each(_) | Step::Ritual(_) => true,
+                Step::Ritual(_) => true,
                 Step::Operation(o) => !o.fallback.is_empty(),
                 Step::Model(m) => !m.fallback.is_empty(),
-                Step::If(_) | Step::Match(_) => false,
+                Step::Each(_) | Step::If(_) | Step::Match(_) => false,
             };
             if nests && !self.flow.site.is_empty() {
                 parent.deps.insert(self.flow.site.clone());

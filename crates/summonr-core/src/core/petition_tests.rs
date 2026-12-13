@@ -1669,6 +1669,32 @@ fn an_assertion_inside_a_loop_child_or_fallback_is_a_premise_too() {
     }
 }
 
+/// A loop that reads a file and rewrites it, with no condition in it, is
+/// not a premise of an unrelated write after it.
+#[test]
+fn a_loop_that_rewrites_what_it_read_does_not_make_a_later_write_stale() {
+    let h = Home::new("");
+    let root = h.path("loop-scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/scratch"), "old").unwrap();
+    std::fs::write(format!("{root}/payload"), "data").unwrap();
+    h.inscribe_def(json!({"ritual":"loop-scratch","steps":[
+        {"id":"prep","each":"x in [1]","steps":[
+            {"id":"scratch","operation":"file.read_text","arguments":{"root":root,"path":"scratch"}},
+            {"id":"rewrite","operation":"file.write_text","arguments":{"root":root,"path":"scratch","text":"new"}}]},
+        {"id":"payload","operation":"file.read_text","arguments":{"root":root,"path":"payload"}},
+        {"id":"write","operation":"file.write_text","hold":true,
+         "arguments":{"root":root,"path":"out","text":"${steps.payload.output.text}"}}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"loop-scratch","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    let run = h.run(json!({"target":"loop-scratch"}));
+    assert_eq!(run["outcome"], "held", "{run}");
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "applied", "{res}");
+}
+
 #[test]
 fn a_revived_run_does_not_pass_off_lost_evidence_as_none() {
     let h = Home::new("");
