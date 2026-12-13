@@ -2,7 +2,7 @@ ritual: repo-status
 description: Each configured repository's branch, uncommitted changes, standing against its remote, and worktrees. Read-only.
 reagents:
   git: {select: [repos, info, status, ahead_behind, worktrees]}
-  data: {select: [get]}
+  data: {select: [get, switch]}
 requires:
   - {reagent: git, action: repos}
   - {reagent: git, action: info}
@@ -17,6 +17,7 @@ steps:
   - id: repos
     each: name in steps.names.output
     on_failure: continue
+    keep: [report]
     steps:
       - id: info
         operation: git.info
@@ -24,9 +25,20 @@ steps:
       - id: state
         operation: git.status
         arguments: {repo: "${name}"}
+      - id: active_branch
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.state.output.branch != null"
+              then: "${steps.state.output.branch}"
+          else: "${steps.info.output.trunk}"
       - id: upstream
         operation: git.ahead_behind
-        arguments: {repo: "${name}", from: "${steps.info.output.trunk}", to: "${steps.info.output.remote}/${steps.info.output.trunk}"}
+        arguments: {repo: "${name}", from: "${steps.active_branch.output}", to: "${steps.info.output.remote}/${steps.active_branch.output}"}
+        fallback:
+          - id: upstream_trunk
+            operation: git.ahead_behind
+            arguments: {repo: "${name}", from: "${steps.active_branch.output}", to: "${steps.info.output.remote}/${steps.info.output.trunk}"}
       - id: trees
         operation: git.worktrees
         arguments: {repo: "${name}"}
@@ -97,6 +109,7 @@ output_schema:
             properties:
               info: {type: string, enum: [returned]}
               state: {type: string, enum: [returned]}
+              active_branch: {type: string, enum: [returned]}
               upstream: {type: string, enum: [returned]}
               trees: {type: string, enum: [returned]}
               report: {type: string, enum: [returned]}

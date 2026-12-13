@@ -637,6 +637,7 @@ pub(crate) fn dataset_command(op: &Op, client: &mut Client) -> i32 {
             "file":file, "ritual":op.dataset_ritual, "since":op.since,
             "until":op.dataset_until, "outcome":op.dataset_outcome,
             "replace":op.replace, "fingerprints_only":op.fingerprints_only,
+            "r_core":op.r_core,
         })));
     finish(result, op.json, |d| {
         println!("Exported {} to {}.", count(d["lines"].as_u64().unwrap_or(0), "record", "records"), s(d, "file"));

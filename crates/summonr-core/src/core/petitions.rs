@@ -8,6 +8,153 @@ const REASONING_FIELDS: &[&str] = &["because", "reason", "basis"];
 /// How long an approved write (and its digest re-check) may take.
 const APPROVED_WRITE_TIME: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// Normalize and confine a relative target path from a held write payload.
+/// Rejects empty paths, NUL bytes, leading `/`, backslash traversal, and `..`.
+pub(crate) fn normalize_confined_target_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("target path is empty".into());
+    }
+    if trimmed.contains('\0') {
+        return Err("target path contains NUL byte".into());
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') {
+        return Err(format!("target path `{trimmed}` escapes repository root"));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                return Err(format!(
+                    "target path `{trimmed}` contains disallowed parent traversal `..`"
+                ));
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("target path `{trimmed}` resolves to empty path"));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Validate a symbol suffix for Leyline claims: reject control chars,
+/// whitespace, path separators, quotes, and shell/prompt delimiter chars.
+fn validate_claim_symbol(sym: &str) -> Result<&str, String> {
+    let trimmed = sym.trim();
+    if trimmed.is_empty() {
+        return Err("symbol must not be empty".into());
+    }
+    if trimmed.len() > 256 {
+        return Err("symbol exceeds maximum length (256)".into());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '\0' | '<' | '>' | ';' | '|' | '$' | '`' | '\\' | '/' | '"' | '\''
+            )
+    }) {
+        return Err(format!(
+            "symbol `{trimmed}` contains disallowed control or delimiter characters"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Verify that `norm` under `root` does not traverse any symlink escaping `root`.
+fn check_no_escaping_symlink(root_str: &str, norm: &str) -> Result<(), String> {
+    let root_path = std::path::Path::new(root_str);
+    if !root_path.exists() {
+        return Ok(());
+    }
+    let canonical_root = std::fs::canonicalize(root_path)
+        .map_err(|e| format!("cannot canonicalize root `{root_str}`: {e}"))?;
+    let mut cur = root_path.to_path_buf();
+    for seg in norm.split('/') {
+        cur.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                match std::fs::canonicalize(&cur) {
+                    Ok(resolved) if resolved.starts_with(&canonical_root) => {}
+                    _ => {
+                        return Err(format!(
+                            "target path `{norm}` traverses escaping symlink under root"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministically infer Leyline claim targets from a held write payload.
+/// Returns `Ok(map)` of `claim_id -> symbol_id` (where `claim_id` is
+/// `auto:<normalized_path>`), or `Err(reason)` if a path is missing,
+/// ambiguous, attempts traversal, uses an invalid symbol, or escapes via symlink.
+pub(crate) fn infer_leyline_claims_from_payload(
+    operation: &str,
+    args: &Value,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut inferred = std::collections::BTreeMap::new();
+    let mut raw_paths: Vec<String> = Vec::new();
+    for key in ["path", "file", "target_path"] {
+        if let Some(v) = args.get(key) {
+            match v.as_str() {
+                Some(s) => raw_paths.push(s.to_string()),
+                None => return Err(format!("target field `{key}` must be a string")),
+            }
+        }
+    }
+    if let Some(patch) = args.get("patch").and_then(Value::as_str) {
+        for line in patch.lines() {
+            let parsed = line
+                .strip_prefix("+++ ")
+                .map(|rest| (rest, "b/"))
+                .or_else(|| line.strip_prefix("--- ").map(|rest| (rest, "a/")));
+            if let Some((rest, prefix)) = parsed {
+                let candidate = rest.trim().split('\t').next().unwrap_or("").trim();
+                if candidate.is_empty() || candidate == "/dev/null" {
+                    continue;
+                }
+                let stripped = candidate.strip_prefix(prefix).unwrap_or(candidate);
+                raw_paths.push(stripped.to_string());
+            }
+        }
+    }
+    if raw_paths.is_empty() {
+        return Err(format!(
+            "cannot auto-infer Leyline claim target for `{operation}`: missing target path field"
+        ));
+    }
+    let symbol_suffix = match args.get("symbol") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(validate_claim_symbol(s)?),
+        Some(_) => return Err("symbol field must be a string".into()),
+    };
+    let root_opt = args
+        .get("root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    for raw in raw_paths {
+        let norm = normalize_confined_target_path(&raw)?;
+        if let Some(root_str) = root_opt {
+            check_no_escaping_symlink(root_str, &norm)?;
+        }
+        let symbol_id = match symbol_suffix {
+            Some(sym) => format!("{norm}:{sym}"),
+            None => norm.clone(),
+        };
+        inferred.insert(format!("auto:{norm}"), symbol_id);
+    }
+    Ok(inferred)
+}
+
 impl Core {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn propose(
@@ -368,35 +515,65 @@ impl Core {
                 actor
             }
         };
-        if permit && !by_caller {
-            let decider = super::principal::require_principal()?;
-            let org_active = !matches!(
-                self.org_mode(),
-                Ok(org::OrgMode::Off | org::OrgMode::Initialized)
-            );
-            for pet in &chosen {
-                if pet.operation == "authority.grant" {
-                    if org_active {
-                        self.authorize(&decider, &super::principal::Act::Rpc { method: "grant" })?;
+        if permit {
+            if by_caller {
+                for pet in &chosen {
+                    if pet.operation == "cantrip.cutover" {
+                        return Err(RpcErr::new(
+                            "not_authorized",
+                            4,
+                            format!(
+                                "cantrip cutover petition `{}` requires explicit owner permit",
+                                pet.id
+                            ),
+                        ));
                     }
-                    let reagent = pet.arguments["reagent"].as_str().unwrap_or("");
-                    let action = pet.arguments["action"].as_str().unwrap_or("");
-                    let on = pet.arguments.get("on").cloned().unwrap_or_else(|| json!({}));
-                    let into = pet.arguments.get("into").cloned().unwrap_or_else(|| json!({}));
-                    let grant_req: requests::Grant = decode(json!({
-                        "ritual": pet.ritual,
-                        "scopes": [{"reagent": reagent, "select": [action]}],
-                        "on": on,
-                        "into": into,
-                    }))?;
-                    let effective_atoms = self.compute_effective_grant_atoms(&grant_req)?;
-                    self.authorize(
-                        &decider,
-                        &super::principal::Act::Grant {
-                            ritual: &pet.ritual,
-                            atoms: &effective_atoms,
-                        },
-                    )?;
+                }
+            } else {
+                let decider = super::principal::require_principal()?;
+                let org_active = !matches!(
+                    self.org_mode(),
+                    Ok(org::OrgMode::Off | org::OrgMode::Initialized)
+                );
+                for pet in &chosen {
+                    if pet.operation == "cantrip.cutover"
+                        && decider != super::principal::PrincipalId::Owner
+                    {
+                        return Err(RpcErr::new(
+                            "not_authorized",
+                            4,
+                            format!(
+                                "cantrip cutover petition `{}` requires explicit owner permit",
+                                pet.id
+                            ),
+                        ));
+                    }
+                    if pet.operation == "authority.grant" {
+                        if org_active {
+                            self.authorize(
+                                &decider,
+                                &super::principal::Act::Rpc { method: "grant" },
+                            )?;
+                        }
+                        let reagent = pet.arguments["reagent"].as_str().unwrap_or("");
+                        let action = pet.arguments["action"].as_str().unwrap_or("");
+                        let on = pet.arguments.get("on").cloned().unwrap_or_else(|| json!({}));
+                        let into = pet.arguments.get("into").cloned().unwrap_or_else(|| json!({}));
+                        let grant_req: requests::Grant = decode(json!({
+                            "ritual": pet.ritual,
+                            "scopes": [{"reagent": reagent, "select": [action]}],
+                            "on": on,
+                            "into": into,
+                        }))?;
+                        let effective_atoms = self.compute_effective_grant_atoms(&grant_req)?;
+                        self.authorize(
+                            &decider,
+                            &super::principal::Act::Grant {
+                                ritual: &pet.ritual,
+                                atoms: &effective_atoms,
+                            },
+                        )?;
+                    }
                 }
             }
         }
@@ -567,6 +744,10 @@ impl Core {
                         "error": "this authority petition has no ritual content hash. File a new request."
                     })),
                 }
+            } else if pet.operation == "cantrip.cutover" {
+                let outcome = self.apply_cantrip_cutover(&pet);
+                self.pin_table.remove(&id);
+                outcome
             } else {
                 let outcome = self.apply_held_write(&pet, deadline);
                 self.pin_table.remove(&id);
@@ -934,7 +1115,41 @@ impl Core {
                     return Err(unverifiable());
                 }
             }
-            for required in guarded.iter().filter_map(|ritual| self.cfg.petitions.leyline_claims.get(ritual)) {
+            // Build the union of auto-inferred claims (when enabled) and explicit
+            // owner-configured claims. Explicit owner config is NEVER weakened.
+            let mut claim_sets: Vec<std::collections::BTreeMap<String, String>> = Vec::new();
+            let auto_inferred = if self.cfg.petitions.auto_infer_leyline_claims {
+                match infer_leyline_claims_from_payload(&pet.operation, &dispatch_args) {
+                    Ok(map) => Some(map),
+                    Err(reason) => {
+                        return Err(Fail::Stale {
+                            current: None,
+                            message: format!("auto-inferred Leyline claim failed closed: {reason}"),
+                        });
+                    }
+                }
+            } else {
+                None
+            };
+            for explicit in guarded.iter().filter_map(|ritual| self.cfg.petitions.leyline_claims.get(ritual)) {
+                if explicit.is_empty() {
+                    return Err(Fail::Stale {
+                        current: None,
+                        message: "Leyline claims are stale, suspended or unverifiable".into(),
+                    });
+                }
+                let mut merged = auto_inferred.clone().unwrap_or_default();
+                for (k, v) in explicit {
+                    merged.insert(k.clone(), v.clone());
+                }
+                claim_sets.push(merged);
+            }
+            if claim_sets.is_empty() {
+                if let Some(inferred) = auto_inferred {
+                    claim_sets.push(inferred);
+                }
+            }
+            for required in &claim_sets {
                 let stale = || Fail::Stale {
                     current: None,
                     message: "Leyline claims are stale, suspended or unverifiable".into(),

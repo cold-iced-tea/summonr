@@ -197,7 +197,7 @@ pub enum ScopeKind {
 pub fn builtin_scope_kind(reagent: &str) -> Option<ScopeKind> {
     match reagent {
         "data" | "lot" | "colab" => Some(ScopeKind::None),
-        "file" | "sight" => Some(ScopeKind::DirectoryRoot),
+        "file" | "sight" | "delete_scan" => Some(ScopeKind::DirectoryRoot),
         "http" => Some(ScopeKind::Origin),
         "mail" => Some(ScopeKind::MailFolder),
         "git" | "gh" | "trial" => Some(ScopeKind::Named("repo")),

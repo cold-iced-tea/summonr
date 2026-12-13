@@ -233,6 +233,53 @@ pub fn save(path: &Path, c: &Cassette) -> Result<(), String> {
     })
 }
 
+/// Atomically write a 0o600 owner-only sidecar JSON file under `state_dir/subdir/name.json`.
+/// Enforces 0o700 on `dir`, uses a unique `PID + atomic counter` temp file with `create_new(true)`,
+/// and refuses symlinked target paths.
+pub fn write_sidecar_json(
+    state_dir: &Path,
+    subdir: &str,
+    safe_name: &str,
+    body: &[u8],
+) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let dir = state_dir.join(subdir);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+
+    let path = dir.join(format!("{safe_name}.json"));
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to write sidecar over symlink: {}", path.display()),
+            ));
+        }
+    }
+
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{safe_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(body)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(path)
+}
+
 /// Use only the adapter's returned bytes or digest, even on live runs.
 /// Parsed JSON cannot reconstruct the spelling of the source document.
 pub fn read_digest(op: &str, out: &Value) -> Option<String> {

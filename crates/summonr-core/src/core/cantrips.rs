@@ -227,30 +227,41 @@ impl Core {
 
         let row: Option<(String, String, String)> = {
             let db = self.db.lock().unwrap();
-            let exact = db
-                .query_row(
-                    "SELECT owner, hash, def FROM cantrips WHERE owner=?1 AND name=?2",
-                    params![owner, name],
+            if let Some(target_hash) = name.strip_prefix("@sha256:") {
+                // Unison-style content-addressed relocatable cantrip lookup by hash.
+                db.query_row(
+                    "SELECT owner, hash, def FROM cantrips WHERE owner=?1 AND hash=?2",
+                    params![owner, target_hash],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
-                .map_err(storage_error)?;
-            if exact.is_some() || familiar.is_some() {
-                exact
+                .map_err(storage_error)?
             } else {
-                // Local owner may cast a unique cantrip learned by any familiar.
-                let mut st = db
-                    .prepare("SELECT owner, hash, def FROM cantrips WHERE name=?1 ORDER BY owner")
+                let exact = db
+                    .query_row(
+                        "SELECT owner, hash, def FROM cantrips WHERE owner=?1 AND name=?2",
+                        params![owner, name],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
                     .map_err(storage_error)?;
-                let matches: Vec<(String, String, String)> = st
-                    .query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .map_err(storage_error)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(storage_error)?;
-                if matches.len() == 1 {
-                    matches.into_iter().next()
+                if exact.is_some() || familiar.is_some() {
+                    exact
                 } else {
-                    None
+                    // Local owner may cast a unique cantrip learned by any familiar.
+                    let mut st = db
+                        .prepare("SELECT owner, hash, def FROM cantrips WHERE name=?1 ORDER BY owner")
+                        .map_err(storage_error)?;
+                    let matches: Vec<(String, String, String)> = st
+                        .query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .map_err(storage_error)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(storage_error)?;
+                    if matches.len() == 1 {
+                        matches.into_iter().next()
+                    } else {
+                        None
+                    }
                 }
             }
         };
@@ -334,6 +345,193 @@ impl Core {
                 "forgotten": true,
             }))
         })
+    }
+
+    /// Stage a content-addressed cantrip cutover petition pinned to exact
+    /// `pre_hash` and `post_hash`. Activation requires explicit owner `permit`.
+    pub(super) fn cantrip_stage_cutover(
+        &self,
+        params: Value,
+        familiar: Option<&str>,
+    ) -> Result<Value, RpcErr> {
+        self.storage_health()?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct CutoverReq {
+            definition: String,
+            expected_pre_hash: String,
+        }
+        impl requests::Validate for CutoverReq {
+            fn validate(&self) -> Result<(), String> {
+                if self.definition.trim().is_empty()
+                    || self.definition.len() > MAX_CANTRIP_DEFINITION_BYTES
+                {
+                    return Err("cantrip definition must be nonempty and within size limit".into());
+                }
+                if self.expected_pre_hash.trim().is_empty() {
+                    return Err("expected_pre_hash must be nonempty".into());
+                }
+                Ok(())
+            }
+        }
+        let CutoverReq {
+            definition,
+            expected_pre_hash,
+        } = decode(params)?;
+        let owner = cantrip_owner(familiar)?;
+        let def = ritual::parse_file(&definition).map_err(RpcErr::invalid)?;
+        if !def.direct_child_refs().is_empty()
+            || !def.requires.is_empty()
+            || def.reagents.keys().any(|r| r != "data")
+        {
+            return Err(RpcErr::invalid(
+                "cantrip cutover requires a strictly pure `data.*` definition",
+            ));
+        }
+        let InlineContract {
+            def,
+            effects,
+            return_types,
+            warnings,
+        } = self.prepare_inline(def, &|_, _| None)?;
+        let report = ritual::ValidationReport {
+            effects,
+            return_types,
+            warnings,
+        };
+        if !ritual::is_offline_executable(&def, &report) {
+            return Err(RpcErr::invalid(
+                "cantrip cutover requires a pure deterministic definition",
+            ));
+        }
+        let canonical = ritual::canonical_json(&def);
+        let post_hash = sha256_hex(canonical.as_bytes());
+        let name = def.ritual.clone();
+        let description = def.description.clone();
+        let live_hash: Option<String> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT hash FROM cantrips WHERE owner=?1 AND name=?2",
+                params![owner, name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some(live_hash) = live_hash else {
+            return Err(RpcErr::not_found(format!(
+                "no existing cantrip `{name}` for `{owner}` to cut over"
+            )));
+        };
+        if live_hash != expected_pre_hash {
+            return Err(RpcErr::conflict(format!(
+                "cantrip `{name}` pre_hash mismatch: expected `{expected_pre_hash}`, live is `{live_hash}`"
+            )));
+        }
+        let args = json!({
+            "owner": owner,
+            "name": name,
+            "pre_hash": live_hash,
+            "post_hash": post_hash,
+            "definition": definition,
+            "canonical": canonical,
+            "description": description,
+        });
+        let pid = self.propose(
+            "",
+            &name,
+            "cutover",
+            "cantrip.cutover",
+            "write",
+            &args,
+            None,
+            &[],
+            &json!({"pre_hash": live_hash, "post_hash": post_hash}),
+            &[],
+            Some(&live_hash),
+            false,
+            None,
+            None,
+            &["step"],
+        )?;
+        Ok(json!({
+            "petition": pid,
+            "name": name,
+            "owner": owner,
+            "pre_hash": live_hash,
+            "post_hash": post_hash,
+            "content_address": format!("@sha256:{post_hash}"),
+        }))
+    }
+
+    /// Apply a staged `cantrip.cutover` petition. Enforces owner-only permit
+    /// and verifies exact `pre_hash` and `post_hash` pins (refusing stale,
+    /// downgraded, or replayed cutovers with `PetitionState::Stale`).
+    pub(super) fn apply_cantrip_cutover(&self, pet: &Petition) -> (PetitionState, Value) {
+        let who = match principal::require_principal() {
+            Ok(p) => p,
+            Err(e) => return (PetitionState::Failed, json!({"error": e.message})),
+        };
+        if who != principal::PrincipalId::Owner {
+            return (
+                PetitionState::Failed,
+                json!({"error": "cantrip cutover activation requires explicit owner permit"}),
+            );
+        }
+        let owner = pet.arguments["owner"].as_str().unwrap_or("");
+        let name = pet.arguments["name"].as_str().unwrap_or("");
+        let pre_hash = pet.arguments["pre_hash"].as_str().unwrap_or("");
+        let post_hash = pet.arguments["post_hash"].as_str().unwrap_or("");
+        let definition = pet.arguments["definition"].as_str().unwrap_or("");
+        let canonical = pet.arguments["canonical"].as_str().unwrap_or("");
+        let description = pet.arguments["description"].as_str().unwrap_or("");
+        if owner.is_empty()
+            || name.is_empty()
+            || pre_hash.is_empty()
+            || post_hash.is_empty()
+            || sha256_hex(canonical.as_bytes()) != post_hash
+        {
+            return (
+                PetitionState::Stale,
+                json!({"error": "cantrip cutover post_hash pin mismatch"}),
+            );
+        }
+        let now = now_ms();
+        let res = self.db.tx_immediate(|tx| {
+            let live_hash: Option<String> = tx
+                .query_row(
+                    "SELECT hash FROM cantrips WHERE owner=?1 AND name=?2",
+                    params![owner, name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if live_hash.as_deref() != Some(pre_hash) {
+                return Err(RpcErr::conflict(format!(
+                    "stale cantrip cutover: expected pre_hash `{pre_hash}`, live is `{}`",
+                    live_hash.as_deref().unwrap_or("<missing>")
+                )));
+            }
+            tx.execute(
+                "UPDATE cantrips SET hash=?3, source=?4, def=?5, description=?6, created=?7 WHERE owner=?1 AND name=?2",
+                params![owner, name, post_hash, definition, canonical, description, now],
+            )?;
+            self.audit_mutation(
+                tx,
+                "cantrip.cutover",
+                &format!("{owner}/{name}"),
+                json!({"pre_hash": pre_hash, "post_hash": post_hash}),
+            )?;
+            Ok(())
+        });
+        match res {
+            Ok(()) => (
+                PetitionState::Applied,
+                json!({"name": name, "owner": owner, "pre_hash": pre_hash, "post_hash": post_hash}),
+            ),
+            Err(e) if e.exit == 5 => (PetitionState::Stale, json!({"error": e.message})),
+            Err(e) => (PetitionState::Failed, json!({"error": e.message})),
+        }
     }
 }
 

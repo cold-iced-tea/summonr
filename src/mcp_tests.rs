@@ -1684,3 +1684,23 @@ fn stdio_stops_at_frame_limit_before_eof() {
     assert_eq!(serve_lines(&link, &mut input, out), 2);
     assert!(input.limit() > 0);
 }
+
+#[test]
+fn mcp_retrieval_shadow_emits_strictly_symbolic_errors() {
+    let ok = verify_mcp_retrieval_shadow("src/a.rs:f", "TRUE", "TRUE", Some("abc"), Some("abc")).unwrap();
+    assert_eq!(ok["status"], "ok");
+
+    let stale = verify_mcp_retrieval_shadow("src/a.rs:f", "TRUE", "DIRTY_SUSPENDED", None, None).unwrap_err();
+    assert_eq!(
+        stale.message,
+        "@err(code=SHADOW_STATUS_MISMATCH,sym=src/a.rs:f,expected=TRUE,actual=DIRTY_SUSPENDED)"
+    );
+    assert!(!stale.message.contains(' '), "must contain zero natural-language phrases");
+
+    let hash_err = verify_mcp_retrieval_shadow("src/a.rs:f", "TRUE", "TRUE", Some("h1"), Some("h2")).unwrap_err();
+    assert_eq!(
+        hash_err.message,
+        "@err(code=SHADOW_HASH_MISMATCH,sym=src/a.rs:f,expected=h1,actual=h2)"
+    );
+    assert!(!hash_err.message.contains(' '));
+}

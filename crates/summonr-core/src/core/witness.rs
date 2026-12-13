@@ -636,3 +636,115 @@ pub fn compare_witness_records_with_local(records: &[WitnessRecord], local_head_
         "observations": records,
     })
 }
+
+/// Compute a deterministic SHA-256 Merkle root over an ordered slice of leaf
+/// hex digests (Roadmap #6: Autonomous Cross-Realm Witness Pacts).
+pub fn compute_merkle_root(leaves: &[String]) -> String {
+    if leaves.is_empty() {
+        return sha256_hex(b"summonr-empty-merkle-root");
+    }
+    let mut level: Vec<String> = leaves
+        .iter()
+        .map(|h| sha256_hex(format!("leaf:{h}").as_bytes()))
+        .collect();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            let left = &pair[0];
+            let right = pair.get(1).unwrap_or(left);
+            next.push(sha256_hex(format!("node:{left}:{right}").as_bytes()));
+        }
+        level = next;
+    }
+    level.pop().unwrap()
+}
+
+/// Signed cross-realm Merkle witness pact envelope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MerkleWitnessEnvelope {
+    pub realm: String,
+    pub seq: i64,
+    pub merkle_root: String,
+    pub signer_key: String,
+    pub signature: String,
+}
+
+const MERKLE_WITNESS_DOMAIN: &[u8] = b"summonr-merkle-witness/1\0";
+
+fn merkle_witness_signing_payload(realm: &str, seq: i64, merkle_root: &str) -> String {
+    format!("{realm}|{seq}|{merkle_root}")
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    if !s.len().is_multiple_of(2) {
+        return Err("odd-length hex signature".into());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "invalid hex in signature".into()))
+        .collect()
+}
+
+/// Sign a cross-realm Merkle root witness envelope with the core's Ed25519 key.
+pub fn sign_merkle_witness(
+    key: &crate::keys::Keypair,
+    realm: &str,
+    seq: i64,
+    merkle_root: &str,
+) -> MerkleWitnessEnvelope {
+    let payload = merkle_witness_signing_payload(realm, seq, merkle_root);
+    let sig = hex_encode(&key.sign(MERKLE_WITNESS_DOMAIN, payload.as_bytes()));
+    MerkleWitnessEnvelope {
+        realm: realm.to_string(),
+        seq,
+        merkle_root: merkle_root.to_string(),
+        signer_key: key.public().id(),
+        signature: sig,
+    }
+}
+
+/// Cryptographically verify a cross-realm Merkle witness envelope (no model
+/// trust). Refuses forged signatures, signer mismatches, mismatched Merkle
+/// roots, and replayed or downgraded sequence numbers (`seq <= last_seq`).
+pub fn verify_merkle_witness(
+    env: &MerkleWitnessEnvelope,
+    expected_key: &PublicKey,
+    expected_root: &str,
+    last_witnessed_seq: i64,
+) -> Result<(), String> {
+    if env.seq <= last_witnessed_seq {
+        return Err(format!(
+            "replayed or downgraded witness sequence: offered #{}, last witnessed #{last_witnessed_seq}",
+            env.seq
+        ));
+    }
+    if env.signer_key != expected_key.id() {
+        return Err(format!(
+            "witness signer key mismatch: offered `{}`, expected `{}`",
+            env.signer_key,
+            expected_key.id()
+        ));
+    }
+    if env.merkle_root != expected_root {
+        return Err(format!(
+            "witness merkle_root mismatch: offered `{}`, expected `{expected_root}`",
+            env.merkle_root
+        ));
+    }
+    let payload = merkle_witness_signing_payload(&env.realm, env.seq, &env.merkle_root);
+    let sig_bytes = hex_decode(&env.signature)?;
+    if !expected_key.verify(MERKLE_WITNESS_DOMAIN, payload.as_bytes(), &sig_bytes) {
+        return Err("witness cryptographic signature invalid".into());
+    }
+    Ok(())
+}

@@ -158,6 +158,8 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("cantrip_list", RpcGate::Open),
     ("cantrip_cast", RpcGate::Open),
     ("cantrip_forget", RpcGate::Open),
+    ("cantrip_stage_cutover", RpcGate::Open),
+    ("familiar_arbitrate", RpcGate::Open),
     ("drill", RpcGate::Open),
     ("drill_inline", RpcGate::Open),
     ("drill_draft", RpcGate::Open),
@@ -180,6 +182,7 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("fence_list", RpcGate::Open),
     ("fence_resolve", RpcGate::Conditional),
     ("petitions", RpcGate::Open),
+    ("petition_explain", RpcGate::Open),
     ("petition_decide", RpcGate::Conditional),
     ("petition_request", RpcGate::Open),
     // Possessions, gleaning, contracts, tools, shutdown

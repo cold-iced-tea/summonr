@@ -12,6 +12,9 @@ mod sandbox;
 mod experiments;
 mod job_service;
 mod petitions;
+pub mod petition_brief;
+pub mod arbitration;
+pub mod finish_gate;
 mod possessions;
 mod pools;
 mod presence;
@@ -23,7 +26,7 @@ mod familiars;
 mod operators;
 pub mod org;
 mod signed;
-mod witness;
+pub mod witness;
 pub mod pacts;
 mod reliquary;
 mod rites;
@@ -2125,6 +2128,8 @@ impl Core {
             "cantrip_list" => self.cantrip_list_as(p, None),
             "cantrip_cast" => self.cantrip_cast_as(p, None),
             "cantrip_forget" => self.cantrip_forget_as(p, None),
+            "cantrip_stage_cutover" => self.cantrip_stage_cutover(p, None),
+            "familiar_arbitrate" => self.familiar_arbitrate(p),
             "drill" => self.drill(p),
             "drill_inline" => self.drill_inline(p),
             "drill_draft" => self.drill_draft(p),
@@ -2146,6 +2151,7 @@ impl Core {
             "fence_list" => self.fence_list(p),
             "fence_resolve" => self.fence_resolve(p),
             "petitions" => Ok(json!(self.petitions(&decode(p)?)?)),
+            "petition_explain" => self.petition_explain(p),
             "petition_decide" => self.petition_decide(p),
             "petition_request" => self.petition_request(p),
             "possession_start" => self.possession_start(p),
@@ -3816,6 +3822,8 @@ mod assay_tests;
 mod attune_tests;
 #[cfg(test)]
 mod petition_tests;
+#[cfg(test)]
+mod wave2c_tests;
 #[cfg(test)]
 mod emend_tests;
 #[cfg(test)]

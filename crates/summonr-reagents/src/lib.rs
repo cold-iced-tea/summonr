@@ -19,6 +19,6 @@ pub mod reagent;
 pub mod reagents;
 
 pub use reagents::{
-    cmd_reagent, colab_reagent, file_reagent, gh_reagent, git_reagent, http_reagent, lot_reagent,
-    mcp_reagent, sight_reagent, trial_reagent, wasm_reagent,
+    cmd_reagent, colab_reagent, delete_scan_reagent, file_reagent, gh_reagent, git_reagent,
+    http_reagent, lot_reagent, mcp_reagent, sight_reagent, trial_reagent, wasm_reagent,
 };

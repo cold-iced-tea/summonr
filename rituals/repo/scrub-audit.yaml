@@ -1,0 +1,243 @@
+ritual: scrub-audit
+description: Deterministic 0-mana privacy scrub audit. Scans staged, working-tree, and untracked diffs/text for private home paths, emails, and owner identifiers using case-insensitive matching, failing closed on empty/omitted input and anchoring scrub_status=CLEAN or DIRTY in Summonr's evidence ledger.
+inputs:
+  diff_text: {type: string, default: ""}
+  untracked_text: {type: string, default: ""}
+  extra_patterns:
+    type: array
+    items: {type: string}
+    default: []
+reagents:
+  data: {select: [value, contains, switch, map, get, any, trim, case, replace, split, count, starts_with, ends_with, lines, filter, join]}
+requires: []
+mana: {requests: 0, tool_calls: 0, items: 500, time: 30s}
+steps:
+  # Fail closed if both diff_text and untracked_text are empty or omitted.
+  - id: diff_trimmed
+    operation: data.trim
+    arguments: {text: "${inputs.diff_text}"}
+  - id: untracked_trimmed
+    operation: data.trim
+    arguments: {text: "${inputs.untracked_text}"}
+  - id: empty_input
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.diff_trimmed.output == '' and steps.untracked_trimmed.output == ''"
+          then: true
+      else: false
+
+  - id: combined
+    operation: data.value
+    arguments:
+      value: "${inputs.diff_text}\n${inputs.untracked_text}"
+  - id: combined_lower
+    operation: data.case
+    arguments: {text: "${steps.combined.output}", mode: "lower"}
+
+  # Case-insensitive home-path detection (Unix, macOS, Windows with \ or /).
+  - id: has_home_unix
+    operation: data.contains
+    arguments: {value: "${steps.combined_lower.output}", needle: "/home/"}
+  - id: has_home_macos
+    operation: data.contains
+    arguments: {value: "${steps.combined_lower.output}", needle: "/users/"}
+  - id: has_home_win_bs
+    operation: data.contains
+    arguments: {value: "${steps.combined_lower.output}", needle: "c:\\users\\"}
+  - id: has_home_win_fs
+    operation: data.contains
+    arguments: {value: "${steps.combined_lower.output}", needle: "c:/users/"}
+  - id: has_home_win
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.has_home_win_bs.output or steps.has_home_win_fs.output"
+          then: true
+      else: false
+
+  # Case-insensitive general email detection: first narrow to lines containing `@`
+  # (keeps token count tiny even on large diffs), then normalize delimiters and
+  # detect any token matching <non-empty>@<non-empty>.<non-empty>.
+  - id: all_lines
+    operation: data.lines
+    arguments: {text: "${steps.combined_lower.output}"}
+  - id: at_lines_loop
+    each: line in steps.all_lines.output
+    keep: [kept]
+    steps:
+      - id: line_has_at
+        operation: data.contains
+        arguments: {value: "${line}", needle: "@"}
+      - id: kept
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.line_has_at.output"
+              then: "${line}"
+          else: ""
+  - id: at_lines_raw
+    operation: data.map
+    arguments:
+      values: "${steps.at_lines_loop.output}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/outputs/kept"}
+  - id: at_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.at_lines_raw.output}"
+      predicate: "item != ''"
+  - id: at_text
+    operation: data.join
+    arguments: {values: "${steps.at_lines.output}", separator: " "}
+  - id: norm_cr
+    operation: data.replace
+    arguments: {text: "${steps.at_text.output}", from: "\r", to: " "}
+  - id: norm_tab
+    operation: data.replace
+    arguments: {text: "${steps.norm_cr.output}", from: "\t", to: " "}
+  - id: norm_lt
+    operation: data.replace
+    arguments: {text: "${steps.norm_tab.output}", from: "<", to: " "}
+  - id: norm_gt
+    operation: data.replace
+    arguments: {text: "${steps.norm_lt.output}", from: ">", to: " "}
+  - id: norm_dq
+    operation: data.replace
+    arguments: {text: "${steps.norm_gt.output}", from: "\"", to: " "}
+  - id: norm_sq
+    operation: data.replace
+    arguments: {text: "${steps.norm_dq.output}", from: "'", to: " "}
+  - id: norm_comma
+    operation: data.replace
+    arguments: {text: "${steps.norm_sq.output}", from: ",", to: " "}
+  - id: norm_semi
+    operation: data.replace
+    arguments: {text: "${steps.norm_comma.output}", from: ";", to: " "}
+  - id: norm_lparen
+    operation: data.replace
+    arguments: {text: "${steps.norm_semi.output}", from: "(", to: " "}
+  - id: norm_rparen
+    operation: data.replace
+    arguments: {text: "${steps.norm_lparen.output}", from: ")", to: " "}
+  - id: norm_colon
+    operation: data.replace
+    arguments: {text: "${steps.norm_rparen.output}", from: ":", to: " "}
+  - id: raw_tokens
+    operation: data.split
+    arguments: {text: "${steps.norm_colon.output}", separator: " "}
+  - id: tokens
+    operation: data.filter
+    arguments:
+      values: "${steps.raw_tokens.output}"
+      predicate: "item != ''"
+
+  - id: email_check_loop
+    each: tok in steps.tokens.output
+    keep: [is_email]
+    steps:
+      - id: has_at
+        operation: data.contains
+        arguments: {value: "${tok}", needle: "@"}
+      - id: parts
+        operation: data.split
+        arguments: {text: "${tok}", separator: "@"}
+      - id: parts_count
+        operation: data.count
+        arguments: {value: "${steps.parts.output}"}
+      - id: local_part
+        operation: data.get
+        arguments: {value: "${steps.parts.output}", path: "/0", default: ""}
+      - id: domain_part
+        operation: data.get
+        arguments: {value: "${steps.parts.output}", path: "/1", default: ""}
+      - id: domain_has_dot
+        operation: data.contains
+        arguments: {value: "${steps.domain_part.output}", needle: "."}
+      - id: domain_starts_dot
+        operation: data.starts_with
+        arguments: {text: "${steps.domain_part.output}", prefix: "."}
+      - id: domain_ends_dot
+        operation: data.ends_with
+        arguments: {text: "${steps.domain_part.output}", suffix: "."}
+      - id: is_email
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.has_at.output and steps.parts_count.output == 2 and steps.local_part.output != '' and steps.domain_part.output != '' and steps.domain_has_dot.output and not steps.domain_starts_dot.output and not steps.domain_ends_dot.output"
+              then: true
+          else: false
+
+  - id: email_hit_flags
+    operation: data.map
+    arguments:
+      values: "${steps.email_check_loop.output}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/outputs/is_email"}
+  - id: email_hits
+    operation: data.any
+    arguments: {values: "${steps.email_hit_flags.output}"}
+
+  # Case-insensitive extra pattern checks.
+  - id: extra_hits_loop
+    each: pat in inputs.extra_patterns
+    keep: [matched]
+    steps:
+      - id: pat_lower
+        operation: data.case
+        arguments: {text: "${pat}", mode: "lower"}
+      - id: matched
+        operation: data.contains
+        arguments: {value: "${steps.combined_lower.output}", needle: "${steps.pat_lower.output}"}
+  - id: extra_hit_flags
+    operation: data.map
+    arguments:
+      values: "${steps.extra_hits_loop.output}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/outputs/matched"}
+  - id: has_extra_hit
+    operation: data.any
+    arguments: {values: "${steps.extra_hit_flags.output}"}
+
+  - id: has_any
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.empty_input.output or steps.has_home_unix.output or steps.has_home_macos.output or steps.has_home_win.output or steps.email_hits.output or steps.has_extra_hit.output"
+          then: true
+      else: false
+  - id: scrub_status
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.has_any.output"
+          then: "DIRTY"
+      else: "CLEAN"
+output_schema:
+  type: object
+  required: [scrub_status, zero_mana, findings]
+  additionalProperties: false
+  properties:
+    scrub_status: {type: string, enum: [CLEAN, DIRTY]}
+    zero_mana: {type: boolean}
+    findings:
+      type: object
+      required: [empty_input, home_unix, home_macos, home_win, email_hits, extra_hits]
+      additionalProperties: false
+      properties:
+        empty_input: {type: boolean}
+        home_unix: {type: boolean}
+        home_macos: {type: boolean}
+        home_win: {type: boolean}
+        email_hits: {type: boolean}
+        extra_hits: {type: boolean}
+return:
+  scrub_status: "${steps.scrub_status.output}"
+  zero_mana: true
+  findings:
+    empty_input: "${steps.empty_input.output}"
+    home_unix: "${steps.has_home_unix.output}"
+    home_macos: "${steps.has_home_macos.output}"
+    home_win: "${steps.has_home_win.output}"
+    email_hits: "${steps.email_hits.output}"
+    extra_hits: "${steps.has_extra_hit.output}"

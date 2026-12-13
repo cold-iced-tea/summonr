@@ -384,13 +384,58 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 .ok_or_else(|| crate::syntax_at(1, "name the petition ID: petition show ID"))
                 .and_then(|id| {
                     let all = client.call("petitions", json!({"status": "all"}))?;
-                    all.as_array()
+                    let mut entry = all
+                        .as_array()
                         .and_then(|list| list.iter().find(|p| s(p, "id") == id).cloned())
-                        .ok_or_else(|| RpcErr::not_found(format!("no petition `{id}`")))
+                        .ok_or_else(|| RpcErr::not_found(format!("no petition `{id}`")))?;
+                    if op.explain {
+                        let mut params = json!({"id": id});
+                        if let Some(t) = op.timeout.as_deref() {
+                            if let Ok(ms) = util::parse_duration(t) {
+                                params["timeout_ms"] = json!(ms);
+                            }
+                        }
+                        if let Ok(brief) = client.call("petition_explain", params) {
+                            entry["explanation"] = brief;
+                        }
+                    }
+                    Ok(entry)
                 });
             finish(res, op.json, |d| {
                 for line in petition_list_lines(&json!([d])) {
                     println!("{line}");
+                }
+            })
+        }
+        Some("explain") => {
+            let res = op
+                .positionals
+                .get(1)
+                .cloned()
+                .ok_or_else(|| crate::syntax_at(1, "name the petition ID: petition explain ID"))
+                .and_then(|id| {
+                    let mut params = json!({"id": id});
+                    if let Some(t) = op.timeout.as_deref() {
+                        let ms = util::parse_duration(t)
+                            .map_err(RpcErr::invalid)?;
+                        params["timeout_ms"] = json!(ms);
+                    }
+                    client.call("petition_explain", params)
+                });
+            finish(res, op.json, |d| {
+                let l0 = &d["layer0"];
+                println!(
+                    "{} · {} ({}.{}) · status: {}",
+                    s(l0, "petition_id"),
+                    s(l0, "ritual"),
+                    s(l0, "reagent"),
+                    s(l0, "action"),
+                    s(d, "advisory_status"),
+                );
+                if let Some(primer) = d["layer1"]["plain_primer"].as_str() {
+                    println!("  primer: {primer}");
+                } else {
+                    println!("  advisory model unavailable (showing deterministic Layer 0 fact sheet)");
                 }
             })
         }
