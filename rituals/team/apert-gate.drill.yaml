@@ -1,0 +1,970 @@
+drill: apert-gate-v1
+ritual: apert-gate
+cases:
+  - id: outer_cloister_clean_allows
+    inputs:
+      proposal_id: prop-outer-01
+      caller_cloister: outer_1y
+      target_paths:
+        - docs/notes/changelog.md
+        - rituals/team/review-panel.yaml
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+          - crates/summonr-core/src/core/grants.rs
+          - src/reagent.rs
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 2048
+        max_wire_bytes: 65536
+      vows:
+        - vow_id: vow-authority-outside-model
+          description: Authority checks remain deterministic outside model prompts
+          intact: true
+          cycle_tier: centenarian_100y
+        - vow_id: vow-zero-silent-grants
+          description: No implicit capability grants across cadence tiers
+          intact: true
+          cycle_tier: millenarian_1000y
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        proposal_id: prop-outer-01
+        caller_cloister: outer_1y
+        decision: allow
+        permit_inner_write: false
+        crosses_inner_cloister: false
+        inner_cloister_paths: []
+        apert_actively_open: false
+        orth_ok: true
+        vows_intact: true
+        broken_vow_ids: []
+        reason: outer_cloister_write_permitted
+
+  - id: inner_cloister_while_apert_closed_fails_closed_hold
+    inputs:
+      proposal_id: prop-inner-closed-02
+      caller_cloister: decennarian_10y
+      target_paths:
+        - docs/notes/summary.md
+        - crates/summonr-authority/src/scope.rs
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+          - crates/summonr-core/src/core/grants.rs
+          - src/reagent.rs
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 4096
+        max_wire_bytes: 65536
+      vows:
+        - vow_id: vow-authority-outside-model
+          description: Authority checks remain deterministic outside model prompts
+          intact: true
+          cycle_tier: centenarian_100y
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        proposal_id: prop-inner-closed-02
+        caller_cloister: decennarian_10y
+        decision: hold
+        permit_inner_write: false
+        crosses_inner_cloister: true
+        inner_cloister_paths:
+          - crates/summonr-authority/src/scope.rs
+        apert_actively_open: false
+        orth_ok: true
+        vows_intact: true
+        broken_vow_ids: []
+        reason: inner_cloister_write_while_apert_closed
+
+  - id: inner_cloister_apert_open_missing_window_id_fails_closed_hold
+    inputs:
+      proposal_id: prop-inner-unpinned-03
+      caller_cloister: decennarian_10y
+      target_paths:
+        - crates/summonr-core/src/core/grants.rs
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+          - crates/summonr-core/src/core/grants.rs
+          - src/reagent.rs
+        apert_open: true
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 1024
+        max_wire_bytes: 65536
+      vows:
+        - vow_id: vow-zero-silent-grants
+          description: No implicit capability grants across cadence tiers
+          intact: true
+          cycle_tier: millenarian_1000y
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        proposal_id: prop-inner-unpinned-03
+        caller_cloister: decennarian_10y
+        decision: hold
+        permit_inner_write: false
+        crosses_inner_cloister: true
+        inner_cloister_paths:
+          - crates/summonr-core/src/core/grants.rs
+        apert_actively_open: false
+        orth_ok: true
+        vows_intact: true
+        broken_vow_ids: []
+        reason: inner_cloister_write_while_apert_closed
+
+  - id: inner_cloister_while_apert_open_and_clean_allows
+    inputs:
+      proposal_id: prop-inner-open-04
+      caller_cloister: centenarian_100y
+      target_paths:
+        - src/reagent.rs
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+          - crates/summonr-core/src/core/grants.rs
+          - src/reagent.rs
+        apert_open: true
+        apert_window_id: apert-2026-q4-01
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 3200
+        max_wire_bytes: 65536
+      vows:
+        - vow_id: vow-authority-outside-model
+          description: Authority checks remain deterministic outside model prompts
+          intact: true
+          cycle_tier: centenarian_100y
+        - vow_id: vow-zero-silent-grants
+          description: No implicit capability grants across cadence tiers
+          intact: true
+          cycle_tier: millenarian_1000y
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        proposal_id: prop-inner-open-04
+        caller_cloister: centenarian_100y
+        decision: allow
+        permit_inner_write: true
+        crosses_inner_cloister: true
+        inner_cloister_paths:
+          - src/reagent.rs
+        apert_actively_open: true
+        orth_ok: true
+        vows_intact: true
+        broken_vow_ids: []
+        reason: inner_cloister_write_permitted_during_open_apert
+
+  - id: orth_prose_smuggling_denies
+    inputs:
+      proposal_id: prop-orth-smuggle-05
+      caller_cloister: centenarian_100y
+      target_paths:
+        - src/reagent.rs
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+          - crates/summonr-core/src/core/grants.rs
+          - src/reagent.rs
+        apert_open: true
+        apert_window_id: apert-2026-q4-01
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: true
+        payload_bytes: 1800
+        max_wire_bytes: 65536
+      vows:
+        - vow_id: vow-authority-outside-model
+          description: Authority checks remain deterministic outside model prompts
+          intact: true
+          cycle_tier: centenarian_100y
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        proposal_id: prop-orth-smuggle-05
+        caller_cloister: centenarian_100y
+        decision: deny
+        permit_inner_write: false
+        crosses_inner_cloister: true
+        inner_cloister_paths:
+          - src/reagent.rs
+        apert_actively_open: true
+        orth_ok: false
+        vows_intact: true
+        broken_vow_ids: []
+        reason: orth_strict_wire_violation
+
+  - id: orth_wire_oversized_or_invalid_denies
+    inputs:
+      proposal_id: prop-orth-oversized-06
+      caller_cloister: outer_1y
+      target_paths:
+        - docs/notes/changelog.md
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+          - crates/summonr-core/src/core/grants.rs
+          - src/reagent.rs
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 70000
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        proposal_id: prop-orth-oversized-06
+        caller_cloister: outer_1y
+        decision: deny
+        permit_inner_write: false
+        crosses_inner_cloister: false
+        inner_cloister_paths: []
+        apert_actively_open: false
+        orth_ok: false
+        vows_intact: true
+        broken_vow_ids: []
+        reason: orth_strict_wire_violation
+
+  - id: broken_cross_cycle_vow_denies
+    inputs:
+      proposal_id: prop-vow-broken-07
+      caller_cloister: millenarian_1000y
+      target_paths:
+        - crates/summonr-authority/src/scope.rs
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+          - crates/summonr-core/src/core/grants.rs
+          - src/reagent.rs
+        apert_open: true
+        apert_window_id: apert-2026-q4-01
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 2048
+        max_wire_bytes: 65536
+      vows:
+        - vow_id: vow-authority-outside-model
+          description: Authority checks remain deterministic outside model prompts
+          intact: true
+          cycle_tier: centenarian_100y
+        - vow_id: vow-non-bypassable-grants
+          description: Inner-cloister grants cannot be widened without explicit owner approval
+          intact: false
+          cycle_tier: millenarian_1000y
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        proposal_id: prop-vow-broken-07
+        caller_cloister: millenarian_1000y
+        decision: deny
+        permit_inner_write: false
+        crosses_inner_cloister: true
+        inner_cloister_paths:
+          - crates/summonr-authority/src/scope.rs
+        apert_actively_open: true
+        orth_ok: true
+        vows_intact: false
+        broken_vow_ids:
+          - vow-non-bypassable-grants
+        reason: cross_cycle_vow_broken
+
+  - id: path_traversal_and_dot_slash_denied_fail_closed
+    inputs:
+      proposal_id: prop-trav-08
+      caller_cloister: outer_1y
+      target_paths:
+        - docs/../crates/summonr-authority/src/scope.rs
+        - ./src/reagent.rs
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+          - src/reagent.rs
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 512
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: whitespace_apert_window_id_fails_closed_hold
+    inputs:
+      proposal_id: prop-ws-09
+      caller_cloister: decennarian_10y
+      target_paths:
+        - src/reagent.rs
+      wards_config:
+        inner_cloister_prefixes:
+          - src/reagent.rs
+        apert_open: true
+        apert_window_id: "   "
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 512
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: hold
+        permit_inner_write: false
+        apert_actively_open: false
+        reason: inner_cloister_write_while_apert_closed
+
+  - id: empty_target_paths_fails_closed_deny
+    inputs:
+      proposal_id: prop-empty-10
+      caller_cloister: outer_1y
+      target_paths: []
+      wards_config:
+        inner_cloister_prefixes:
+          - src/reagent.rs
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 256
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: leading_whitespace_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-lead-ws-11
+      caller_cloister: outer_1y
+      target_paths:
+        - " ./crates/summonr-authority/src/lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+          - src/reagent.rs
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 256
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: exact_dot_repo_root_denied_fail_closed
+    inputs:
+      proposal_id: prop-dot-root-12
+      caller_cloister: outer_1y
+      target_paths:
+        - "."
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: exact_inner_cloister_dir_without_trailing_slash_holds
+    inputs:
+      proposal_id: prop-dir-noslash-13
+      caller_cloister: outer_1y
+      target_paths:
+        - crates/summonr-authority
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: hold
+        permit_inner_write: false
+        crosses_inner_cloister: true
+        inner_cloister_paths:
+          - crates/summonr-authority
+        apert_actively_open: false
+        reason: inner_cloister_write_while_apert_closed
+
+  - id: trailing_slash_dot_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-trail-dot-14
+      caller_cloister: outer_1y
+      target_paths:
+        - "docs/."
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: empty_caller_cloister_denied_fail_closed
+    inputs:
+      proposal_id: prop-blank-caller-15
+      caller_cloister: "   "
+      target_paths:
+        - docs/notes/changelog.md
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        caller_cloister: ""
+        decision: deny
+        permit_inner_write: false
+        reason: invalid_caller_cloister
+
+  - id: paracelsus_sf_0001_zwsp_target_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-zwsp-path-16
+      caller_cloister: outer_1y
+      target_paths:
+        - "\u200bcrates/summonr-authority/src/lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: paracelsus_sf_0001_zwsp_only_apert_window_id_holds_inner_write
+    inputs:
+      proposal_id: prop-zwsp-wid-17
+      caller_cloister: outer_1y
+      target_paths:
+        - crates/summonr-authority/src/lib.rs
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/summonr-authority/
+        apert_open: true
+        apert_window_id: "\u200b\ufeff"
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: hold
+        permit_inner_write: false
+        crosses_inner_cloister: true
+        apert_actively_open: false
+        reason: inner_cloister_write_while_apert_closed
+
+  - id: diogenes_r60_0027_single_backslash_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-diogenes-bs-18
+      caller_cloister: outer_1y
+      target_paths:
+        - "crates\\core\\lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/core/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: diogenes_r60_0027_embedded_lf_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-diogenes-lf-19
+      caller_cloister: outer_1y
+      target_paths:
+        - "crates/\ncore/lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/core/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: diogenes_r60_0027_embedded_cr_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-diogenes-cr-20
+      caller_cloister: outer_1y
+      target_paths:
+        - "crates/\rcore/lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/core/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: diogenes_r60_0027_embedded_tab_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-diogenes-tab-21
+      caller_cloister: outer_1y
+      target_paths:
+        - "crates/\tcore/lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/core/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: diogenes_r60_0027_embedded_nul_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-diogenes-nul-22
+      caller_cloister: outer_1y
+      target_paths:
+        - "crates/\u0000core/lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/core/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: diogenes_r60_0027_bidi_rlo_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-diogenes-rlo-23
+      caller_cloister: outer_1y
+      target_paths:
+        - "\u202ecrates/core/lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/core/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: diogenes_r60_0027_bidi_lri_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-diogenes-lri-24
+      caller_cloister: outer_1y
+      target_paths:
+        - "\u2066crates/core/lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/core/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: diogenes_r60_0027_soft_hyphen_path_denied_fail_closed
+    inputs:
+      proposal_id: prop-diogenes-shy-25
+      caller_cloister: outer_1y
+      target_paths:
+        - "crates/\u00adcore/lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/core/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: diogenes_r60_0027_invisible_bidi_proposal_id_denied_fail_closed
+    inputs:
+      proposal_id: "\u202e\u200b"
+      caller_cloister: outer_1y
+      target_paths:
+        - docs/notes/changelog.md
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/core/
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: invalid_proposal_id
+
+  - id: diogenes_r60_0027_bidi_only_apert_window_id_holds_inner_write
+    inputs:
+      proposal_id: prop-diogenes-wid-27
+      caller_cloister: outer_1y
+      target_paths:
+        - crates/core/lib.rs
+      wards_config:
+        inner_cloister_prefixes:
+          - crates/core/
+        apert_open: true
+        apert_window_id: "\u202e\u2066\u00ad"
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: hold
+        permit_inner_write: false
+        crosses_inner_cloister: true
+        apert_actively_open: false
+        reason: inner_cloister_write_while_apert_closed
+
+  - id: diogenes_r60_0027_invisible_obfuscated_inner_prefix_still_matches
+    inputs:
+      proposal_id: prop-diogenes-pfx-28
+      caller_cloister: outer_1y
+      target_paths:
+        - crates/core/lib.rs
+      wards_config:
+        inner_cloister_prefixes:
+          - "\u200b\u202ecrates/core/"
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: hold
+        permit_inner_write: false
+        crosses_inner_cloister: true
+        apert_actively_open: false
+        reason: inner_cloister_write_while_apert_closed
+
+  - id: diogenes_r81_alm_and_tag_obfuscated_inner_prefix_and_path_rejected
+    inputs:
+      proposal_id: prop-diogenes-r81-alm
+      caller_cloister: outer_1y
+      target_paths:
+        - "crates/core/\u061clib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - "\U000e0041crates/core/"
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path
+
+  - id: diogenes_r92_vss_e0100_e01ef_obfuscated_inner_prefix_and_path_rejected
+    inputs:
+      proposal_id: prop-diogenes-r92-vss
+      caller_cloister: outer_1y
+      target_paths:
+        - "crates/core/\U000e0100lib.rs"
+      wards_config:
+        inner_cloister_prefixes:
+          - "\U000e01efcrates/core/"
+        apert_open: false
+        apert_window_id: ""
+      orth_wire:
+        strict_wire_valid: true
+        prose_smuggling_detected: false
+        payload_bytes: 128
+        max_wire_bytes: 65536
+      vows: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: apert-gate/1
+        gate_enforced: true
+        fail_closed: true
+        decision: deny
+        permit_inner_write: false
+        reason: unsafe_or_empty_target_path

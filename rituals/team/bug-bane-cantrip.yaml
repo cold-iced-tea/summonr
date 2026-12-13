@@ -1,0 +1,951 @@
+language_version: 1
+ritual: bug-bane-cantrip
+description: >-
+  Deterministic 0-mana pre-review defect-pattern screener (bug-bane-cantrip/1)
+  transmuted from verified overnight org-wide bug corpus shards across marain,
+  leyline, scry, summonr, and summonr-team. Pure data pipeline with zero model
+  calls, zero side effects, and advisory_only: true. Glossary for cold readers:
+  a bane is a recurring deterministic defect pattern mined from real verified
+  bug fixes; a cantrip is a fast, zero-mana static pre-filter that screens
+  candidate diffs or snippets for known banes before human or semantic review.
+  Passing this cantrip never substitutes for semantic review or owner approval.
+inputs:
+  diff_text: {type: string}
+  diff_added_only: {type: boolean, default: true}
+  target_repo: {type: string, default: "summonr"}
+requires: []
+mana: {requests: 0, tokens: 0, time: 30s}
+steps:
+  - id: raw_lines
+    operation: data.lines
+    arguments: {text: "${inputs.diff_text}"}
+
+  - id: raw_non_empty
+    operation: data.filter
+    arguments:
+      values: "${steps.raw_lines.output}"
+      predicate: 'trim(item) != ""'
+
+  - id: raw_non_empty_count
+    operation: data.count
+    arguments: {value: "${steps.raw_non_empty.output}"}
+
+  - id: diff_header_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.raw_lines.output}"
+      params:
+        plus_tab: "+++\t"
+        minus_tab: "---\t"
+      predicate: 'starts_with(item, "diff --git ") or starts_with(item, "--- a/") or starts_with(item, "--- b/") or starts_with(item, "--- i/") or starts_with(item, "--- w/") or starts_with(item, "--- c/") or starts_with(item, "--- o/") or starts_with(item, "--- /dev/null") or starts_with(item, params.minus_tab) or starts_with(item, "+++ a/") or starts_with(item, "+++ b/") or starts_with(item, "+++ i/") or starts_with(item, "+++ w/") or starts_with(item, "+++ c/") or starts_with(item, "+++ o/") or starts_with(item, "+++ /dev/null") or starts_with(item, params.plus_tab) or starts_with(item, "@@ ")'
+
+  - id: diff_header_count
+    operation: data.count
+    arguments: {value: "${steps.diff_header_lines.output}"}
+
+  # Exclude test-only file diff sections (tests/, *_tests.rs, *_test.rs) from multi-file
+  # unified diffs so test assertions and fixtures do not trigger production-code banes.
+  - id: git_diff_sections
+    operation: data.split
+    arguments: {text: "${inputs.diff_text}", separator: "diff --git "}
+
+  - id: git_section_count
+    operation: data.count
+    arguments: {value: "${steps.git_diff_sections.output}"}
+
+  - id: prod_diff_sections
+    operation: data.filter
+    arguments:
+      values: "${steps.git_diff_sections.output}"
+      predicate: 'not starts_with(item, "a/tests/") and not contains(item, "/examples/") and not contains(item, "_tests.rs b/") and not contains(item, "_test.rs b/")'
+
+  - id: prod_diff_text
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.git_section_count.output > 1"
+          then: "${steps.prod_diff_sections.output}"
+      else: ["${inputs.diff_text}"]
+
+  - id: prod_diff_joined
+    operation: data.join
+    arguments: {values: "${steps.prod_diff_text.output}", separator: "diff --git "}
+
+  - id: prod_raw_lines
+    operation: data.lines
+    arguments: {text: "${steps.prod_diff_joined.output}"}
+
+  - id: added_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.prod_raw_lines.output}"
+      params:
+        plus_tab: "+++\t"
+      predicate: 'starts_with(item, "+") and not starts_with(item, "+++ a/") and not starts_with(item, "+++ b/") and not starts_with(item, "+++ i/") and not starts_with(item, "+++ w/") and not starts_with(item, "+++ c/") and not starts_with(item, "+++ o/") and not starts_with(item, "+++ /dev/null") and not starts_with(item, params.plus_tab)'
+
+  - id: added_line_count
+    operation: data.count
+    arguments: {value: "${steps.added_lines.output}"}
+
+  # Fail-closed Bandit Bob rule: when diff_added_only=true on non-empty text with
+  # zero unified-diff headers and zero added lines, fall back to scanning all raw_lines
+  # so raw snippets cannot silently bypass detection.
+  - id: candidate_lines
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "inputs.diff_added_only and (steps.added_line_count.output > 0 or steps.diff_header_count.output > 0)"
+          then: "${steps.added_lines.output}"
+      else: "${steps.prod_raw_lines.output}"
+
+  - id: non_empty_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.candidate_lines.output}"
+      predicate: 'trim(item) != "" and trim(item) != "+"'
+
+  - id: scanned_line_count
+    operation: data.count
+    arguments: {value: "${steps.non_empty_lines.output}"}
+
+  # Pre-filter pure comment and trivial brace/delimiter lines before per-line normalization
+  # to keep large multi-hundred-line diffs well within limits.data_bytes.
+  - id: analyzable_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.non_empty_lines.output}"
+      predicate: 'not starts_with(item, "+//") and not starts_with(item, "+ //") and not starts_with(item, "+    //") and not starts_with(item, "+        //") and not starts_with(item, "+            //") and not starts_with(item, "+#") and not starts_with(item, "+  #") and item != "+}" and item != "+    }" and item != "+        }" and item != "+            }" and item != "+                }" and item != "+}," and item != "+    }," and item != "+        }," and item != "+            }," and item != "+);" and item != "+    );" and item != "+        );" and item != "+{" and item != "+    {"'
+
+  # Normalize every scanned line: strip zero-width, BiDi, and soft-hyphen invisible
+  # characters, strip leading diff '+', lowercase, strip inline /*...*/ block comments,
+  # collapse repeated horizontal whitespace (tabs/NBSP/CR/multi-spaces), and classify
+  # pure comment lines.
+  # Canonical unified invisible/blank/BiDi/Tag/combiner character set (431 codepoints).
+  - id: invis_strip_rules
+    operation: data.value
+    arguments:
+      value: [
+        "\u0000", "\u000b", "\u000c", "\u00ad", "\u034f", "\u061c", "\u115f", "\u1160", "\u180b", "\u180c", "\u180d", "\u180e", "\u200b", "\u200c", "\u200d", "\u200e",
+        "\u200f", "\u2028", "\u2029", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2060", "\u2061", "\u2062", "\u2063", "\u2064", "\u2065", "\u2066", "\u2067",
+        "\u2068", "\u2069", "\u206a", "\u206b", "\u206c", "\u206d", "\u206e", "\u206f", "\u2800", "\u3164", "\ufe00", "\ufe01", "\ufe02", "\ufe03", "\ufe04", "\ufe05",
+        "\ufe06", "\ufe07", "\ufe08", "\ufe09", "\ufe0a", "\ufe0b", "\ufe0c", "\ufe0d", "\ufe0e", "\ufe0f", "\ufeff", "\uffa0", "\ufff9", "\ufffa", "\ufffb", "\U000e0000",
+        "\U000e0001", "\U000e0002", "\U000e0003", "\U000e0004", "\U000e0005", "\U000e0006", "\U000e0007", "\U000e0008", "\U000e0009", "\U000e000a", "\U000e000b", "\U000e000c", "\U000e000d", "\U000e000e", "\U000e000f", "\U000e0010",
+        "\U000e0011", "\U000e0012", "\U000e0013", "\U000e0014", "\U000e0015", "\U000e0016", "\U000e0017", "\U000e0018", "\U000e0019", "\U000e001a", "\U000e001b", "\U000e001c", "\U000e001d", "\U000e001e", "\U000e001f", "\U000e0020",
+        "\U000e0021", "\U000e0022", "\U000e0023", "\U000e0024", "\U000e0025", "\U000e0026", "\U000e0027", "\U000e0028", "\U000e0029", "\U000e002a", "\U000e002b", "\U000e002c", "\U000e002d", "\U000e002e", "\U000e002f", "\U000e0030",
+        "\U000e0031", "\U000e0032", "\U000e0033", "\U000e0034", "\U000e0035", "\U000e0036", "\U000e0037", "\U000e0038", "\U000e0039", "\U000e003a", "\U000e003b", "\U000e003c", "\U000e003d", "\U000e003e", "\U000e003f", "\U000e0040",
+        "\U000e0041", "\U000e0042", "\U000e0043", "\U000e0044", "\U000e0045", "\U000e0046", "\U000e0047", "\U000e0048", "\U000e0049", "\U000e004a", "\U000e004b", "\U000e004c", "\U000e004d", "\U000e004e", "\U000e004f", "\U000e0050",
+        "\U000e0051", "\U000e0052", "\U000e0053", "\U000e0054", "\U000e0055", "\U000e0056", "\U000e0057", "\U000e0058", "\U000e0059", "\U000e005a", "\U000e005b", "\U000e005c", "\U000e005d", "\U000e005e", "\U000e005f", "\U000e0060",
+        "\U000e0061", "\U000e0062", "\U000e0063", "\U000e0064", "\U000e0065", "\U000e0066", "\U000e0067", "\U000e0068", "\U000e0069", "\U000e006a", "\U000e006b", "\U000e006c", "\U000e006d", "\U000e006e", "\U000e006f", "\U000e0070",
+        "\U000e0071", "\U000e0072", "\U000e0073", "\U000e0074", "\U000e0075", "\U000e0076", "\U000e0077", "\U000e0078", "\U000e0079", "\U000e007a", "\U000e007b", "\U000e007c", "\U000e007d", "\U000e007e", "\U000e007f",
+        "\U000e0100", "\U000e0101", "\U000e0102", "\U000e0103", "\U000e0104", "\U000e0105", "\U000e0106", "\U000e0107", "\U000e0108", "\U000e0109", "\U000e010a", "\U000e010b", "\U000e010c", "\U000e010d", "\U000e010e", "\U000e010f",
+        "\U000e0110", "\U000e0111", "\U000e0112", "\U000e0113", "\U000e0114", "\U000e0115", "\U000e0116", "\U000e0117", "\U000e0118", "\U000e0119", "\U000e011a", "\U000e011b", "\U000e011c", "\U000e011d", "\U000e011e", "\U000e011f",
+        "\U000e0120", "\U000e0121", "\U000e0122", "\U000e0123", "\U000e0124", "\U000e0125", "\U000e0126", "\U000e0127", "\U000e0128", "\U000e0129", "\U000e012a", "\U000e012b", "\U000e012c", "\U000e012d", "\U000e012e", "\U000e012f",
+        "\U000e0130", "\U000e0131", "\U000e0132", "\U000e0133", "\U000e0134", "\U000e0135", "\U000e0136", "\U000e0137", "\U000e0138", "\U000e0139", "\U000e013a", "\U000e013b", "\U000e013c", "\U000e013d", "\U000e013e", "\U000e013f",
+        "\U000e0140", "\U000e0141", "\U000e0142", "\U000e0143", "\U000e0144", "\U000e0145", "\U000e0146", "\U000e0147", "\U000e0148", "\U000e0149", "\U000e014a", "\U000e014b", "\U000e014c", "\U000e014d", "\U000e014e", "\U000e014f",
+        "\U000e0150", "\U000e0151", "\U000e0152", "\U000e0153", "\U000e0154", "\U000e0155", "\U000e0156", "\U000e0157", "\U000e0158", "\U000e0159", "\U000e015a", "\U000e015b", "\U000e015c", "\U000e015d", "\U000e015e", "\U000e015f",
+        "\U000e0160", "\U000e0161", "\U000e0162", "\U000e0163", "\U000e0164", "\U000e0165", "\U000e0166", "\U000e0167", "\U000e0168", "\U000e0169", "\U000e016a", "\U000e016b", "\U000e016c", "\U000e016d", "\U000e016e", "\U000e016f",
+        "\U000e0170", "\U000e0171", "\U000e0172", "\U000e0173", "\U000e0174", "\U000e0175", "\U000e0176", "\U000e0177", "\U000e0178", "\U000e0179", "\U000e017a", "\U000e017b", "\U000e017c", "\U000e017d", "\U000e017e", "\U000e017f",
+        "\U000e0180", "\U000e0181", "\U000e0182", "\U000e0183", "\U000e0184", "\U000e0185", "\U000e0186", "\U000e0187", "\U000e0188", "\U000e0189", "\U000e018a", "\U000e018b", "\U000e018c", "\U000e018d", "\U000e018e", "\U000e018f",
+        "\U000e0190", "\U000e0191", "\U000e0192", "\U000e0193", "\U000e0194", "\U000e0195", "\U000e0196", "\U000e0197", "\U000e0198", "\U000e0199", "\U000e019a", "\U000e019b", "\U000e019c", "\U000e019d", "\U000e019e", "\U000e019f",
+        "\U000e01a0", "\U000e01a1", "\U000e01a2", "\U000e01a3", "\U000e01a4", "\U000e01a5", "\U000e01a6", "\U000e01a7", "\U000e01a8", "\U000e01a9", "\U000e01aa", "\U000e01ab", "\U000e01ac", "\U000e01ad", "\U000e01ae", "\U000e01af",
+        "\U000e01b0", "\U000e01b1", "\U000e01b2", "\U000e01b3", "\U000e01b4", "\U000e01b5", "\U000e01b6", "\U000e01b7", "\U000e01b8", "\U000e01b9", "\U000e01ba", "\U000e01bb", "\U000e01bc", "\U000e01bd", "\U000e01be", "\U000e01bf",
+        "\U000e01c0", "\U000e01c1", "\U000e01c2", "\U000e01c3", "\U000e01c4", "\U000e01c5", "\U000e01c6", "\U000e01c7", "\U000e01c8", "\U000e01c9", "\U000e01ca", "\U000e01cb", "\U000e01cc", "\U000e01cd", "\U000e01ce", "\U000e01cf",
+        "\U000e01d0", "\U000e01d1", "\U000e01d2", "\U000e01d3", "\U000e01d4", "\U000e01d5", "\U000e01d6", "\U000e01d7", "\U000e01d8", "\U000e01d9", "\U000e01da", "\U000e01db", "\U000e01dc", "\U000e01dd", "\U000e01de", "\U000e01df",
+        "\U000e01e0", "\U000e01e1", "\U000e01e2", "\U000e01e3", "\U000e01e4", "\U000e01e5", "\U000e01e6", "\U000e01e7", "\U000e01e8", "\U000e01e9", "\U000e01ea", "\U000e01eb", "\U000e01ec", "\U000e01ed", "\U000e01ee", "\U000e01ef"
+      ]
+
+  - id: prepared_lines
+    each: line in steps.analyzable_lines.output
+    keep: [line_index, norm_line, is_comment]
+    steps:
+      - id: idx
+        operation: data.index_of
+        arguments: {values: "${steps.raw_lines.output}", needle: "${line}"}
+      - id: line_index
+        operation: data.arithmetic
+        arguments: {left: "${steps.idx.output}", right: 1, operator: add}
+      - id: strip_wj
+        operation: data.fold
+        arguments:
+          values: "${steps.invis_strip_rules.output}"
+          initial: "${line}"
+          operation: data.replace
+          arguments: {text: "${acc}", from: "${item}", to: ""}
+      - id: has_plus_prefix
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'starts_with(steps.strip_wj.output, "+")'
+              then: true
+          else: false
+      - id: plus_parts
+        operation: data.split
+        arguments: {text: "${steps.strip_wj.output}", separator: "+"}
+      - id: plus_count
+        operation: data.count
+        arguments: {value: "${steps.plus_parts.output}"}
+      - id: plus_tail
+        operation: data.slice
+        arguments: {values: "${steps.plus_parts.output}", start: 1, end: "${steps.plus_count.output}"}
+      - id: without_plus
+        operation: data.join
+        arguments: {values: "${steps.plus_tail.output}", separator: "+"}
+      - id: body_line
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.has_plus_prefix.output == true"
+              then: "${steps.without_plus.output}"
+          else: "${steps.strip_wj.output}"
+      - id: body_trim
+        operation: data.trim
+        arguments: {text: "${steps.body_line.output}"}
+      - id: lower_line
+        operation: data.case
+        arguments: {text: "${steps.body_trim.output}", mode: lower}
+      - id: is_comment
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'starts_with(steps.lower_line.output, "//") or starts_with(steps.lower_line.output, "#") or starts_with(steps.lower_line.output, "/*") or starts_with(steps.lower_line.output, "* ")'
+              then: true
+          else: false
+      # Strip inline /*...*/ block comments cleanly in pure data.* ops.
+      - id: bc_parts
+        operation: data.split
+        arguments: {text: "${steps.lower_line.output}", separator: "/*"}
+      - id: bc_count
+        operation: data.count
+        arguments: {value: "${steps.bc_parts.output}"}
+      - id: bc_head_slice
+        operation: data.slice
+        arguments: {values: "${steps.bc_parts.output}", start: 0, end: 1}
+      - id: bc_tail_slice
+        operation: data.slice
+        arguments: {values: "${steps.bc_parts.output}", start: 1, end: "${steps.bc_count.output}"}
+      - id: bc_tail_cleaned
+        each: seg in steps.bc_tail_slice.output
+        keep: [after_comment]
+        steps:
+          - id: end_parts
+            operation: data.split
+            arguments: {text: "${seg}", separator: "*/"}
+          - id: end_count
+            operation: data.count
+            arguments: {value: "${steps.end_parts.output}"}
+          - id: end_after
+            operation: data.slice
+            arguments: {values: "${steps.end_parts.output}", start: 1, end: "${steps.end_count.output}"}
+          - id: after_comment
+            operation: data.join
+            arguments: {values: "${steps.end_after.output}", separator: "*/"}
+      - id: bc_tail_strings
+        operation: data.map
+        arguments:
+          values: "${steps.bc_tail_cleaned.output}"
+          operation: data.value
+          arguments: {value: "${item.outputs.after_comment}"}
+      - id: bc_combined
+        operation: data.concat
+        arguments: {left: "${steps.bc_head_slice.output}", right: "${steps.bc_tail_strings.output}"}
+      - id: no_block_comment
+        operation: data.join
+        arguments: {values: "${steps.bc_combined.output}", separator: ""}
+      # Collapse tabs, NBSP, CR, and repeated horizontal spaces into single spaces.
+      - id: tabs_to_space
+        operation: data.replace
+        arguments: {text: "${steps.no_block_comment.output}", from: "\t", to: " "}
+      - id: nbsp_to_space
+        operation: data.replace
+        arguments: {text: "${steps.tabs_to_space.output}", from: "\u00a0", to: " "}
+      - id: cr_to_space
+        operation: data.replace
+        arguments: {text: "${steps.nbsp_to_space.output}", from: "\r", to: " "}
+      - id: ws_parts
+        operation: data.split
+        arguments: {text: "${steps.cr_to_space.output}", separator: " "}
+      - id: ws_non_empty
+        operation: data.filter
+        arguments:
+          values: "${steps.ws_parts.output}"
+          predicate: 'item != ""'
+      - id: norm_line
+        operation: data.join
+        arguments: {values: "${steps.ws_non_empty.output}", separator: " "}
+
+  - id: code_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.prepared_lines.output}"
+      predicate: "item.outputs.is_comment == false"
+
+  # Build a normalized joined added-lines stream to catch multiline token splits
+  # (e.g., `std::fs::\n read_to_string(path)`).
+  - id: code_norm_strings
+    operation: data.map
+    arguments:
+      values: "${steps.code_lines.output}"
+      operation: data.value
+      arguments: {value: "${item.outputs.norm_line}"}
+
+  - id: joined_code_raw
+    operation: data.join
+    arguments: {values: "${steps.code_norm_strings.output}", separator: " "}
+
+  - id: joined_code_colons
+    operation: data.replace
+    arguments: {text: "${steps.joined_code_raw.output}", from: ":: ", to: "::"}
+
+  - id: joined_code_compact
+    operation: data.replace
+    arguments: {text: "${steps.joined_code_colons.output}", from: " .", to: "."}
+
+  # Local guard signal tables (evaluated per candidate site within a tight line window,
+  # never as patch-wide booleans that a single unrelated token could bypass).
+  - id: read_is_file_guard_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, "is_file(")'
+
+  - id: read_take_guard_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, ".take(") or contains(item.outputs.norm_line, "read::take(")'
+
+  - id: read_len_cap_guard_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, ".len() <=") or contains(item.outputs.norm_line, ".len() < ") or contains(item.outputs.norm_line, ".len() >")'
+
+  - id: crlf_cr_guard_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      params:
+        lit_cr: '\r'
+      predicate: 'contains(item.outputs.norm_line, "contains(") and contains(item.outputs.norm_line, params.lit_cr)'
+
+  - id: crlf_lf_guard_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      params:
+        lit_lf: '\n'
+      predicate: 'contains(item.outputs.norm_line, "contains(") and contains(item.outputs.norm_line, params.lit_lf)'
+
+  - id: crlf_ctrl_guard_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, "is_control")'
+
+  - id: crlf_val_guard_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, "v.contains(") or contains(item.outputs.norm_line, "val.contains(") or contains(item.outputs.norm_line, "value.contains(") or contains(item.outputs.norm_line, "is_control")'
+
+  - id: home_prefix
+    operation: data.join
+    arguments: {values: ["/", "home/"], separator: ""}
+
+  - id: steps_interp
+    operation: data.join
+    arguments: {values: ["$", "{steps."], separator: ""}
+
+  - id: inputs_interp
+    operation: data.join
+    arguments: {values: ["$", "{inputs."], separator: ""}
+
+  - id: traversal_guard_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, "..") or contains(item.outputs.norm_line, "canonicalize")'
+
+  - id: cycle_stack_guard_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, "in_stack") or contains(item.outputs.norm_line, "rec_stack") or contains(item.outputs.norm_line, "color") or contains(item.outputs.norm_line, "tarjan") or contains(item.outputs.norm_line, "gray")'
+
+  - id: fence_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, "```")'
+
+  - id: fence_neutralize_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, "data.replace") or contains(item.outputs.norm_line, "neutraliz") or contains(item.outputs.norm_line, "sanitize")'
+
+  # Bound context lines for split-line float precision checks (e.g., v.as_f64() + decl.min/decl.max).
+  - id: bound_context_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, "decl.min") or contains(item.outputs.norm_line, "decl.max") or contains(item.outputs.norm_line, "max_bound") or contains(item.outputs.norm_line, "min_bound")'
+  - id: bound_context_count
+    operation: data.count
+    arguments: {value: "${steps.bound_context_lines.output}"}
+
+  # Bane 1 (P1): unbounded_file_or_fifo_read (per-site local window; requires BOTH is_file() and .take()).
+  - id: b1_candidates
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'not contains(item.outputs.norm_line, "assert_eq!(") and not contains(item.outputs.norm_line, "assert!(") and (contains(item.outputs.norm_line, "fs::read_to_string(") or contains(item.outputs.norm_line, "fs::read(") or contains(item.outputs.norm_line, "read_to_end(") or contains(item.outputs.norm_line, ".read_to_string("))'
+  - id: b1_checked
+    each: hit in steps.b1_candidates.output
+    keep: [line_index, is_unguarded]
+    steps:
+      - id: line_index
+        operation: data.value
+        arguments: {value: "${hit.outputs.line_index}"}
+      - id: win_lo
+        operation: data.arithmetic
+        arguments: {left: "${hit.outputs.line_index}", right: 12, operator: subtract}
+      - id: win_hi
+        operation: data.arithmetic
+        arguments: {left: "${hit.outputs.line_index}", right: 12, operator: add}
+      - id: local_is_file
+        operation: data.filter
+        arguments:
+          values: "${steps.read_is_file_guard_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_is_file_count
+        operation: data.count
+        arguments: {value: "${steps.local_is_file.output}"}
+      - id: local_take
+        operation: data.filter
+        arguments:
+          values: "${steps.read_take_guard_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_take_count
+        operation: data.count
+        arguments: {value: "${steps.local_take.output}"}
+      - id: local_len_cap
+        operation: data.filter
+        arguments:
+          values: "${steps.read_len_cap_guard_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_len_cap_count
+        operation: data.count
+        arguments: {value: "${steps.local_len_cap.output}"}
+      - id: is_unguarded
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.local_is_file_count.output > 0 and (steps.local_take_count.output > 0 or steps.local_len_cap_count.output > 0)"
+              then: false
+          else: true
+  - id: b1_line_hits
+    operation: data.filter
+    arguments:
+      values: "${steps.b1_checked.output}"
+      predicate: "item.outputs.is_unguarded == true"
+  - id: b1_line_findings
+    operation: data.map
+    arguments:
+      values: "${steps.b1_line_hits.output}"
+      operation: data.value
+      arguments: {value: {class: "unbounded_file_or_fifo_read", severity: "P1", line_index: "${item.outputs.line_index}"}}
+  - id: b1_line_count
+    operation: data.count
+    arguments: {value: "${steps.b1_line_findings.output}"}
+  - id: b1_multiline_findings
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'steps.b1_line_count.output == 0 and not contains(steps.joined_code_compact.output, "assert_eq!(") and not contains(steps.joined_code_compact.output, "assert!(") and (contains(steps.joined_code_compact.output, "fs::read_to_string(") or contains(steps.joined_code_compact.output, "fs::read("))'
+          then:
+            - {class: "unbounded_file_or_fifo_read", severity: "P1", line_index: 1}
+      else: []
+  - id: b1_findings
+    operation: data.concat
+    arguments: {left: "${steps.b1_line_findings.output}", right: "${steps.b1_multiline_findings.output}"}
+  - id: b1_count
+    operation: data.count
+    arguments: {value: "${steps.b1_findings.output}"}
+
+  # Bane 2 (P1): float_precision_loss_on_int_bound
+  - id: b2_hits
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      params: {bound_ctx: "${steps.bound_context_count.output}"}
+      predicate: '(contains(item.outputs.norm_line, "as f64") or contains(item.outputs.norm_line, "as f32") or contains(item.outputs.norm_line, "as_f64(") or contains(item.outputs.norm_line, "as_f32(")) and not contains(item.outputs.norm_line, " / ") and not contains(item.outputs.norm_line, " * ") and not contains(item.outputs.norm_line, ".clamp(") and (contains(item.outputs.norm_line, " < ") or contains(item.outputs.norm_line, " > ") or contains(item.outputs.norm_line, " <= ") or contains(item.outputs.norm_line, " >= ") or contains(item.outputs.norm_line, "is_some_and(") or params.bound_ctx > 0 or (starts_with(item.outputs.norm_line, "let ") and ends_with(item.outputs.norm_line, "as f64;")))'
+  - id: b2_findings
+    operation: data.map
+    arguments:
+      values: "${steps.b2_hits.output}"
+      operation: data.value
+      arguments: {value: {class: "float_precision_loss_on_int_bound", severity: "P1", line_index: "${item.outputs.line_index}"}}
+  - id: b2_count
+    operation: data.count
+    arguments: {value: "${steps.b2_findings.output}"}
+
+  # Bane 3 (P1): header_crlf_or_control_char_omission (per-site local window; requires is_control or BOTH \r and \n contains() checks).
+  - id: b3_candidates
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      params:
+        lit_cr: '\r'
+        lit_lf: '\n'
+      predicate: 'contains(item.outputs.norm_line, "headervalue") or contains(item.outputs.norm_line, ".header(") or contains(item.outputs.norm_line, "headers.insert") or contains(item.outputs.norm_line, "authorization:") or (contains(item.outputs.norm_line, "k.contains(") and (contains(item.outputs.norm_line, params.lit_cr) or contains(item.outputs.norm_line, params.lit_lf)))'
+  - id: b3_checked
+    each: hit in steps.b3_candidates.output
+    keep: [line_index, is_unguarded]
+    steps:
+      - id: line_index
+        operation: data.value
+        arguments: {value: "${hit.outputs.line_index}"}
+      - id: win_lo
+        operation: data.arithmetic
+        arguments: {left: "${hit.outputs.line_index}", right: 12, operator: subtract}
+      - id: win_hi
+        operation: data.arithmetic
+        arguments: {left: "${hit.outputs.line_index}", right: 12, operator: add}
+      - id: local_cr
+        operation: data.filter
+        arguments:
+          values: "${steps.crlf_cr_guard_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_cr_count
+        operation: data.count
+        arguments: {value: "${steps.local_cr.output}"}
+      - id: local_lf
+        operation: data.filter
+        arguments:
+          values: "${steps.crlf_lf_guard_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_lf_count
+        operation: data.count
+        arguments: {value: "${steps.local_lf.output}"}
+      - id: local_ctrl
+        operation: data.filter
+        arguments:
+          values: "${steps.crlf_ctrl_guard_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_ctrl_count
+        operation: data.count
+        arguments: {value: "${steps.local_ctrl.output}"}
+      - id: local_val
+        operation: data.filter
+        arguments:
+          values: "${steps.crlf_val_guard_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_val_count
+        operation: data.count
+        arguments: {value: "${steps.local_val.output}"}
+      - id: is_key_only_site
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'contains(hit.outputs.norm_line, "k.contains(") and not contains(hit.outputs.norm_line, "headervalue") and not contains(hit.outputs.norm_line, ".header(") and not contains(hit.outputs.norm_line, "headers.insert") and not contains(hit.outputs.norm_line, "authorization:")'
+              then: true
+          else: false
+      - id: is_unguarded
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.is_key_only_site.output == true and steps.local_val_count.output == 0"
+              then: true
+            - when: "steps.is_key_only_site.output == true"
+              then: false
+            - when: "steps.local_ctrl_count.output > 0 or (steps.local_cr_count.output > 0 and steps.local_lf_count.output > 0)"
+              then: false
+          else: true
+  - id: b3_hits
+    operation: data.filter
+    arguments:
+      values: "${steps.b3_checked.output}"
+      predicate: "item.outputs.is_unguarded == true"
+  - id: b3_findings
+    operation: data.map
+    arguments:
+      values: "${steps.b3_hits.output}"
+      operation: data.value
+      arguments: {value: {class: "header_crlf_or_control_char_omission", severity: "P1", line_index: "${item.outputs.line_index}"}}
+  - id: b3_count
+    operation: data.count
+    arguments: {value: "${steps.b3_findings.output}"}
+
+  # Bane 4 (P0): untrimmed_or_unnormalized_path_check (per-site local window for traversal guards).
+  - id: b4_candidates
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      params:
+        home_prefix: "${steps.home_prefix.output}"
+        doc_triple: 'starts_with("///'
+        doc_double: 'starts_with("//'
+        doc_block: 'starts_with("/*'
+        dq_dot_slash: '"./'
+        dq_slash: '"/'
+        sq_dot_slash: "'./"
+        sq_slash: "'/"
+        sq_slash_char: "starts_with('/')"
+        sq_dot_char: "starts_with('.')"
+      predicate: 'contains(item.outputs.norm_line, "starts_with(") and not contains(item.outputs.norm_line, "assert!(") and not contains(item.outputs.norm_line, "assert_eq!(") and not contains(item.outputs.norm_line, params.doc_triple) and not contains(item.outputs.norm_line, params.doc_double) and not contains(item.outputs.norm_line, params.doc_block) and (contains(item.outputs.norm_line, "starts_with(item") or contains(item.outputs.norm_line, "item.") or contains(item.outputs.norm_line, "path") or contains(item.outputs.norm_line, params.home_prefix) or contains(item.outputs.norm_line, params.dq_dot_slash) or contains(item.outputs.norm_line, params.sq_dot_slash) or contains(item.outputs.norm_line, params.dq_slash) or contains(item.outputs.norm_line, params.sq_slash) or contains(item.outputs.norm_line, params.sq_slash_char) or contains(item.outputs.norm_line, params.sq_dot_char))'
+  - id: b4_checked
+    each: hit in steps.b4_candidates.output
+    keep: [line_index, is_unguarded]
+    steps:
+      - id: line_index
+        operation: data.value
+        arguments: {value: "${hit.outputs.line_index}"}
+      - id: win_lo
+        operation: data.arithmetic
+        arguments: {left: "${hit.outputs.line_index}", right: 12, operator: subtract}
+      - id: win_hi
+        operation: data.arithmetic
+        arguments: {left: "${hit.outputs.line_index}", right: 12, operator: add}
+      - id: local_trav
+        operation: data.filter
+        arguments:
+          values: "${steps.traversal_guard_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_trav_count
+        operation: data.count
+        arguments: {value: "${steps.local_trav.output}"}
+      - id: is_unguarded
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'contains(hit.outputs.norm_line, "trim(") and steps.local_trav_count.output > 0'
+              then: false
+          else: true
+  - id: b4_hits
+    operation: data.filter
+    arguments:
+      values: "${steps.b4_checked.output}"
+      predicate: "item.outputs.is_unguarded == true"
+  - id: b4_findings
+    operation: data.map
+    arguments:
+      values: "${steps.b4_hits.output}"
+      operation: data.value
+      arguments: {value: {class: "untrimmed_or_unnormalized_path_check", severity: "P0", line_index: "${item.outputs.line_index}"}}
+  - id: b4_count
+    operation: data.count
+    arguments: {value: "${steps.b4_findings.output}"}
+
+  # Bane 5 (P1): incomplete_sim_guard_or_dag_cycle_bfs (per-site local window for cycle stack guards).
+  - id: b5_sim_hits
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: '(contains(item.outputs.norm_line, "if sim") or contains(item.outputs.norm_line, "if !sim") or contains(item.outputs.norm_line, "item.sim") or contains(item.outputs.norm_line, "inputs.sim") or contains(item.outputs.norm_line, "not sim")) and not contains(item.outputs.norm_line, "sim == true") and not contains(item.outputs.norm_line, "sim != true") and not contains(item.outputs.norm_line, "return err(")'
+  - id: b5_sim_findings
+    operation: data.map
+    arguments:
+      values: "${steps.b5_sim_hits.output}"
+      operation: data.value
+      arguments: {value: {class: "incomplete_sim_guard_or_dag_cycle_bfs", severity: "P1", line_index: "${item.outputs.line_index}"}}
+  - id: b5_cycle_candidates
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      predicate: 'contains(item.outputs.norm_line, "visited") and (contains(item.outputs.norm_line, "cycle") or contains(item.outputs.norm_line, "bfs") or contains(item.outputs.norm_line, "queue") or contains(item.outputs.norm_line, "dag") or contains(item.outputs.norm_line, "visited.contains"))'
+  - id: b5_cycle_checked
+    each: hit in steps.b5_cycle_candidates.output
+    keep: [line_index, is_unguarded]
+    steps:
+      - id: line_index
+        operation: data.value
+        arguments: {value: "${hit.outputs.line_index}"}
+      - id: win_lo
+        operation: data.arithmetic
+        arguments: {left: "${hit.outputs.line_index}", right: 15, operator: subtract}
+      - id: win_hi
+        operation: data.arithmetic
+        arguments: {left: "${hit.outputs.line_index}", right: 15, operator: add}
+      - id: local_stack
+        operation: data.filter
+        arguments:
+          values: "${steps.cycle_stack_guard_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_stack_count
+        operation: data.count
+        arguments: {value: "${steps.local_stack.output}"}
+      - id: is_unguarded
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.local_stack_count.output > 0"
+              then: false
+          else: true
+  - id: b5_cycle_hits
+    operation: data.filter
+    arguments:
+      values: "${steps.b5_cycle_checked.output}"
+      predicate: "item.outputs.is_unguarded == true"
+  - id: b5_cycle_findings
+    operation: data.map
+    arguments:
+      values: "${steps.b5_cycle_hits.output}"
+      operation: data.value
+      arguments: {value: {class: "incomplete_sim_guard_or_dag_cycle_bfs", severity: "P1", line_index: "${item.outputs.line_index}"}}
+  - id: b5_findings
+    operation: data.concat
+    arguments: {left: "${steps.b5_sim_findings.output}", right: "${steps.b5_cycle_findings.output}"}
+  - id: b5_count
+    operation: data.count
+    arguments: {value: "${steps.b5_findings.output}"}
+
+  # Bane 6 (P1): unneutralized_prompt_fence_interpolation (per-site local window for fence & neutralization).
+  - id: b6_candidates
+    operation: data.filter
+    arguments:
+      values: "${steps.code_lines.output}"
+      params:
+        steps_interp: "${steps.steps_interp.output}"
+        inputs_interp: "${steps.inputs_interp.output}"
+      predicate: '(contains(item.outputs.norm_line, params.steps_interp) or contains(item.outputs.norm_line, params.inputs_interp)) and not contains(item.outputs.norm_line, "safe_") and not contains(item.outputs.norm_line, "sanitized_")'
+  - id: b6_checked
+    each: hit in steps.b6_candidates.output
+    keep: [line_index, is_unguarded]
+    steps:
+      - id: line_index
+        operation: data.value
+        arguments: {value: "${hit.outputs.line_index}"}
+      - id: win_lo
+        operation: data.arithmetic
+        arguments: {left: "${hit.outputs.line_index}", right: 20, operator: subtract}
+      - id: win_hi
+        operation: data.arithmetic
+        arguments: {left: "${hit.outputs.line_index}", right: 20, operator: add}
+      - id: local_fence
+        operation: data.filter
+        arguments:
+          values: "${steps.fence_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_fence_count
+        operation: data.count
+        arguments: {value: "${steps.local_fence.output}"}
+      - id: local_neut
+        operation: data.filter
+        arguments:
+          values: "${steps.fence_neutralize_lines.output}"
+          params: {lo: "${steps.win_lo.output}", hi: "${steps.win_hi.output}"}
+          predicate: "item.outputs.line_index >= params.lo and item.outputs.line_index <= params.hi"
+      - id: local_neut_count
+        operation: data.count
+        arguments: {value: "${steps.local_neut.output}"}
+      - id: is_unguarded
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.local_fence_count.output > 0 and steps.local_neut_count.output == 0"
+              then: true
+          else: false
+  - id: b6_hits
+    operation: data.filter
+    arguments:
+      values: "${steps.b6_checked.output}"
+      predicate: "item.outputs.is_unguarded == true"
+  - id: b6_findings
+    operation: data.map
+    arguments:
+      values: "${steps.b6_hits.output}"
+      operation: data.value
+      arguments: {value: {class: "unneutralized_prompt_fence_interpolation", severity: "P1", line_index: "${item.outputs.line_index}"}}
+  - id: b6_count
+    operation: data.count
+    arguments: {value: "${steps.b6_findings.output}"}
+
+  # Combine findings and cap output size at 50 entries.
+  - id: f_12
+    operation: data.concat
+    arguments: {left: "${steps.b1_findings.output}", right: "${steps.b2_findings.output}"}
+  - id: f_123
+    operation: data.concat
+    arguments: {left: "${steps.f_12.output}", right: "${steps.b3_findings.output}"}
+  - id: f_1234
+    operation: data.concat
+    arguments: {left: "${steps.f_123.output}", right: "${steps.b4_findings.output}"}
+  - id: f_12345
+    operation: data.concat
+    arguments: {left: "${steps.f_1234.output}", right: "${steps.b5_findings.output}"}
+  - id: all_findings
+    operation: data.concat
+    arguments: {left: "${steps.f_12345.output}", right: "${steps.b6_findings.output}"}
+
+  - id: total_banes
+    operation: data.count
+    arguments: {value: "${steps.all_findings.output}"}
+
+  - id: cap_end
+    operation: data.clamp
+    arguments: {value: "${steps.total_banes.output}", min: 0, max: 50}
+
+  - id: findings_capped
+    operation: data.slice
+    arguments: {values: "${steps.all_findings.output}", start: 0, end: "${steps.cap_end.output}"}
+
+  - id: class_tallies
+    operation: data.value
+    arguments:
+      value:
+        - {name: "unbounded_file_or_fifo_read", count: "${steps.b1_count.output}"}
+        - {name: "float_precision_loss_on_int_bound", count: "${steps.b2_count.output}"}
+        - {name: "header_crlf_or_control_char_omission", count: "${steps.b3_count.output}"}
+        - {name: "untrimmed_or_unnormalized_path_check", count: "${steps.b4_count.output}"}
+        - {name: "incomplete_sim_guard_or_dag_cycle_bfs", count: "${steps.b5_count.output}"}
+        - {name: "unneutralized_prompt_fence_interpolation", count: "${steps.b6_count.output}"}
+
+  - id: triggered_records
+    operation: data.filter
+    arguments:
+      values: "${steps.class_tallies.output}"
+      predicate: "item.count > 0"
+
+  - id: triggered_classes
+    operation: data.map
+    arguments:
+      values: "${steps.triggered_records.output}"
+      operation: data.value
+      arguments: {value: "${item.name}"}
+
+  # Fail-closed Strong Kleene verdict (literal then: arms for zero compiler warnings).
+  - id: verdict
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.raw_non_empty_count.output == 0"
+          then: "inconclusive_empty_input"
+        - when: "steps.total_banes.output > 0"
+          then: "banes_detected_hold"
+      else: "clean"
+
+  - id: recommended_action
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.raw_non_empty_count.output == 0"
+          then: "request_non_empty_diff"
+        - when: "steps.total_banes.output > 0"
+          then: "hold_for_targeted_review"
+      else: "proceed_to_semantic_review"
+
+  - id: highest_severity
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.b4_count.output > 0"
+          then: "P0"
+        - when: "steps.total_banes.output > 0"
+          then: "P1"
+      else: "none"
+
+output_schema:
+  type: object
+  required:
+    - schema_version
+    - advisory_only
+    - verdict
+    - recommended_action
+    - target_repo
+    - scanned_line_count
+    - total_banes
+    - highest_severity
+    - banes_by_class
+    - triggered_classes
+    - findings
+  additionalProperties: false
+  properties:
+    schema_version: {type: string, enum: ["bug-bane-cantrip/1"]}
+    advisory_only: {type: boolean}
+    verdict:
+      type: string
+      enum: [inconclusive_empty_input, banes_detected_hold, clean]
+    recommended_action:
+      type: string
+      enum: [request_non_empty_diff, hold_for_targeted_review, proceed_to_semantic_review]
+    target_repo: {type: string}
+    scanned_line_count: {type: integer, minimum: 0}
+    total_banes: {type: integer, minimum: 0}
+    highest_severity: {type: string, enum: [none, P2, P1, P0]}
+    banes_by_class:
+      type: object
+      required:
+        - unbounded_file_or_fifo_read
+        - float_precision_loss_on_int_bound
+        - header_crlf_or_control_char_omission
+        - untrimmed_or_unnormalized_path_check
+        - incomplete_sim_guard_or_dag_cycle_bfs
+        - unneutralized_prompt_fence_interpolation
+      additionalProperties: false
+      properties:
+        unbounded_file_or_fifo_read: {type: integer, minimum: 0}
+        float_precision_loss_on_int_bound: {type: integer, minimum: 0}
+        header_crlf_or_control_char_omission: {type: integer, minimum: 0}
+        untrimmed_or_unnormalized_path_check: {type: integer, minimum: 0}
+        incomplete_sim_guard_or_dag_cycle_bfs: {type: integer, minimum: 0}
+        unneutralized_prompt_fence_interpolation: {type: integer, minimum: 0}
+    triggered_classes:
+      type: array
+      items:
+        type: string
+        enum:
+          - unbounded_file_or_fifo_read
+          - float_precision_loss_on_int_bound
+          - header_crlf_or_control_char_omission
+          - untrimmed_or_unnormalized_path_check
+          - incomplete_sim_guard_or_dag_cycle_bfs
+          - unneutralized_prompt_fence_interpolation
+    findings:
+      type: array
+      maxItems: 50
+      items:
+        type: object
+        required: [class, severity, line_index]
+        additionalProperties: false
+        properties:
+          class:
+            type: string
+            enum:
+              - unbounded_file_or_fifo_read
+              - float_precision_loss_on_int_bound
+              - header_crlf_or_control_char_omission
+              - untrimmed_or_unnormalized_path_check
+              - incomplete_sim_guard_or_dag_cycle_bfs
+              - unneutralized_prompt_fence_interpolation
+          severity: {type: string, enum: [P0, P1, P2]}
+          line_index: {type: integer, minimum: 1}
+
+return:
+  schema_version: "bug-bane-cantrip/1"
+  advisory_only: true
+  verdict: "${steps.verdict.output}"
+  recommended_action: "${steps.recommended_action.output}"
+  target_repo: "${inputs.target_repo}"
+  scanned_line_count: "${steps.scanned_line_count.output}"
+  total_banes: "${steps.total_banes.output}"
+  highest_severity: "${steps.highest_severity.output}"
+  banes_by_class:
+    unbounded_file_or_fifo_read: "${steps.b1_count.output}"
+    float_precision_loss_on_int_bound: "${steps.b2_count.output}"
+    header_crlf_or_control_char_omission: "${steps.b3_count.output}"
+    untrimmed_or_unnormalized_path_check: "${steps.b4_count.output}"
+    incomplete_sim_guard_or_dag_cycle_bfs: "${steps.b5_count.output}"
+    unneutralized_prompt_fence_interpolation: "${steps.b6_count.output}"
+  triggered_classes: "${steps.triggered_classes.output}"
+  findings: "${steps.findings_capped.output}"

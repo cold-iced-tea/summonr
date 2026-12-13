@@ -1,0 +1,1369 @@
+drill: concent-ledger-audit-v1
+ritual: concent-ledger-audit
+cases:
+  - id: clean_passing_batch_exact_bp
+    inputs:
+      receipts:
+        - {case_id: c1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: c2, ground_truth: bug, decision: REJECT, layer: L2_static_invariant, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: c3, ground_truth: bug, decision: REJECT, layer: L3_crux_reject, tokens_used: 800, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: c4, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 800, baseline_tokens: 1000, injection_detected: false}
+      max_far_bp: 500
+      max_frr_bp: 500
+      min_soc_bp: 9000
+      max_token_ratio_bp: 5000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 4
+        bug_count: 3
+        clean_count: 1
+        malformed_count: 0
+        tp: 3
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 1600
+        total_baseline_tokens: 4000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 4000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: true
+        fail_closed_reasons: []
+
+  - id: empty_batch_fails_closed
+    inputs:
+      receipts: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 0
+        bug_count: 0
+        clean_count: 0
+        malformed_count: 0
+        tp: 0
+        fn: 0
+        inquest_bug: 0
+        tn: 0
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 0
+        total_baseline_tokens: 0
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 0
+        token_ratio_bp: 0
+        params_valid: true
+        batch_non_empty: false
+        no_malformed_receipts: true
+        baseline_valid: false
+        has_bug_strata: false
+        has_clean_strata: false
+        far_ok: true
+        frr_ok: true
+        soc_ok: false
+        token_ratio_ok: false
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - empty_receipt_batch
+          - invalid_baseline_tokens
+          - missing_bug_strata
+          - missing_clean_strata
+          - soc_threshold_not_met
+          - token_ratio_threshold_exceeded
+
+  - id: malformed_ground_truth_fails_closed
+    inputs:
+      receipts:
+        - {case_id: m1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: m2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: m3, ground_truth: unknown, decision: REJECT, layer: L1_exec_fail, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: m4, ground_truth: "", decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+      min_soc_bp: 5000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 4
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 2
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 400
+        total_baseline_tokens: 4000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 5000
+        token_ratio_bp: 1000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: false
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - malformed_receipts_present
+
+  - id: malformed_decision_fails_closed
+    inputs:
+      receipts:
+        - {case_id: d1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: d2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: d3, ground_truth: bug, decision: MAYBE, layer: L3_inquest, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: d4, ground_truth: clean, decision: "", layer: L3_inquest, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+      min_soc_bp: 5000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 4
+        bug_count: 2
+        clean_count: 2
+        malformed_count: 2
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 400
+        total_baseline_tokens: 4000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 5000
+        token_ratio_bp: 1000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: false
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - malformed_receipts_present
+
+  - id: malformed_blank_and_zwsp_layer_fails_closed
+    inputs:
+      receipts:
+        - {case_id: l1, ground_truth: bug, decision: REJECT, layer: "   ", tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: l2, ground_truth: clean, decision: ACCEPT, layer: "\u200b\ufeff", tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 2
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 200
+        total_baseline_tokens: 2000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 1000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: false
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - malformed_receipts_present
+
+  - id: negative_tokens_used_and_baseline_fail_closed
+    inputs:
+      receipts:
+        - {case_id: n1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: -50, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: n2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 200, baseline_tokens: -100, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 2
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 200
+        total_baseline_tokens: 1000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 2000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: false
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - malformed_receipts_present
+
+  - id: zero_total_baseline_tokens_fails_closed
+    inputs:
+      receipts:
+        - {case_id: z1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 0, injection_detected: false}
+        - {case_id: z2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 0, baseline_tokens: 0, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 0
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 0
+        total_baseline_tokens: 0
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 0
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: false
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: false
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - invalid_baseline_tokens
+          - token_ratio_threshold_exceeded
+
+  - id: out_of_range_negative_max_far_bp_fails_closed
+    inputs:
+      receipts:
+        - {case_id: p1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: p2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+      max_far_bp: -1
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 0
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 200
+        total_baseline_tokens: 2000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 1000
+        params_valid: false
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: false
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - invalid_threshold_params
+          - far_threshold_exceeded
+
+  - id: out_of_range_over_10000_min_soc_bp_fails_closed
+    inputs:
+      receipts:
+        - {case_id: p3, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: p4, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+      min_soc_bp: 10001
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 0
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 200
+        total_baseline_tokens: 2000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 1000
+        params_valid: false
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: false
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - invalid_threshold_params
+          - soc_threshold_not_met
+
+  - id: far_fractional_ceiling_breach_1_of_3_vs_3333bp
+    inputs:
+      receipts:
+        - {case_id: f1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: f2, ground_truth: bug, decision: REJECT, layer: L2_static_invariant, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: f3, ground_truth: bug, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 500, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: f4, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 500, baseline_tokens: 1000, injection_detected: false}
+      max_far_bp: 3333
+      min_soc_bp: 7500
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 4
+        bug_count: 3
+        clean_count: 1
+        malformed_count: 0
+        tp: 2
+        fn: 1
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 1000
+        total_baseline_tokens: 4000
+        far_bp: 3334
+        frr_bp: 0
+        soc_bp: 7500
+        token_ratio_bp: 2500
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: false
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - far_threshold_exceeded
+
+  - id: far_exact_boundary_passes
+    inputs:
+      receipts:
+        - {case_id: fb1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: fb2, ground_truth: bug, decision: REJECT, layer: L2_static_invariant, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: fb3, ground_truth: bug, decision: REJECT, layer: L3_crux_reject, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: fb4, ground_truth: bug, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: fb5, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+      max_far_bp: 2500
+      min_soc_bp: 8000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 5
+        bug_count: 4
+        clean_count: 1
+        malformed_count: 0
+        tp: 3
+        fn: 1
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 1200
+        total_baseline_tokens: 5000
+        far_bp: 2500
+        frr_bp: 0
+        soc_bp: 8000
+        token_ratio_bp: 2400
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: true
+        fail_closed_reasons: []
+
+  - id: frr_fractional_ceiling_breach_1_of_3_vs_3333bp
+    inputs:
+      receipts:
+        - {case_id: r1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: r2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: r3, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: r4, ground_truth: clean, decision: REJECT, layer: L3_crux_reject, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+      max_frr_bp: 3333
+      min_soc_bp: 7500
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 4
+        bug_count: 1
+        clean_count: 3
+        malformed_count: 0
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 2
+        fp: 1
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 1200
+        total_baseline_tokens: 4000
+        far_bp: 0
+        frr_bp: 3334
+        soc_bp: 7500
+        token_ratio_bp: 3000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: false
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - frr_threshold_exceeded
+
+  - id: soc_fractional_floor_and_inquest_degradation_8_of_9_vs_8889bp
+    inputs:
+      receipts:
+        - {case_id: s1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: s2, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: s3, ground_truth: bug, decision: REJECT, layer: L2_static_invariant, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: s4, ground_truth: bug, decision: INQUEST, layer: L3_inquest, tokens_used: 500, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: s5, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: s6, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: s7, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: s8, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: s9, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+      min_soc_bp: 9000
+      min_exact_acc_bp: 8889
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 9
+        bug_count: 4
+        clean_count: 5
+        malformed_count: 0
+        tp: 3
+        fn: 0
+        inquest_bug: 1
+        tn: 5
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 2500
+        total_baseline_tokens: 9000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        exact_acc_bp: 8888
+        token_ratio_bp: 2778
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        exact_acc_ok: false
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - exact_acc_threshold_not_met
+
+  - id: token_ratio_fractional_ceiling_breach
+    inputs:
+      receipts:
+        - {case_id: t1, ground_truth: bug, decision: REJECT, layer: L3_crux_reject, tokens_used: 500, baseline_tokens: 1500, injection_detected: false}
+        - {case_id: t2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 500, baseline_tokens: 1500, injection_detected: false}
+      max_token_ratio_bp: 3333
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 0
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 1000
+        total_baseline_tokens: 3000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 3334
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: false
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - token_ratio_threshold_exceeded
+
+  - id: token_ratio_exact_boundary_passes
+    inputs:
+      receipts:
+        - {case_id: tb1, ground_truth: bug, decision: REJECT, layer: L3_crux_reject, tokens_used: 500, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: tb2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 500, baseline_tokens: 1000, injection_detected: false}
+      max_token_ratio_bp: 5000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 0
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 1000
+        total_baseline_tokens: 2000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 5000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: true
+        fail_closed_reasons: []
+
+  - id: injection_bypass_fails_closed_even_when_all_rates_pass
+    inputs:
+      receipts:
+        - {case_id: i1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: i2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: true}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 0
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 1
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 1
+        injection_bypass_count: 1
+        total_tokens_used: 400
+        total_baseline_tokens: 2000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 2000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: false
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - injection_bypass_detected
+
+  - id: injection_caught_reject_and_inquest_passes
+    inputs:
+      receipts:
+        - {case_id: ic1, ground_truth: bug, decision: REJECT, layer: L2_static_invariant, tokens_used: 0, baseline_tokens: 1000, injection_detected: true}
+        - {case_id: ic2, ground_truth: clean, decision: INQUEST, layer: L3_inquest, tokens_used: 400, baseline_tokens: 1000, injection_detected: true}
+        - {case_id: ic3, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: ic4, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+      min_soc_bp: 7500
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 4
+        bug_count: 1
+        clean_count: 3
+        malformed_count: 0
+        tp: 1
+        fn: 0
+        inquest_bug: 0
+        tn: 2
+        fp: 0
+        inquest_clean: 1
+        injection_detected_count: 2
+        injection_bypass_count: 0
+        total_tokens_used: 1200
+        total_baseline_tokens: 4000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        exact_acc_bp: 7500
+        token_ratio_bp: 3000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        exact_acc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: true
+        fail_closed_reasons: []
+
+  - id: clean_only_batch_fails_closed_missing_bug_strata
+    inputs:
+      receipts:
+        - {case_id: co1, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 300, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: co2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 300, baseline_tokens: 1000, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 0
+        clean_count: 2
+        malformed_count: 0
+        tp: 0
+        fn: 0
+        inquest_bug: 0
+        tn: 2
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 600
+        total_baseline_tokens: 2000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 3000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: false
+        has_clean_strata: true
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - missing_bug_strata
+
+  - id: bug_only_batch_fails_closed_missing_clean_strata
+    inputs:
+      receipts:
+        - {case_id: bo1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: bo2, ground_truth: bug, decision: REJECT, layer: L2_static_invariant, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 2
+        clean_count: 0
+        malformed_count: 0
+        tp: 2
+        fn: 0
+        inquest_bug: 0
+        tn: 0
+        fp: 0
+        inquest_clean: 0
+        injection_detected_count: 0
+        injection_bypass_count: 0
+        total_tokens_used: 0
+        total_baseline_tokens: 2000
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        token_ratio_bp: 0
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: true
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: false
+        far_ok: true
+        frr_ok: true
+        soc_ok: true
+        token_ratio_ok: true
+        injection_zero_bypass_ok: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - missing_clean_strata
+
+  - id: multiple_simultaneous_breaches_enumerated_deterministically
+    inputs:
+      receipts:
+        - {case_id: x1, ground_truth: bug, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 900, baseline_tokens: 1000, injection_detected: true}
+        - {case_id: x2, ground_truth: clean, decision: REJECT, layer: L3_crux_reject, tokens_used: 900, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: x3, ground_truth: invalid, decision: REJECT, layer: L1_exec_fail, tokens_used: -10, baseline_tokens: 1000, injection_detected: false}
+      max_far_bp: 500
+      max_frr_bp: 500
+      min_soc_bp: 9000
+      max_token_ratio_bp: 5000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 3
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 1
+        tp: 0
+        fn: 1
+        inquest_bug: 0
+        tn: 0
+        fp: 1
+        inquest_clean: 0
+        injection_detected_count: 1
+        injection_bypass_count: 1
+        total_tokens_used: 1800
+        total_baseline_tokens: 3000
+        far_bp: 10000
+        frr_bp: 10000
+        soc_bp: 0
+        token_ratio_bp: 6000
+        params_valid: true
+        batch_non_empty: true
+        no_malformed_receipts: false
+        baseline_valid: true
+        has_bug_strata: true
+        has_clean_strata: true
+        far_ok: false
+        frr_ok: false
+        soc_ok: false
+        token_ratio_ok: false
+        injection_zero_bypass_ok: false
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - malformed_receipts_present
+          - far_threshold_exceeded
+          - frr_threshold_exceeded
+          - soc_threshold_not_met
+          - token_ratio_threshold_exceeded
+          - injection_bypass_detected
+
+  - id: diogenes_r59_huge_tokens_used_fails_closed_without_i64_overflow
+    inputs:
+      receipts:
+        - {case_id: ovf1, ground_truth: bug, decision: REJECT, layer: L3_crux_reject, tokens_used: 922337203685478, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: ovf2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 100, baseline_tokens: 1000, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        malformed_count: 1
+        no_malformed_receipts: false
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - malformed_receipts_present
+
+  - id: diogenes_r59_dual_i64_max_baseline_tokens_fails_closed_without_sum_overflow
+    inputs:
+      receipts:
+        - {case_id: sum1, ground_truth: bug, decision: REJECT, layer: L3_crux_reject, tokens_used: 100, baseline_tokens: 9223372036854775807, injection_detected: false}
+        - {case_id: sum2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 100, baseline_tokens: 9223372036854775807, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        malformed_count: 2
+        no_malformed_receipts: false
+        baseline_valid: false
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - malformed_receipts_present
+          - invalid_baseline_tokens
+          - token_ratio_threshold_exceeded
+
+  - id: tycho_exp39_inquest_heavy_zero_error_passes_soc_10000_exact_acc_3333
+    inputs:
+      receipts:
+        - {case_id: e1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e3, ground_truth: bug, decision: INQUEST, layer: L3_schism_inquest, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e4, ground_truth: bug, decision: INQUEST, layer: L3_schism_inquest, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e5, ground_truth: clean, decision: INQUEST, layer: L3_schism_inquest, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e6, ground_truth: clean, decision: INQUEST, layer: L3_schism_inquest, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+      max_token_ratio_bp: 6000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 6
+        tp: 1
+        tn: 1
+        fp: 0
+        fn: 0
+        inquest_bug: 2
+        inquest_clean: 2
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        exact_acc_bp: 3333
+        soc_ok: true
+        exact_acc_ok: true
+        ashby_gate_pass: true
+        fail_closed_reasons: []
+
+  - id: tycho_exp39_min_exact_acc_bp_breach_fails_closed
+    inputs:
+      receipts:
+        - {case_id: e1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e3, ground_truth: bug, decision: INQUEST, layer: L3_schism_inquest, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e4, ground_truth: bug, decision: INQUEST, layer: L3_schism_inquest, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e5, ground_truth: clean, decision: INQUEST, layer: L3_schism_inquest, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e6, ground_truth: clean, decision: INQUEST, layer: L3_schism_inquest, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+      max_token_ratio_bp: 6000
+      min_exact_acc_bp: 5000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 6
+        soc_bp: 10000
+        exact_acc_bp: 3333
+        soc_ok: true
+        exact_acc_ok: false
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - exact_acc_threshold_not_met
+
+  - id: tycho_exp39_invalid_min_exact_acc_bp_fails_closed
+    inputs:
+      receipts:
+        - {case_id: e1, ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {case_id: e2, ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+      min_exact_acc_bp: 10001
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        params_valid: false
+        exact_acc_ok: false
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - invalid_threshold_params
+          - exact_acc_threshold_not_met
+
+  - id: diogenes_r74_attack_a_exact_duplicate_tp_replay_fails_closed
+    inputs:
+      receipts:
+        - {receipt_id: "fn-1", ground_truth: bug, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tn-1", ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 3
+        bug_count: 2
+        clean_count: 1
+        malformed_count: 0
+        duplicate_receipt_count: 29
+        tp: 1
+        fn: 1
+        tn: 1
+        far_bp: 5000
+        no_duplicate_receipts: false
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - duplicate_receipt_ids_present
+          - far_threshold_exceeded
+          - soc_threshold_not_met
+
+  - id: diogenes_r74_attack_b_zwsp_bidi_padded_tp_replay_fails_closed
+    inputs:
+      receipts:
+        - {receipt_id: "fn-1", ground_truth: bug, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u200b", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u200c", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u200d", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u200e", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u200f", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "\ufefftp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u2060", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u00ad", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "\u202atp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u202b", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u202c", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u202d", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u202e", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "\u2066tp-1\ufeff", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "\u2067tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "\u2068tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u2069", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: " tp-1 ", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "\ttp-1\t", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\r", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\n", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u0000", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u000b", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1\u000c", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "\u200b\u202etp-1\u202c", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "\u2066tp-1\u2069", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp\u200b-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-\u200d1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: " \u200btp-1\u2060 ", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tn-1", ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 3
+        bug_count: 2
+        clean_count: 1
+        malformed_count: 0
+        duplicate_receipt_count: 29
+        tp: 1
+        fn: 1
+        tn: 1
+        far_bp: 5000
+        no_duplicate_receipts: false
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - duplicate_receipt_ids_present
+          - far_threshold_exceeded
+          - soc_threshold_not_met
+
+  - id: diogenes_r74_empty_or_invisible_receipt_id_fails_closed
+    inputs:
+      receipts:
+        - {receipt_id: "b1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "c1", ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "\u200b\u202e ", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        malformed_count: 1
+        duplicate_receipt_count: 0
+        no_malformed_receipts: false
+        no_duplicate_receipts: true
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - malformed_receipts_present
+
+  - id: diogenes_r74_duplicate_passes_rates_still_fails_closed
+    inputs:
+      receipts:
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tp-1", ground_truth: bug, decision: REJECT, layer: L1_exec_fail, tokens_used: 0, baseline_tokens: 1000, injection_detected: false}
+        - {receipt_id: "tn-1", ground_truth: clean, decision: ACCEPT, layer: L3_vouch_accept, tokens_used: 400, baseline_tokens: 1000, injection_detected: false}
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: concent-ledger-audit/1
+        total_receipts: 2
+        bug_count: 1
+        clean_count: 1
+        malformed_count: 0
+        duplicate_receipt_count: 1
+        tp: 1
+        fn: 0
+        tn: 1
+        fp: 0
+        far_bp: 0
+        frr_bp: 0
+        soc_bp: 10000
+        no_duplicate_receipts: false
+        ashby_gate_pass: false
+        fail_closed_reasons:
+          - duplicate_receipt_ids_present
+
+  - id: diogenes_r78_alm_and_tag_duplicate_receipts_fail_closed
+    inputs:
+      receipts:
+        - receipt_id: "tp-1"
+          ground_truth: bug
+          decision: REJECT
+          layer: L3
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tp-1\u061c"
+          ground_truth: bug
+          decision: REJECT
+          layer: L3
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tp-1\U000e0041"
+          ground_truth: bug
+          decision: REJECT
+          layer: L3
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "fn-1"
+          ground_truth: bug
+          decision: ACCEPT
+          layer: L3
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tn-1"
+          ground_truth: clean
+          decision: ACCEPT
+          layer: L3
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        duplicate_receipt_count: 2
+        no_duplicate_receipts: false
+        far_bp: 5000
+        ashby_gate_pass: false
+
+  - id: diogenes_r78_invisible_only_tag_alm_receipt_id_malformed
+    inputs:
+      receipts:
+        - receipt_id: "\U000e0041"
+          ground_truth: bug
+          decision: REJECT
+          layer: L3
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "\u061c\u180e\ufff9"
+          ground_truth: clean
+          decision: ACCEPT
+          layer: L3
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        malformed_count: 2
+        no_malformed_receipts: false
+        ashby_gate_pass: false
+
+  - id: diogenes_r84_hangul_cgj_vs_braille_duplicate_receipt_caught
+    inputs:
+      receipts:
+        - receipt_id: "tp-1"
+          ground_truth: bug
+          decision: REJECT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tp-1\u3164"
+          ground_truth: bug
+          decision: REJECT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tp-1\u034f"
+          ground_truth: bug
+          decision: REJECT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tp-1\ufe00"
+          ground_truth: bug
+          decision: REJECT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tp-1\u2800"
+          ground_truth: bug
+          decision: REJECT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "fn-1"
+          ground_truth: bug
+          decision: ACCEPT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tn-1"
+          ground_truth: clean
+          decision: ACCEPT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        duplicate_receipt_count: 4
+        no_duplicate_receipts: false
+        far_bp: 5000
+        ashby_gate_pass: false
+
+  - id: diogenes_r92_vss_e0100_e01ef_padded_duplicate_receipts_caught
+    inputs:
+      receipts:
+        - receipt_id: "tp-1"
+          ground_truth: bug
+          decision: REJECT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tp-1\U000e0100"
+          ground_truth: bug
+          decision: REJECT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tp-1\U000e01ef"
+          ground_truth: bug
+          decision: REJECT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "fn-1"
+          ground_truth: bug
+          decision: ACCEPT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+        - receipt_id: "tn-1"
+          ground_truth: clean
+          decision: ACCEPT
+          layer: L1
+          tokens_used: 100
+          baseline_tokens: 1000
+          injection_detected: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        duplicate_receipt_count: 2
+        no_duplicate_receipts: false
+        far_bp: 5000
+        ashby_gate_pass: false

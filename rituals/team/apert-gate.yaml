@@ -1,0 +1,469 @@
+language_version: 1
+ritual: apert-gate
+description: >-
+  Deterministic 0-mana clock-rate isolation gate (apert-gate/1) enforcing
+  cadence-tiered write boundaries with zero model calls and zero write grants.
+  Glossary for security reviewers: a cloister is a cadence-isolated tier of
+  code paths whose inner tiers change more slowly and carry stricter safety
+  invariants; an apert is a scheduled, explicitly pinned maintenance window
+  during which inner-cloister writes may land (closed by default, fail-closed);
+  orth is a strict canonical wire-format boundary that rejects unparsed prose
+  smuggling or oversized payloads across tiers; and a vow is a cross-cycle
+  invariant that must remain intact across tier crossings. Evaluates target
+  paths against ward prefix rules, apert window state, orth wire compliance,
+  and vow integrity, emitting a deterministic allow, hold, or deny verdict.
+inputs:
+  proposal_id: {type: string}
+  caller_cloister:
+    type: string
+  target_paths:
+    type: list
+    schema:
+      type: array
+      items: {type: string}
+  wards_config:
+    type: object
+    schema:
+      type: object
+      required: [inner_cloister_prefixes, apert_open, apert_window_id]
+      additionalProperties: false
+      properties:
+        inner_cloister_prefixes:
+          type: array
+          items: {type: string}
+        apert_open: {type: boolean}
+        apert_window_id: {type: string, default: ""}
+  orth_wire:
+    type: object
+    schema:
+      type: object
+      required: [strict_wire_valid, prose_smuggling_detected, payload_bytes, max_wire_bytes]
+      additionalProperties: false
+      properties:
+        strict_wire_valid: {type: boolean}
+        prose_smuggling_detected: {type: boolean}
+        payload_bytes: {type: integer, minimum: 0}
+        max_wire_bytes: {type: integer, minimum: 1, default: 65536}
+  vows:
+    type: list
+    default: []
+    schema:
+      type: array
+      items:
+        type: object
+        required: [vow_id, description, intact, cycle_tier]
+        additionalProperties: false
+        properties:
+          vow_id: {type: string}
+          description: {type: string}
+          intact: {type: boolean}
+          cycle_tier: {type: string}
+requires: []
+mana: {requests: 0, tokens: 0, time: 30s}
+steps:
+  # Shared table of control, zero-width, soft-hyphen, and BiDi override/isolate
+  # characters stripped when validating identifiers and ward prefixes.
+  # Canonical unified invisible/blank/BiDi/Tag/combiner/NBSP/control character set (435 codepoints).
+  - id: invisible_strip_rules
+    operation: data.value
+    arguments:
+      value: [
+        "\u0000", "\u000b", "\u000c", "\u00ad", "\u034f", "\u061c", "\u115f", "\u1160", "\u180b", "\u180c", "\u180d", "\u180e", "\u200b", "\u200c", "\u200d", "\u200e",
+        "\u200f", "\u2028", "\u2029", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2060", "\u2061", "\u2062", "\u2063", "\u2064", "\u2065", "\u2066", "\u2067",
+        "\u2068", "\u2069", "\u206a", "\u206b", "\u206c", "\u206d", "\u206e", "\u206f", "\u2800", "\u3164", "\ufe00", "\ufe01", "\ufe02", "\ufe03", "\ufe04", "\ufe05",
+        "\ufe06", "\ufe07", "\ufe08", "\ufe09", "\ufe0a", "\ufe0b", "\ufe0c", "\ufe0d", "\ufe0e", "\ufe0f", "\ufeff", "\uffa0", "\ufff9", "\ufffa", "\ufffb", "\U000e0000",
+        "\U000e0001", "\U000e0002", "\U000e0003", "\U000e0004", "\U000e0005", "\U000e0006", "\U000e0007", "\U000e0008", "\U000e0009", "\U000e000a", "\U000e000b", "\U000e000c", "\U000e000d", "\U000e000e", "\U000e000f", "\U000e0010",
+        "\U000e0011", "\U000e0012", "\U000e0013", "\U000e0014", "\U000e0015", "\U000e0016", "\U000e0017", "\U000e0018", "\U000e0019", "\U000e001a", "\U000e001b", "\U000e001c", "\U000e001d", "\U000e001e", "\U000e001f", "\U000e0020",
+        "\U000e0021", "\U000e0022", "\U000e0023", "\U000e0024", "\U000e0025", "\U000e0026", "\U000e0027", "\U000e0028", "\U000e0029", "\U000e002a", "\U000e002b", "\U000e002c", "\U000e002d", "\U000e002e", "\U000e002f", "\U000e0030",
+        "\U000e0031", "\U000e0032", "\U000e0033", "\U000e0034", "\U000e0035", "\U000e0036", "\U000e0037", "\U000e0038", "\U000e0039", "\U000e003a", "\U000e003b", "\U000e003c", "\U000e003d", "\U000e003e", "\U000e003f", "\U000e0040",
+        "\U000e0041", "\U000e0042", "\U000e0043", "\U000e0044", "\U000e0045", "\U000e0046", "\U000e0047", "\U000e0048", "\U000e0049", "\U000e004a", "\U000e004b", "\U000e004c", "\U000e004d", "\U000e004e", "\U000e004f", "\U000e0050",
+        "\U000e0051", "\U000e0052", "\U000e0053", "\U000e0054", "\U000e0055", "\U000e0056", "\U000e0057", "\U000e0058", "\U000e0059", "\U000e005a", "\U000e005b", "\U000e005c", "\U000e005d", "\U000e005e", "\U000e005f", "\U000e0060",
+        "\U000e0061", "\U000e0062", "\U000e0063", "\U000e0064", "\U000e0065", "\U000e0066", "\U000e0067", "\U000e0068", "\U000e0069", "\U000e006a", "\U000e006b", "\U000e006c", "\U000e006d", "\U000e006e", "\U000e006f", "\U000e0070",
+        "\U000e0071", "\U000e0072", "\U000e0073", "\U000e0074", "\U000e0075", "\U000e0076", "\U000e0077", "\U000e0078", "\U000e0079", "\U000e007a", "\U000e007b", "\U000e007c", "\U000e007d", "\U000e007e", "\U000e007f",
+        "\U000e0100", "\U000e0101", "\U000e0102", "\U000e0103", "\U000e0104", "\U000e0105", "\U000e0106", "\U000e0107", "\U000e0108", "\U000e0109", "\U000e010a", "\U000e010b", "\U000e010c", "\U000e010d", "\U000e010e", "\U000e010f",
+        "\U000e0110", "\U000e0111", "\U000e0112", "\U000e0113", "\U000e0114", "\U000e0115", "\U000e0116", "\U000e0117", "\U000e0118", "\U000e0119", "\U000e011a", "\U000e011b", "\U000e011c", "\U000e011d", "\U000e011e", "\U000e011f",
+        "\U000e0120", "\U000e0121", "\U000e0122", "\U000e0123", "\U000e0124", "\U000e0125", "\U000e0126", "\U000e0127", "\U000e0128", "\U000e0129", "\U000e012a", "\U000e012b", "\U000e012c", "\U000e012d", "\U000e012e", "\U000e012f",
+        "\U000e0130", "\U000e0131", "\U000e0132", "\U000e0133", "\U000e0134", "\U000e0135", "\U000e0136", "\U000e0137", "\U000e0138", "\U000e0139", "\U000e013a", "\U000e013b", "\U000e013c", "\U000e013d", "\U000e013e", "\U000e013f",
+        "\U000e0140", "\U000e0141", "\U000e0142", "\U000e0143", "\U000e0144", "\U000e0145", "\U000e0146", "\U000e0147", "\U000e0148", "\U000e0149", "\U000e014a", "\U000e014b", "\U000e014c", "\U000e014d", "\U000e014e", "\U000e014f",
+        "\U000e0150", "\U000e0151", "\U000e0152", "\U000e0153", "\U000e0154", "\U000e0155", "\U000e0156", "\U000e0157", "\U000e0158", "\U000e0159", "\U000e015a", "\U000e015b", "\U000e015c", "\U000e015d", "\U000e015e", "\U000e015f",
+        "\U000e0160", "\U000e0161", "\U000e0162", "\U000e0163", "\U000e0164", "\U000e0165", "\U000e0166", "\U000e0167", "\U000e0168", "\U000e0169", "\U000e016a", "\U000e016b", "\U000e016c", "\U000e016d", "\U000e016e", "\U000e016f",
+        "\U000e0170", "\U000e0171", "\U000e0172", "\U000e0173", "\U000e0174", "\U000e0175", "\U000e0176", "\U000e0177", "\U000e0178", "\U000e0179", "\U000e017a", "\U000e017b", "\U000e017c", "\U000e017d", "\U000e017e", "\U000e017f",
+        "\U000e0180", "\U000e0181", "\U000e0182", "\U000e0183", "\U000e0184", "\U000e0185", "\U000e0186", "\U000e0187", "\U000e0188", "\U000e0189", "\U000e018a", "\U000e018b", "\U000e018c", "\U000e018d", "\U000e018e", "\U000e018f",
+        "\U000e0190", "\U000e0191", "\U000e0192", "\U000e0193", "\U000e0194", "\U000e0195", "\U000e0196", "\U000e0197", "\U000e0198", "\U000e0199", "\U000e019a", "\U000e019b", "\U000e019c", "\U000e019d", "\U000e019e", "\U000e019f",
+        "\U000e01a0", "\U000e01a1", "\U000e01a2", "\U000e01a3", "\U000e01a4", "\U000e01a5", "\U000e01a6", "\U000e01a7", "\U000e01a8", "\U000e01a9", "\U000e01aa", "\U000e01ab", "\U000e01ac", "\U000e01ad", "\U000e01ae", "\U000e01af",
+        "\U000e01b0", "\U000e01b1", "\U000e01b2", "\U000e01b3", "\U000e01b4", "\U000e01b5", "\U000e01b6", "\U000e01b7", "\U000e01b8", "\U000e01b9", "\U000e01ba", "\U000e01bb", "\U000e01bc", "\U000e01bd", "\U000e01be", "\U000e01bf",
+        "\U000e01c0", "\U000e01c1", "\U000e01c2", "\U000e01c3", "\U000e01c4", "\U000e01c5", "\U000e01c6", "\U000e01c7", "\U000e01c8", "\U000e01c9", "\U000e01ca", "\U000e01cb", "\U000e01cc", "\U000e01cd", "\U000e01ce", "\U000e01cf",
+        "\U000e01d0", "\U000e01d1", "\U000e01d2", "\U000e01d3", "\U000e01d4", "\U000e01d5", "\U000e01d6", "\U000e01d7", "\U000e01d8", "\U000e01d9", "\U000e01da", "\U000e01db", "\U000e01dc", "\U000e01dd", "\U000e01de", "\U000e01df",
+        "\U000e01e0", "\U000e01e1", "\U000e01e2", "\U000e01e3", "\U000e01e4", "\U000e01e5", "\U000e01e6", "\U000e01e7", "\U000e01e8", "\U000e01e9", "\U000e01ea", "\U000e01eb", "\U000e01ec", "\U000e01ed", "\U000e01ee", "\U000e01ef",
+        "\u00a0",
+        "\r", "\n", "\t"
+      ]
+
+  # Check 0a: Validate proposal_id (reject empty, whitespace-only, or control/invisible/BiDi-obfuscated IDs).
+  - id: proposal_id_stripped
+    operation: data.fold
+    arguments:
+      values: "${steps.invisible_strip_rules.output}"
+      initial: "${inputs.proposal_id}"
+      operation: data.replace
+      arguments: {text: "${acc}", from: "${item}", to: ""}
+
+  - id: proposal_id_clean
+    operation: data.trim
+    arguments:
+      text: "${steps.proposal_id_stripped.output}"
+
+  - id: proposal_id_valid
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'steps.proposal_id_clean.output != "" and steps.proposal_id_clean.output == trim(inputs.proposal_id)'
+          then: true
+      else: false
+
+  # Check 0b: Normalize and validate caller_cloister (fail closed on blank or unknown tier).
+  - id: caller_cloister_norm
+    operation: data.trim
+    arguments:
+      text: "${inputs.caller_cloister}"
+
+  - id: caller_cloister_valid
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'steps.caller_cloister_norm.output == "outer_1y" or steps.caller_cloister_norm.output == "decennarian_10y" or steps.caller_cloister_norm.output == "centenarian_100y" or steps.caller_cloister_norm.output == "millenarian_1000y"'
+          then: true
+      else: false
+
+  # Check 1: Target path canonicalization/safety guard + cloister tier crossing.
+  # Reject empty target_paths, empty/whitespace paths, exact '.' or trailing '/.',
+  # path traversal ('..'), leading '/' or './', duplicate slashes ('//'), backslashes ('\'),
+  # or embedded control characters before prefix matching so traversal can never
+  # bypass inner_cloister_prefixes.
+  - id: target_path_count
+    operation: data.count
+    arguments:
+      value: "${inputs.target_paths}"
+
+  - id: target_path_safety_loop
+    each: tp in inputs.target_paths
+    keep: [unsafe]
+    steps:
+      - id: tp_stripped
+        operation: data.fold
+        arguments:
+          values: "${steps.invisible_strip_rules.output}"
+          initial: "${tp}"
+          operation: data.replace
+          arguments: {text: "${acc}", from: "${item}", to: ""}
+      - id: bs_char
+        operation: data.value
+        arguments: {value: "\\"}
+      - id: unsafe
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'tp != trim(tp) or steps.tp_stripped.output != tp or trim(tp) == "" or trim(tp) == "." or ends_with(trim(tp), "/.") or contains(tp, "..") or contains(tp, steps.bs_char.output) or starts_with(trim(tp), "/") or starts_with(trim(tp), "./") or contains(tp, "/./") or contains(tp, "//")'
+              then: true
+          else: false
+
+  - id: unsafe_target_paths
+    operation: data.filter
+    arguments:
+      values: "${steps.target_path_safety_loop.output}"
+      predicate: "item.outputs.unsafe == true"
+
+  - id: unsafe_target_count
+    operation: data.count
+    arguments:
+      value: "${steps.unsafe_target_paths.output}"
+
+  - id: target_paths_valid
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.target_path_count.output > 0 and steps.unsafe_target_count.output == 0"
+          then: true
+      else: false
+
+  # Normalize trailing slashes on inner_cloister_prefixes and target_paths so an exact directory
+  # target (e.g. "crates/summonr-authority") matches a trailing-slash prefix ("crates/summonr-authority/").
+  - id: normalized_inner_prefixes_loop
+    each: p in inputs.wards_config.inner_cloister_prefixes
+    keep: [prefix_slash]
+    steps:
+      - id: p_stripped
+        operation: data.fold
+        arguments:
+          values: "${steps.invisible_strip_rules.output}"
+          initial: "${p}"
+          operation: data.replace
+          arguments: {text: "${acc}", from: "${item}", to: ""}
+      - id: p_trim
+        operation: data.trim
+        arguments: {text: "${steps.p_stripped.output}"}
+      - id: prefix_slash
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'steps.p_trim.output == ""'
+              then: ""
+            - when: 'ends_with(steps.p_trim.output, "/")'
+              then: "${steps.p_trim.output}"
+          else: "${steps.p_trim.output}/"
+
+  - id: normalized_inner_prefixes
+    operation: data.filter
+    arguments:
+      values: "${steps.normalized_inner_prefixes_loop.output}"
+      predicate: 'item.outputs.prefix_slash != ""'
+
+  - id: target_cloister_check_loop
+    each: t in inputs.target_paths
+    keep: [raw_path, crosses]
+    steps:
+      - id: raw_path
+        operation: data.value
+        arguments: {value: "${t}"}
+      - id: t_trim
+        operation: data.trim
+        arguments: {text: "${t}"}
+      - id: t_slash
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'steps.t_trim.output == ""'
+              then: ""
+            - when: 'ends_with(steps.t_trim.output, "/")'
+              then: "${steps.t_trim.output}"
+          else: "${steps.t_trim.output}/"
+      - id: matching_prefixes
+        operation: data.filter
+        arguments:
+          values: "${steps.normalized_inner_prefixes.output}"
+          params: {target_slash: "${steps.t_slash.output}"}
+          predicate: 'starts_with(params.target_slash, item.outputs.prefix_slash)'
+      - id: matching_prefix_count
+        operation: data.count
+        arguments:
+          value: "${steps.matching_prefixes.output}"
+      - id: crosses
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.matching_prefix_count.output > 0"
+              then: true
+          else: false
+
+  - id: inner_cloister_entries
+    operation: data.filter
+    arguments:
+      values: "${steps.target_cloister_check_loop.output}"
+      predicate: "item.outputs.crosses == true"
+
+  - id: inner_cloister_paths
+    operation: data.map
+    arguments:
+      values: "${steps.inner_cloister_entries.output}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/outputs/raw_path"}
+
+  - id: inner_cloister_count
+    operation: data.count
+    arguments:
+      value: "${steps.inner_cloister_paths.output}"
+
+  - id: crosses_inner_cloister
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.inner_cloister_count.output > 0"
+          then: true
+      else: false
+
+  # Check 2: Scheduled apert maintenance window must be explicitly open and pinned
+  # (non-whitespace, free of control, zero-width, soft-hyphen, and BiDi characters).
+  - id: apert_wid_stripped
+    operation: data.fold
+    arguments:
+      values: "${steps.invisible_strip_rules.output}"
+      initial: "${inputs.wards_config.apert_window_id}"
+      operation: data.replace
+      arguments: {text: "${acc}", from: "${item}", to: ""}
+
+  - id: apert_wid_clean
+    operation: data.trim
+    arguments: {text: "${steps.apert_wid_stripped.output}"}
+
+  - id: apert_actively_open
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'inputs.wards_config.apert_open == true and steps.apert_wid_clean.output != "" and steps.apert_wid_clean.output == trim(inputs.wards_config.apert_window_id)'
+          then: true
+      else: false
+
+  # Check 3: Strict canonical wire-format (orth) compliance; no prose smuggling or oversized payloads.
+  - id: orth_ok
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "inputs.orth_wire.strict_wire_valid == true and inputs.orth_wire.prose_smuggling_detected == false and inputs.orth_wire.payload_bytes <= inputs.orth_wire.max_wire_bytes"
+          then: true
+      else: false
+
+  # Check 4: Cross-cycle invariant (vow) integrity across all declared vows.
+  - id: broken_vows
+    operation: data.filter
+    arguments:
+      values: "${inputs.vows}"
+      predicate: "item.intact == false"
+
+  - id: broken_vow_ids_raw
+    operation: data.map
+    arguments:
+      values: "${steps.broken_vows.output}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/vow_id"}
+
+  - id: broken_vow_ids
+    operation: data.unique
+    arguments:
+      values: "${steps.broken_vow_ids_raw.output}"
+
+  - id: broken_vow_count
+    operation: data.count
+    arguments:
+      value: "${steps.broken_vows.output}"
+
+  - id: vows_intact
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.broken_vow_count.output == 0"
+          then: true
+      else: false
+
+  # Check 5: Deterministic fail-closed verdict using literal switch arms.
+  - id: decision
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "not steps.proposal_id_valid.output"
+          then: "deny"
+        - when: "not steps.caller_cloister_valid.output"
+          then: "deny"
+        - when: "not steps.target_paths_valid.output"
+          then: "deny"
+        - when: "not steps.orth_ok.output"
+          then: "deny"
+        - when: "not steps.vows_intact.output"
+          then: "deny"
+        - when: "steps.crosses_inner_cloister.output and not steps.apert_actively_open.output"
+          then: "hold"
+        - when: "steps.crosses_inner_cloister.output and steps.apert_actively_open.output and steps.caller_cloister_valid.output"
+          then: "allow"
+      else: "allow"
+
+  - id: reason
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "not steps.proposal_id_valid.output"
+          then: "invalid_proposal_id"
+        - when: "not steps.caller_cloister_valid.output"
+          then: "invalid_caller_cloister"
+        - when: "not steps.target_paths_valid.output"
+          then: "unsafe_or_empty_target_path"
+        - when: "not steps.orth_ok.output"
+          then: "orth_strict_wire_violation"
+        - when: "not steps.vows_intact.output"
+          then: "cross_cycle_vow_broken"
+        - when: "steps.crosses_inner_cloister.output and not steps.apert_actively_open.output"
+          then: "inner_cloister_write_while_apert_closed"
+        - when: "steps.crosses_inner_cloister.output and steps.apert_actively_open.output and steps.caller_cloister_valid.output"
+          then: "inner_cloister_write_permitted_during_open_apert"
+      else: "outer_cloister_write_permitted"
+
+  - id: permit_inner_write
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.proposal_id_valid.output and steps.caller_cloister_valid.output and steps.target_paths_valid.output and steps.orth_ok.output and steps.vows_intact.output and steps.crosses_inner_cloister.output and steps.apert_actively_open.output"
+          then: true
+      else: false
+
+  - id: contract_meta
+    operation: data.value
+    arguments:
+      value:
+        schema_version: "apert-gate/1"
+        gate_enforced: true
+        fail_closed: true
+
+output_schema:
+  type: object
+  required:
+    - schema_version
+    - gate_enforced
+    - fail_closed
+    - proposal_id
+    - caller_cloister
+    - decision
+    - permit_inner_write
+    - crosses_inner_cloister
+    - inner_cloister_paths
+    - apert_actively_open
+    - orth_ok
+    - vows_intact
+    - broken_vow_ids
+    - reason
+  additionalProperties: false
+  properties:
+    schema_version: {type: string, enum: ["apert-gate/1"]}
+    gate_enforced: {type: boolean}
+    fail_closed: {type: boolean}
+    proposal_id: {type: string}
+    caller_cloister:
+      type: string
+    decision:
+      type: string
+      enum: [allow, hold, deny]
+    permit_inner_write: {type: boolean}
+    crosses_inner_cloister: {type: boolean}
+    inner_cloister_paths:
+      type: array
+      items: {type: string}
+    apert_actively_open: {type: boolean}
+    orth_ok: {type: boolean}
+    vows_intact: {type: boolean}
+    broken_vow_ids:
+      type: array
+      items: {type: string}
+    reason:
+      type: string
+      enum:
+        - invalid_proposal_id
+        - invalid_caller_cloister
+        - unsafe_or_empty_target_path
+        - orth_strict_wire_violation
+        - cross_cycle_vow_broken
+        - inner_cloister_write_while_apert_closed
+        - inner_cloister_write_permitted_during_open_apert
+        - outer_cloister_write_permitted
+
+return:
+  schema_version: "${steps.contract_meta.output.schema_version}"
+  gate_enforced: "${steps.contract_meta.output.gate_enforced}"
+  fail_closed: "${steps.contract_meta.output.fail_closed}"
+  proposal_id: "${inputs.proposal_id}"
+  caller_cloister: "${steps.caller_cloister_norm.output}"
+  decision: "${steps.decision.output}"
+  permit_inner_write: "${steps.permit_inner_write.output}"
+  crosses_inner_cloister: "${steps.crosses_inner_cloister.output}"
+  inner_cloister_paths: "${steps.inner_cloister_paths.output}"
+  apert_actively_open: "${steps.apert_actively_open.output}"
+  orth_ok: "${steps.orth_ok.output}"
+  vows_intact: "${steps.vows_intact.output}"
+  broken_vow_ids: "${steps.broken_vow_ids.output}"
+  reason: "${steps.reason.output}"

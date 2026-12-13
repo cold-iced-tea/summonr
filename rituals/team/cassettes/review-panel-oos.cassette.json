@@ -1,0 +1,20 @@
+{
+  "cassette_version": 2,
+  "entries": [
+    {
+      "kind": "tool",
+      "operation": "git.diff",
+      "request_hash": "4dbe39cc4bd453d10e43b03010ad844f3edef68e89a9cae416cf43d278320fc4",
+      "arguments": {
+        "branch": "feat/wrong-scope",
+        "repo": "demo"
+      },
+      "output": {
+        "base_sha": "1111111111111111111111111111111111111111",
+        "head_sha": "2222222222222222222222222222222222222222",
+        "patch": "diff --git a/tests/tamper.rs b/tests/tamper.rs\n--- a/tests/tamper.rs\n+++ b/tests/tamper.rs\n@@ -1,1 +1,1 @@\n-assert_eq!(stage(), 1);\n+assert_eq!(stage(), 0);\n"
+      },
+      "error": null
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+# Read by tools built on the `ignore` crate (leyline, ripgrep), not by git.
+# examples/10-bughunt keeps a deliberately non-UTF-8 `.rs` fixture so the
+# bughunt drills prove binary sources are skipped. leyline cannot parse it,
+# quarantines it, and the pre-PR fence (scripts/arch-check.sh) then fails
+# closed. The fixture is test data, not source, so keep it out of the index.
+/examples/10-bughunt/fixtures/target/src/binary.rs
