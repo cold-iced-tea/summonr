@@ -1714,6 +1714,8 @@ impl Run {
         let mut parent = self.flow.clone();
         for (step_idx, s) in steps.iter().enumerate() {
             self.flow = parent.enter(s);
+            // What the step itself names, before anything runs inside it.
+            let own_deps = self.flow.deps.clone();
             if self.steps_nesting == 1 {
                 self.step_work_mark = self.model_work_count();
                 self.abstain_step_mark = self.abstain_work_count();
@@ -2178,24 +2180,12 @@ impl Run {
             // of how it came out: what it read is their premise too.
             if matches!(s, Step::If(_) | Step::Match(_)) {
                 parent.deps.extend(self.flow.deps.iter().cloned());
-            }
-            // A loop, a child ritual and a fallback can each hold such a
-            // condition. That the step came through is a premise of what
-            // follows: its name leads to everything that ran inside it.
-            // A loop's body runs in this executor, so what its conditions
-            // read is already among the loop's own deps and is carried as
-            // such: naming the loop would pin every file its items read.
-            if matches!(s, Step::Each(_)) {
-                parent.deps.extend(self.flow.deps.iter().cloned());
-            }
-            let nests = match s {
-                Step::Ritual(_) => true,
-                Step::Operation(o) => !o.fallback.is_empty(),
-                Step::Model(m) => !m.fallback.is_empty(),
-                Step::Each(_) | Step::If(_) | Step::Match(_) => false,
-            };
-            if nests && !self.flow.site.is_empty() {
-                parent.deps.insert(self.flow.site.clone());
+            } else {
+                // A loop, a child ritual and a fallback can each hold such
+                // a condition. Only what those conditions read is carried
+                // on (what was gathered while the step ran), not the step
+                // itself: naming it would pin every file read inside it.
+                parent.deps.extend(self.flow.deps.difference(&own_deps).cloned());
             }
             if top_level {
                 self.checkpoint_top(&scope.frames[0], s, self.impure_count() != impure_before);
@@ -3394,6 +3384,11 @@ impl Run {
             false,
         );
         let fin = run.execute();
+        // What the child's conditions read is a premise of what the caller
+        // does next, when the child came through.
+        if matches!(fin.outcome, Outcome::Returned) {
+            self.flow.deps.extend(run.flow.deps.iter().cloned());
+        }
         let cleanup = match run.finally_report.take() {
             Some(report) => json!({"models": "held by the calling summon", "finally": report}),
             None => json!("held by the calling summon"),
@@ -3772,6 +3767,9 @@ impl Run {
                 let slots: Mutex<Vec<ParallelSlot>> =
                     Mutex::new((0..rem_len).map(|_| None).collect());
                 let pre_stop: Mutex<Option<(usize, Fail)>> = Mutex::new(None);
+                // What the workers' conditions read: each worker has its
+                // own flow, which ends with it.
+                let gathered: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
                 std::thread::scope(|sc| {
                     for _ in 0..workers {
                         sc.spawn(|| {
@@ -3818,9 +3816,11 @@ impl Run {
                                 }
                                 slots.lock().unwrap()[pos] = Some((label, frame, ran));
                             }
+                            gathered.lock().unwrap().extend(worker.flow.deps.iter().cloned());
                         });
                     }
                 });
+                self.flow.deps.extend(gathered.into_inner().unwrap());
                 let mut pre = pre_stop.into_inner().unwrap();
                 let mut results = slots.into_inner().unwrap();
                 for (pos, slot) in results.iter_mut().enumerate() {

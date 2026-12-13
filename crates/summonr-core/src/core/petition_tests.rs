@@ -1643,6 +1643,7 @@ fn an_assertion_inside_a_loop_child_or_fallback_is_a_premise_too() {
         "reagents":reagents(),"requires":requires()}),false);
     let cases = [
         ("in-loop", json!({"id":"gate","each":"x in [1]","steps":check()})),
+        ("in-parallel-loop", json!({"id":"gate","each":"x in [1, 2]","parallel":2,"steps":check()})),
         ("in-child", json!({"id":"gate","ritual":"policy-check"})),
         ("in-fallback", json!({"id":"gate","operation":"file.read_text",
             "arguments":{"root":root,"path":"missing"},"fallback":check()})),
@@ -1689,6 +1690,34 @@ fn a_loop_that_rewrites_what_it_read_does_not_make_a_later_write_stale() {
         "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
     h.call("grant",json!({"ritual":"loop-scratch","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
     let run = h.run(json!({"target":"loop-scratch"}));
+    assert_eq!(run["outcome"], "held", "{run}");
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "applied", "{res}");
+}
+
+#[test]
+fn a_child_that_rewrites_what_it_read_does_not_make_a_later_write_stale() {
+    let h = Home::new("");
+    let root = h.path("child-scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/scratch"), "old").unwrap();
+    std::fs::write(format!("{root}/payload"), "data").unwrap();
+    h.inscribe_def(json!({"ritual":"scratch-helper","steps":[
+            {"id":"scratch","operation":"file.read_text","arguments":{"root":root,"path":"scratch"}},
+            {"id":"rewrite","operation":"file.write_text","arguments":{"root":root,"path":"scratch","text":"new"}}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"scratch-helper","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    h.inscribe_def(json!({"ritual":"child-scratch","steps":[
+        {"id":"prep","ritual":"scratch-helper"},
+        {"id":"payload","operation":"file.read_text","arguments":{"root":root,"path":"payload"}},
+        {"id":"write","operation":"file.write_text","hold":true,
+         "arguments":{"root":root,"path":"out","text":"${steps.payload.output.text}"}}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"child-scratch","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    let run = h.run(json!({"target":"child-scratch"}));
     assert_eq!(run["outcome"], "held", "{run}");
     let p = h.call("petitions", json!({"status":"pending"})).unwrap();
     let res = permit(&h, p[0]["id"].as_str().unwrap());
