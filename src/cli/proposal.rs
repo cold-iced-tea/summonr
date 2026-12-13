@@ -519,7 +519,8 @@ fn show_lines(d: &Value) -> Vec<String> {
         "DEFINITION · the proposed source; ⟦U+XXXX⟧ marks an escaped character",
     ));
     out.extend(definition_lines(s(d, "definition")));
-    let needs_confirm = d["review"]["revision_diff"]["requires_confirm"].as_bool() == Some(true);
+    let needs_confirm = d["review"]["revision_diff"]["requires_confirm"].as_bool() == Some(true)
+        || d["review"]["grant_impact"]["reactivated_grants"].as_u64().unwrap_or(0) > 0;
     let accept_cmd = if needs_confirm {
         format!("summonr proposal accept {id} --confirm")
     } else {
