@@ -117,13 +117,28 @@ pub(crate) fn progress_line(root: &Value, tree: Option<&[Value]>, elapsed_ms: i6
         let running = |r: &&Value| r["status"] != "ended";
         if let Some(leaf) = tree.iter().filter(running).max_by_key(|r| r["depth"].as_u64().unwrap_or(0)) {
             let mut chain = vec![leaf];
-            while let Some(parent) = chain.last().and_then(|c| c["parent"].as_str()) {
+            let mut visited = std::collections::HashSet::new();
+            if let Some(id) = leaf["id"].as_str() {
+                visited.insert(id);
+            }
+            while chain.len() < tree.len() {
+                let Some(parent) = chain.last().and_then(|c| c["parent"].as_str()) else {
+                    break;
+                };
+                if !visited.insert(parent) {
+                    break;
+                }
                 match tree.iter().find(|r| r["id"].as_str() == Some(parent)) {
                     Some(p) => chain.push(p),
                     None => break,
                 }
             }
-            let names: Vec<&str> = chain.iter().rev().filter_map(|r| r["ritual"].as_str()).collect();
+            let names: Vec<String> = chain
+                .iter()
+                .rev()
+                .filter_map(|r| r["ritual"].as_str())
+                .map(super::output::sanitize_terminal_strict)
+                .collect();
             let shown = if names.len() > 3 { &names[names.len() - 3..] } else { &names[..] };
             parts.push(shown.join(" › "));
         }
@@ -175,20 +190,21 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
     }
     if op.dry_run {
         return finish(client.call("rehearse", params), op.json, |d| {
+            let st = super::output::sanitize_terminal_strict;
             rubric(&format!(
                 "REHEARSAL · {} version {}",
-                s(d, "ritual"),
+                st(s(d, "ritual")),
                 d["version"]
             ));
-            row("hash", s(d, "hash"));
-            row("inputs", &d["inputs"].to_string());
-            row("model", d["model"].as_str().unwrap_or("none of its own"));
-            row("mana", &d["mana"].to_string());
+            row("hash", &st(s(d, "hash")));
+            row("inputs", &st(&d["inputs"].to_string()));
+            row("model", &st(d["model"].as_str().unwrap_or("none of its own")));
+            row("mana", &st(&d["mana"].to_string()));
             for site in d["generation_caps"].as_array().into_iter().flatten() {
                 if let Some(cap) = site["generation_cap"].as_u64() {
                     row("generation cap", &format!(
                         "{} through {} · {} ({})",
-                        s(site, "step"), s(site, "model"), count(cap, "token", "tokens"), s(site, "generation_cap_source"),
+                        st(s(site, "step")), st(s(site, "model")), count(cap, "token", "tokens"), st(s(site, "generation_cap_source")),
                     ));
                 }
             }
@@ -196,28 +212,24 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
                 if let Some(ctx) = site["context_window"].as_u64() {
                     row("context window", &format!(
                         "{} through {} · {} ({})",
-                        s(site, "step"), s(site, "model"), count(ctx, "token", "tokens"), s(site, "context_window_source"),
+                        st(s(site, "step")), st(s(site, "model")), count(ctx, "token", "tokens"), st(s(site, "context_window_source")),
                     ));
                 }
             }
             for site in d["attunement"].as_array().into_iter().flatten() {
                 let declaration = &site["attunement"];
+                let decl_str = declaration
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| declaration.to_string());
                 row("attunement", &format!(
                     "{} through {} · {}",
-                    s(site, "step"), s(site, "model"),
-                    declaration.as_str().map(str::to_owned).unwrap_or_else(|| declaration.to_string()),
+                    st(s(site, "step")), st(s(site, "model")),
+                    st(&decl_str),
                 ));
             }
             for b in d["bindings"].as_array().into_iter().flatten() {
-                row(
-                    "binding",
-                    &format!(
-                        "{} · {} chars · {}",
-                        s(b, "name"),
-                        b["chars"],
-                        &s(b, "hash")[..12.min(s(b, "hash").len())]
-                    ),
-                );
+                row("binding", &format_rehearse_binding(b));
             }
             rubric("EFFECTS");
             effects(&d["effects"]);
@@ -236,16 +248,16 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
                 println!(
                     "  {} {}.{}{}",
                     paint(Ink::Rubric, "missing"),
-                    s(&m, "reagent"),
-                    s(&m, "action"),
-                    super::output::grant_scope(&m)
+                    st(s(&m, "reagent")),
+                    st(s(&m, "action")),
+                    st(&super::output::grant_scope(&m))
                 );
             }
             print_warnings(&d["warnings"]);
             if let Some(r) = d["refused"].as_str() {
-                println!("  {} {r}", paint(Ink::Rubric, "would refuse"));
+                println!("  {} {}", paint(Ink::Rubric, "would refuse"), st(r));
             }
-            println!("{}", paint(Ink::Dim, &format!("  {}", s(d, "note"))));
+            println!("{}", paint(Ink::Dim, &format!("  {}", st(s(d, "note")))));
         });
     }
     let accepted = match client.call("invoke", params) {
@@ -289,6 +301,51 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
 }
 
 
+fn format_rehearse_binding(b: &Value) -> String {
+    let st = super::output::sanitize_terminal_strict;
+    let hash_short: String = st(s(b, "hash")).chars().take(12).collect();
+    format!("{} · {} chars · {hash_short}", st(s(b, "name")), b["chars"])
+}
+
+fn format_fence_lines(d: &Value, pending: bool) -> Vec<String> {
+    let st = super::output::sanitize_terminal_strict;
+    let mut lines = Vec::new();
+    if let Some(arr) = d.as_array() {
+        if arr.is_empty() {
+            lines.push(if pending {
+                "No fences need you.".into()
+            } else {
+                "No effect fences recorded.".into()
+            });
+        } else {
+            for row in arr {
+                let key = st(s(row, "fence_key"));
+                let step = st(s(row, "step"));
+                let operation = st(s(row, "operation"));
+                let state = if pending && row["state"] == "dispatched" {
+                    "uncertain".to_string()
+                } else {
+                    st(s(row, "state"))
+                };
+                let error = st(row["error"].as_str().unwrap_or(""));
+                lines.push(format!("{key}  {step}  {operation}  {state}  {error}"));
+                if pending {
+                    lines.push(format!(
+                        "  To clear after checking the effect, run `summonr fence clear {key}`."
+                    ));
+                }
+            }
+        }
+    } else {
+        lines.push(format!(
+            "fence {} -> {}",
+            st(s(d, "fence_key")),
+            st(s(d, "state"))
+        ));
+    }
+    lines
+}
+
 pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
     let sub = op.positionals.first().map(String::as_str);
     let pending = op.pending_fences || (!op.json && !op.all);
@@ -313,30 +370,8 @@ pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
         ))),
     };
     finish(res, op.json, |d| {
-        if let Some(arr) = d.as_array() {
-            if arr.is_empty() {
-                println!("{}", if pending { "No fences need you." } else { "No effect fences recorded." });
-            } else {
-                for row in arr {
-                    println!(
-                        "{}  {}  {}  {}  {}",
-                        s(row, "fence_key"),
-                        s(row, "step"),
-                        s(row, "operation"),
-                        if pending && row["state"] == "dispatched" { "uncertain" } else { s(row, "state") },
-                        super::output::sanitize_terminal(row["error"].as_str().unwrap_or(""))
-                    );
-                    if pending {
-                        println!("  To clear after checking the effect, run `summonr fence clear {}`.", s(row, "fence_key"));
-                    }
-                }
-            }
-        } else {
-            println!(
-                "fence {} -> {}",
-                s(d, "fence_key"),
-                s(d, "state")
-            );
+        for line in format_fence_lines(d, pending) {
+            println!("{line}");
         }
     })
 }
@@ -473,16 +508,14 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
             )
         }
         Some("emend") => {
-            // IDs first, then FIELD=VALUE (or STEP.FIELD=VALUE) corrections.
-            let rest = &op.positionals[1..];
-            let ids: Vec<&String> = rest.iter().take_while(|w| !w.contains('=')).collect();
-            let fields: serde_json::Map<String, Value> = rest[ids.len()..]
-                .iter()
-                .filter_map(|w| w.split_once('='))
-                .map(|(k, v)| (k.to_string(), json!(v)))
-                .collect();
-            let res = client.call("petition_decide", json!({"permit": false, "ids": ids, "correction": fields}))
-                .map(|d| if op.json && !op.full { compact_petition_decision(d) } else { d });
+            let res = parse_petition_emend_args(&op.positionals[1..]).and_then(|(ids, fields)| {
+                client
+                    .call(
+                        "petition_decide",
+                        json!({"permit": false, "ids": ids, "correction": fields}),
+                    )
+                    .map(|d| if op.json && !op.full { compact_petition_decision(d) } else { d })
+            });
             finish(res, op.json, |d| {
                 for line in petition_decision_lines(d) {
                     println!("{line}");
@@ -491,6 +524,46 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
         }
         Some(other) => finish(Err(crate::syntax_at(1, format!("unknown petition operation `{other}`; use `petition`, `petition permit`, `petition deny`, or `petition emend`"))), op.json, |_| {}),
     }
+}
+
+fn parse_petition_emend_args(
+    rest: &[String],
+) -> Result<(Vec<String>, serde_json::Map<String, Value>), RpcErr> {
+    let split = rest.iter().take_while(|w| !w.contains('=')).count();
+    let ids: Vec<String> = rest[..split].to_vec();
+    if ids.is_empty() {
+        return Err(crate::syntax_at(
+            1,
+            "petition emend requires at least one petition ID before FIELD=VALUE",
+        ));
+    }
+    if ids.iter().any(|id| id.trim().is_empty()) {
+        return Err(crate::syntax_at(1, "petition ID cannot be empty"));
+    }
+    let tail = &rest[split..];
+    if tail.is_empty() {
+        return Err(crate::syntax_at(
+            split + 1,
+            "petition emend requires at least one FIELD=VALUE correction",
+        ));
+    }
+    let mut fields = serde_json::Map::new();
+    for (idx, w) in tail.iter().enumerate() {
+        let Some((k, v)) = w.split_once('=') else {
+            return Err(crate::syntax_at(
+                split + idx + 1,
+                format!("`{w}`: petition emend corrections must be FIELD=VALUE"),
+            ));
+        };
+        if k.trim().is_empty() {
+            return Err(crate::syntax_at(
+                split + idx + 1,
+                format!("`{w}`: correction field name cannot be empty"),
+            ));
+        }
+        fields.insert(k.to_string(), json!(v));
+    }
+    Ok((ids, fields))
 }
 
 fn petition_list_lines(d: &Value) -> Vec<String> {
@@ -504,7 +577,10 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
     if list.len() > 1 {
         let mut counts = std::collections::BTreeMap::new();
         for petition in &list {
-            let group = (s(petition, "ritual"), s(petition, "operation"));
+            let group = (
+                super::output::sanitize_terminal_strict(s(petition, "ritual")),
+                super::output::sanitize_terminal_strict(s(petition, "operation")),
+            );
             *counts.entry(group).or_insert(0) += 1;
         }
         for ((ritual, operation), count) in counts {
@@ -579,14 +655,14 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
             None => {}
         }
         if let Some(reasons) = p["held_by"].as_array().filter(|a| !a.is_empty()) {
-            let labels: Vec<&str> = reasons
+            let labels: Vec<String> = reasons
                 .iter()
                 .filter_map(Value::as_str)
                 .map(|r| match r {
-                    "floor" => "the owner's floor",
-                    "step" => "step hold",
-                    "pact_caller" => "pact caller",
-                    other => other,
+                    "floor" => "the owner's floor".to_string(),
+                    "step" => "step hold".to_string(),
+                    "pact_caller" => "pact caller".to_string(),
+                    other => super::output::sanitize_terminal_strict(other),
                 })
                 .collect();
             if !labels.is_empty() {
@@ -868,5 +944,62 @@ mod tests {
         assert_eq!(shown.len(), 1, "{lines:?}");
         assert!(shown[0].contains("classify.category=\"dining"), "{lines:?}");
         assert!(!lines.join("\n").contains('\x1b'), "{lines:?}");
+    }
+
+    #[test]
+    fn r22_0005_progress_line_terminates_on_cyclic_parent_links() {
+        let root = json!({"requests": 1, "tokens": 10});
+        // Self-cycle and 2-node parent cycle must terminate cleanly without OOM
+        let self_cycle = vec![json!({"id": "a", "parent": "a", "ritual": "r1", "status": "running", "depth": 1})];
+        let line1 = progress_line(&root, Some(&self_cycle), 100);
+        assert!(line1.contains("r1"), "{line1}");
+
+        let two_cycle = vec![
+            json!({"id": "a", "parent": "b", "ritual": "ra", "status": "running", "depth": 1}),
+            json!({"id": "b", "parent": "a", "ritual": "rb", "status": "running", "depth": 2}),
+        ];
+        let line2 = progress_line(&root, Some(&two_cycle), 100);
+        assert!(line2.contains("ra › rb"), "{line2}");
+    }
+
+    #[test]
+    fn r22_0005_petition_list_rehearse_and_fence_sanitize_and_avoid_utf8_panic() {
+        let evil = "ok\x1b[2J\u{202e}spoof";
+        let list = json!([
+            {"id": "p-1", "created": 0, "ritual": evil, "summon": "s-1", "operation": evil, "arguments": {}, "held_by": [evil]},
+            {"id": "p-2", "created": 0, "ritual": evil, "summon": "s-2", "operation": evil, "arguments": {}, "held_by": [evil]},
+        ]);
+        let rendered = strip_sgr(&petition_list_lines(&list).join("\n"));
+        assert!(!rendered.contains('\x1b'), "ESC leaked in petition_list_lines:\n{rendered}");
+        assert!(!rendered.contains('\u{202e}'), "RLO leaked in petition_list_lines:\n{rendered}");
+
+        // Multibyte UTF-8 hash in rehearse binding must not panic on char boundary
+        let binding = json!({"name": evil, "chars": 42, "hash": "🔥🔥🔥abcdef0123456789"});
+        let bline = format_rehearse_binding(&binding);
+        assert!(!bline.contains('\x1b') && !bline.contains('\u{202e}'), "{bline}");
+        assert!(bline.contains("🔥🔥🔥abcdef012"), "{bline}");
+
+        // Fence output sanitizes all untrusted fields
+        let fences = json!([{"fence_key": evil, "step": evil, "operation": evil, "state": evil, "error": evil}]);
+        let flines = format_fence_lines(&fences, true).join("\n");
+        assert!(!flines.contains('\x1b') && !flines.contains('\u{202e}'), "{flines}");
+    }
+
+    #[test]
+    fn r22_0005_petition_emend_rejects_malformed_args_and_empty_fields() {
+        // Trailing positional lacking '=' must fail closed
+        assert!(parse_petition_emend_args(&["p-1".into(), "field=val".into(), "bogus_no_eq".into()]).is_err());
+        // Empty ids
+        assert!(parse_petition_emend_args(&["field=val".into()]).is_err());
+        // Empty correction list
+        assert!(parse_petition_emend_args(&["p-1".into()]).is_err());
+        // Empty field name
+        assert!(parse_petition_emend_args(&["p-1".into(), "=val".into()]).is_err());
+        // Empty id
+        assert!(parse_petition_emend_args(&["  ".into(), "field=val".into()]).is_err());
+        // Valid call succeeds
+        let (ids, fields) = parse_petition_emend_args(&["p-1".into(), "cat=receipts".into()]).unwrap();
+        assert_eq!(ids, vec!["p-1".to_string()]);
+        assert_eq!(fields["cat"], json!("receipts"));
     }
 }

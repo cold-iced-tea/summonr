@@ -15,14 +15,25 @@ fn subset_matches(actual: &Value, expected: &Value) -> bool {
 impl Core {
     pub(super) fn experiment_sweep(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let req: requests::Sweep = decode(p)?;
-        let (version, _, _) = self
+        let who = principal::require_principal()?;
+        self.authorize(&who, &principal::Act::Run { ritual: &req.ritual })?;
+        if req.live {
+            self.authorize(&who, &principal::Act::Rpc { method: "invoke" })?;
+        }
+        let (version, _, def) = self
             .load_ritual(&req.ritual, req.version)?
             .ok_or_else(|| self.no_ritual_err(&req.ritual, ""))?;
+        self.authorize_run_tree(&who, &def)?;
         let models: Vec<Option<String>> = if req.models.is_empty() {
             vec![None]
         } else {
             req.models.into_iter().map(Some).collect()
         };
+        for model_opt in &models {
+            if let Some(m) = model_opt.as_deref().or(def.model.as_deref()) {
+                self.authorize(&who, &principal::Act::Model { ritual: &req.ritual, model: m })?;
+            }
+        }
         let settings_list: Vec<BTreeMap<String, String>> = if req.settings.is_empty() {
             vec![BTreeMap::new()]
         } else {
@@ -50,7 +61,11 @@ impl Core {
             .map(crate::util::parse_cost_microusd)
             .transpose()
             .map_err(RpcErr::invalid)?;
-        let caller = principal::require_principal()?.to_string();
+        let caller = who.to_string();
+        let spec_caller = match &who {
+            principal::PrincipalId::Owner => String::new(),
+            other => other.to_string(),
+        };
         self.check_pools_admissible(&req.ritual, &caller, crate::util::PoolKind::Exploration)?;
 
         let exp_id = new_id("exp");
@@ -81,12 +96,43 @@ impl Core {
                         model: model_opt.clone(),
                         settings: st.clone(),
                         args: inputs.clone(),
+                        caller: spec_caller.clone(),
                         simulate: !req.live,
                         limits,
                         ..Default::default()
                     };
                     let r = self.resolve(&spec)?;
                     Self::check_authority(&r)?;
+                    if req.live {
+                        if !matches!(who, principal::PrincipalId::Owner) {
+                            let eff_p = self.effective_principal(&who)?;
+                            for e in &r.effects {
+                                if !eff_p.local_scope.allows_op_effect(&e.effect) {
+                                    return Err(RpcErr::new(
+                                        "not_authorized",
+                                        4,
+                                        format!(
+                                            "principal `{who}` is not allowed `{}` effect in live experiment_sweep of `{}`",
+                                            e.effect, r.def.ritual
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        for g in &r.grants {
+                            let eff = crate::reagent::tool_meta(Some(&self.cfg), &g.reagent, &g.action)
+                                .map(|t| t.effect)
+                                .unwrap_or("write");
+                            self.authorize(
+                                &who,
+                                &principal::Act::Op {
+                                    ritual: &r.def.ritual,
+                                    need: g,
+                                    effect: eff,
+                                },
+                            )?;
+                        }
+                    }
                     let io: Option<Arc<dyn Io>> = if !req.live {
                         Some(Arc::new(Gated::simulate(Arc::new(Live))))
                     } else {
@@ -144,6 +190,7 @@ impl Core {
             "live": req.live,
             "max_cost": req.max_cost,
             "budget_stopped": budget_stopped,
+            "creator": caller,
         });
         self.db
             .lock()
@@ -164,10 +211,14 @@ impl Core {
         }))
     }
 
-    fn load_experiment(&self, id: &str) -> Result<(String, Value, Vec<Value>, Option<Value>), RpcErr> {
-        let db = self.db.lock().unwrap();
-        let row = db
-            .query_row(
+    fn load_experiment(
+        &self,
+        who: &principal::PrincipalId,
+        id: &str,
+    ) -> Result<(String, Value, Vec<Value>, Option<Value>), RpcErr> {
+        let row = {
+            let db = self.db.lock().unwrap();
+            db.query_row(
                 "SELECT ritual, spec, trials, judged FROM experiments WHERE id=?1",
                 params![id],
                 |r| {
@@ -181,9 +232,13 @@ impl Core {
             )
             .optional()
             .map_err(storage_error)?
-            .ok_or_else(|| RpcErr::not_found(format!("no experiment `{id}`")))?;
+        }
+        .ok_or_else(|| RpcErr::not_found(format!("no experiment `{id}`")))?;
         let spec: Value = serde_json::from_str(&row.1)
             .map_err(|e| RpcErr::storage(e.to_string()))?;
+        if !self.principal_visible_to(who, spec["creator"].as_str(), false) {
+            return Err(RpcErr::not_found(format!("no experiment `{id}`")));
+        }
         let trials: Vec<Value> = serde_json::from_str(&row.2)
             .map_err(|e| RpcErr::storage(e.to_string()))?;
         let judged: Option<Value> = row
@@ -196,11 +251,15 @@ impl Core {
     }
 
     pub(super) fn experiment_judge(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let req: requests::Judge = decode(p)?;
-        let (ritual_name, spec, trials, _) = self.load_experiment(&req.experiment)?;
+        let (ritual_name, spec, trials, _) = self.load_experiment(&who, &req.experiment)?;
         let version = spec["version"].as_u64().unwrap_or(1) as u32;
         let touchstone = match &req.touchstone {
-            Some(t) => Some(self.pin_touchstone(t, &ritual_name, version)?),
+            Some(t) => {
+                self.authorize(&who, &principal::Act::Run { ritual: t })?;
+                Some(self.pin_touchstone(t, &ritual_name, version)?)
+            }
             None => None,
         };
         let mut scored = Vec::with_capacity(trials.len());
@@ -305,9 +364,10 @@ impl Core {
     }
 
     pub(super) fn experiment_weigh(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let req: requests::Weigh = decode(p)?;
         let ensure_judged = |id: &str| -> Result<Value, RpcErr> {
-            let (_, _, _, judged) = self.load_experiment(id)?;
+            let (_, _, _, judged) = self.load_experiment(&who, id)?;
             match judged {
                 Some(j) => Ok(j),
                 None => self.experiment_judge(json!({"experiment": id})),

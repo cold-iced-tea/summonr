@@ -27,6 +27,14 @@ impl Flow {
         }
     }
     pub fn value(&mut self, v: &Value) {
+        self.value_depth(v, 0);
+    }
+    fn value_depth(&mut self, v: &Value, depth: usize) {
+        const MAX_VALUE_DEPTH: usize = 64;
+        if depth > MAX_VALUE_DEPTH {
+            self.deps.insert("*".into());
+            return;
+        }
         match v {
             Value::String(s) => match ritual::template_refs(s) {
                 Ok(paths) => {
@@ -40,12 +48,12 @@ impl Flow {
             },
             Value::Object(m) => {
                 for v in m.values() {
-                    self.value(v);
+                    self.value_depth(v, depth + 1);
                 }
             }
             Value::Array(a) => {
                 for v in a {
-                    self.value(v);
+                    self.value_depth(v, depth + 1);
                 }
             }
             _ => {}
@@ -67,7 +75,17 @@ impl Flow {
                 }
             }
             Step::Operation(x) => {
-                if x.operation != "data.switch" {
+                if x.operation == "data.switch" {
+                    // `cases`, `else`, and `unknown` are tracked dynamically in
+                    // `run_data_switch` for the evaluated `when` clauses and the
+                    // chosen arm so untaken arms do not pollute premises; any
+                    // other argument keys are still tracked eagerly here.
+                    for (k, v) in &x.arguments {
+                        if !matches!(k.as_str(), "cases" | "else" | "unknown") {
+                            next.value(v);
+                        }
+                    }
+                } else {
                     for v in x.arguments.values() {
                         next.value(v);
                     }
@@ -81,13 +99,13 @@ impl Flow {
             }
             Step::Model(x) => {
                 next.value(&json!(x.model));
-                if let Some(e) = x
-                    .model
-                    .abstain_if
-                    .as_deref()
-                    .and_then(|s| ritual::parse_expr(s).ok())
-                {
-                    next.expr(&e);
+                if let Some(raw) = x.model.abstain_if.as_deref() {
+                    match ritual::parse_expr(raw) {
+                        Ok(e) => next.expr(&e),
+                        Err(_) => {
+                            next.deps.insert("*".into());
+                        }
+                    }
                 }
             }
         }
@@ -99,6 +117,43 @@ impl Flow {
 /// Beyond this bound, reads still record `(dev, ino, ctime_sec, ctime_nsec)` metadata
 /// for S3 verification without exhausting `RLIMIT_NOFILE`.
 pub(crate) const MAX_LEDGER_FDS: usize = 256;
+
+/// Normalize a premise file path lexically so aliases like `a`, `./a`, and
+/// `sub/../a` map to the same ledger key.
+fn normalize_premise_path(path: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut leading_parents = 0usize;
+    for comp in Path::new(path).components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                has_root = true;
+                out.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normals.pop().is_none() && !has_root {
+                    leading_parents += 1;
+                }
+            }
+            Component::Normal(seg) => normals.push(seg),
+        }
+    }
+    for _ in 0..leading_parents {
+        out.push("..");
+    }
+    for seg in normals {
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        out.to_string_lossy().into_owned()
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Ledger {
@@ -122,18 +177,33 @@ struct Observation {
     require_identity: bool,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum LastDigest {
+    #[default]
+    Unset,
+    Known(String),
+    UnknownRead,
+    UnknownMutation,
+}
+
 #[derive(Default)]
 struct History {
     reads: Vec<Observation>,
     mutations: Vec<Value>,
     drift: bool,
-    last: Option<String>,
+    last: LastDigest,
     last_identity: Option<crate::file_reagent::FileIdentity>,
 }
 
 impl Ledger {
     pub fn finish(&mut self, flow: &Flow) {
         if flow.site.is_empty() {
+            for owner in &flow.owners {
+                self.edges
+                    .entry(owner.clone())
+                    .or_default()
+                    .extend(flow.deps.iter().cloned());
+            }
             return;
         }
         self.edges
@@ -162,7 +232,8 @@ impl Ledger {
         pin: Option<(std::fs::File, crate::file_reagent::FileIdentity)>,
         require_identity: bool,
     ) {
-        let h = self.files.entry(path).or_default();
+        let key = normalize_premise_path(&path);
+        let h = self.files.entry(key).or_default();
         let (opath_fd, identity) = match pin {
             Some((f, id)) => {
                 // Reuse an existing Arc<File> if this run already pinned the same inode,
@@ -189,8 +260,16 @@ impl Ledger {
         };
         let identity_drifted =
             h.last_identity.is_some() && identity.is_some() && h.last_identity != identity;
-        h.drift |= !h.reads.is_empty() && (h.last != digest || identity_drifted);
-        h.last = digest.clone();
+        let current = match &digest {
+            Some(d) => LastDigest::Known(d.clone()),
+            None => LastDigest::UnknownRead,
+        };
+        if !h.reads.is_empty() {
+            h.drift |= h.last != current
+                || matches!(h.last, LastDigest::UnknownMutation)
+                || identity_drifted;
+        }
+        h.last = current;
         if identity.is_some() {
             h.last_identity = identity.clone();
         }
@@ -203,11 +282,19 @@ impl Ledger {
         });
     }
     pub fn mutate(&mut self, path: &str, step: &str, op: &str, out: &Value) {
-        if let Some(h) = self.files.get_mut(path) {
-            h.last = out["sha256"].as_str().map(str::to_owned);
+        let key = normalize_premise_path(path);
+        if let Some(h) = self.files.get_mut(&key) {
+            let digest = out["sha256"].as_str().map(str::to_owned);
+            match &digest {
+                Some(d) => h.last = LastDigest::Known(d.clone()),
+                None => {
+                    h.last = LastDigest::UnknownMutation;
+                    h.drift = true;
+                }
+            }
             h.last_identity = None;
             h.mutations
-                .push(json!({"step":step,"operation":op,"digest":h.last}));
+                .push(json!({"step":step,"operation":op,"digest":digest}));
         }
     }
     #[allow(dead_code)]
@@ -372,6 +459,7 @@ fn nested_match_loop_and_child_inherit_premises() {
         version: Some(1),
         hash: None,
         arguments: BTreeMap::from([("text".into(), json!("${steps.binding.output.text}"))]),
+        forbid_hearsay: false,
     }));
     let pins = ledger.snapshot(&flow, false);
     assert_eq!(pins.len(), 3);
@@ -400,4 +488,78 @@ fn ledger_caps_open_opath_fds_while_preserving_identity_metadata() {
         assert_eq!(pin["pin_version"], 2);
         assert!(pin["ino"].is_u64());
     }
+}
+
+#[test]
+fn bb_r19_0003_premises_normalization_absent_sha_abstain_if_and_anonymous_finish() {
+    // 1. Path normalization + absent sha256 mutation must not mask drift.
+    let mut ledger = Ledger::default();
+    for site in ["r1", "r2"] {
+        ledger.finish(&Flow {
+            site: site.into(),
+            ..Default::default()
+        });
+    }
+    ledger.observe("a".into(), "r1", Some("d1".into()));
+    ledger.mutate("./a", "del", "file.delete", &json!({}));
+    ledger.observe("sub/../a".into(), "r2", None);
+    let mut flow = Flow::default();
+    flow.deps.insert("r1".into());
+    let pins = ledger.snapshot(&flow, false);
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins["a"]["drift"], true);
+    assert_eq!(pins["a"]["stale"], true);
+
+    // 2. abstain_if parse error fails closed with "*".
+    let model_spec: ritual::ModelStep = serde_json::from_value(json!({
+        "prompt": "hi",
+        "abstain_if": "((( invalid expr"
+    }))
+    .unwrap();
+    let model_step = Step::Model(plan::Model {
+        id: Some("m".into()),
+        model: model_spec,
+        retry: 0,
+        fallback: vec![],
+        forbid_hearsay: false,
+    });
+    let entered = Flow::default().enter(&model_step);
+    assert!(entered.deps.contains("*"));
+
+    // 3. Anonymous block (empty site) propagates deps to owners in Ledger::finish.
+    let mut l2 = Ledger::default();
+    l2.finish(&Flow {
+        site: "read_a".into(),
+        ..Default::default()
+    });
+    l2.observe("x".into(), "read_a", Some("h1".into()));
+    let mut anon = Flow::default();
+    anon.owners.insert("outer".into());
+    anon.deps.insert("read_a".into());
+    l2.finish(&anon);
+    let mut outer_flow = Flow::default();
+    outer_flow.deps.insert("outer".into());
+    let pins2 = l2.snapshot(&outer_flow, false);
+    assert!(pins2.contains_key("x"));
+
+    // 4. data.switch tracks non-arm arguments eagerly while leaving cases/else/unknown to dynamic execution.
+    let switch_step = Step::Operation(plan::Operation {
+        id: Some("sw".into()),
+        operation: "data.switch".into(),
+        arguments: BTreeMap::from([
+            ("extra".into(), json!("${steps.read_a.output.text}")),
+            ("else".into(), json!("${steps.unused.output.text}")),
+        ]),
+        hold: None,
+        verify: None,
+        unbound: false,
+        open_target: false,
+        petition_ttl: None,
+        retry: 0,
+        fallback: vec![],
+        forbid_hearsay: false,
+    });
+    let sw_flow = Flow::default().enter(&switch_step);
+    assert!(sw_flow.deps.contains("read_a"));
+    assert!(!sw_flow.deps.contains("unused"));
 }

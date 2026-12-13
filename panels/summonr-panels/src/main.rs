@@ -69,10 +69,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
         "strand" => {
             let mut demo = false;
             let mut run_id: Option<String> = None;
+            let mut after_sep = false;
             for tok in rest {
-                if tok == "--demo" {
+                if !after_sep && tok == "--" {
+                    after_sep = true;
+                } else if !after_sep && tok == "--demo" {
                     demo = true;
-                } else if tok.starts_with('-') || run_id.is_some() {
+                } else if (!after_sep && tok.starts_with('-')) || run_id.is_some() {
                     return Err(USAGE.to_string());
                 } else {
                     run_id = Some(tok.clone());
@@ -861,6 +864,86 @@ mod tests {
         assert!(parse_cli_args(&[]).is_err());
         assert!(parse_cli_args(&["unknown".into()]).is_err());
         assert!(parse_cli_args(&["circle".into(), "--unknown".into()]).is_err());
+        assert_eq!(
+            parse_cli_args(&["strand".into(), "--".into(), "-weird-id".into()]),
+            Ok(CliArgs {
+                panel: PanelKind::Strand {
+                    run_id: Some("-weird-id".into()),
+                },
+                demo: false,
+            })
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn headless_petitions_pins_card_id_across_poll_refresh_preventing_toctou() {
+        gpui_platform::headless().run(|cx| {
+            let fonts = register_fonts(cx);
+            cx.set_global(fonts);
+            let initial = demo_inbox(1_000_000_000);
+            let pet0_id = initial.petitions[0].id.clone();
+            let pet1_id = initial.petitions[1].id.clone();
+            let prop0_id = initial.proposals[0].id.clone();
+            let prop1_id = initial.proposals[1].id.clone();
+            let win = cx
+                .open_window(
+                    window_options("Petitions & Proposals", "summonr.petitions", cx),
+                    |w, cx| cx.new(|cx| PetitionsView::new(initial.clone(), true, false, w, cx)),
+                )
+                .expect("open headless petitions window");
+
+            win.update(cx, |view, _, cx| {
+                // Select second petition (index 1).
+                view.move_selection(1);
+                assert_eq!(view.current_petition().map(|p| p.id.as_str()), Some(pet1_id.as_str()));
+
+                // Poll refresh removes pet0 so pet1 shifts to index 0: selection stays pinned to pet1.
+                let mut shifted = initial.clone();
+                shifted.petitions.retain(|p| p.id != pet0_id);
+                view.apply_inbox(shifted);
+                assert_eq!(view.current_petition().map(|p| p.id.as_str()), Some(pet1_id.as_str()));
+
+                // Poll refresh removes pet1 and replaces with pet0 at index 0: selection must clear,
+                // and decide_selected must refuse to act on pet0.
+                let mut replaced = initial.clone();
+                replaced.petitions.retain(|p| p.id != pet1_id);
+                view.apply_inbox(replaced);
+                assert!(view.current_petition().is_none(), "disappeared petition must clear selection");
+                let count_before = view.inbox.petitions.len();
+                view.decide_selected(true, cx);
+                assert_eq!(
+                    view.inbox.petitions.len(),
+                    count_before,
+                    "decide_selected must not approve a shifted petition after pinned card disappeared"
+                );
+
+                // Same invariant for proposals.
+                view.switch_tab(InboxTab::Proposals);
+                view.move_selection(1);
+                assert_eq!(view.current_proposal().map(|p| p.id.as_str()), Some(prop1_id.as_str()));
+                let mut prop_replaced = initial.clone();
+                prop_replaced.proposals.retain(|p| p.id != prop1_id);
+                assert_eq!(prop_replaced.proposals[0].id, prop0_id);
+                view.apply_inbox(prop_replaced);
+                assert!(view.current_proposal().is_none(), "disappeared proposal must clear selection");
+                let prop_before = view.inbox.proposals.len();
+                view.decide_selected(true, cx);
+                assert_eq!(
+                    view.inbox.proposals.len(),
+                    prop_before,
+                    "decide_selected must not accept a shifted proposal after pinned card disappeared"
+                );
+            })
+            .unwrap();
+
+            cx.spawn(async |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+                cx.update(|cx| cx.quit())
+            })
+            .detach();
+        });
     }
 
     #[::core::prelude::v1::test]

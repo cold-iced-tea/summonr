@@ -281,16 +281,20 @@ pub fn tools() -> Value {
 
 const FORBIDDEN_TOOL_SUBSTRINGS: &[&str] = &["grant", "permit", "approve", "inscribe", "allow"];
 
+fn has_forbidden_tool_substring(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    FORBIDDEN_TOOL_SUBSTRINGS
+        .iter()
+        .any(|f| lower.contains(&f.to_ascii_lowercase()))
+}
+
 /// Compile a saved ritual entry from `rituals` into a first-class MCP tool
 /// (`ritual_<name>`), omitting `user_only` inputs so callers see only inputs
 /// they are permitted to supply.
 fn projected_ritual_tool(entry: &Value) -> Option<Value> {
     let ritual_name = entry["ritual"].as_str()?;
     let tool_name = format!("ritual_{ritual_name}");
-    if FORBIDDEN_TOOL_SUBSTRINGS
-        .iter()
-        .any(|f| tool_name.contains(f))
-    {
+    if has_forbidden_tool_substring(&tool_name) {
         return None;
     }
     let desc = match entry["description"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -597,11 +601,7 @@ fn invoke_and_wait(client: &mut dyn CoreLink, req: Value, wait_seconds: u64) -> 
 
 fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcErr> {
     if let Some(target) = name.strip_prefix("ritual_") {
-        if !valid_ritual_name(target)
-            || FORBIDDEN_TOOL_SUBSTRINGS
-                .iter()
-                .any(|f| name.contains(f))
-        {
+        if !valid_ritual_name(target) || has_forbidden_tool_substring(name) {
             return Err(RpcErr::invalid(format!("unknown tool `{name}`")));
         }
         let inputs = args
@@ -609,15 +609,16 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             .cloned()
             .ok_or_else(|| RpcErr::invalid("arguments must be an object"))?;
         let mut client = link()?;
-        if let Ok(Value::Array(rituals)) = client.call("rituals", json!({})) {
-            if let Some(projected) = rituals
-                .iter()
-                .find(|r| r["ritual"] == target)
-                .and_then(projected_ritual_tool)
-            {
-                summonr_proto::schema::check(&projected["inputSchema"], args, "arguments")
-                    .map_err(RpcErr::invalid)?;
-            }
+        let Value::Array(rituals) = client.call("rituals", json!({}))? else {
+            return Err(RpcErr::invalid("unexpected rituals catalog response from core"));
+        };
+        if let Some(projected) = rituals
+            .iter()
+            .find(|r| r["ritual"] == target)
+            .and_then(projected_ritual_tool)
+        {
+            summonr_proto::schema::check(&projected["inputSchema"], args, "arguments")
+                .map_err(RpcErr::invalid)?;
         }
         return invoke_and_wait(
             &mut *client,
@@ -943,6 +944,27 @@ pub fn handle(link: &LinkFactory, req: &Value) -> Option<Value> {
 }
 
 fn handle_mcp(link: &LinkFactory, req: &Value, anonymous: bool) -> Option<Value> {
+    if req.is_array() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request: JSON-RPC batch arrays are not supported"
+            }
+        }));
+    }
+    if !req.is_object() || req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request: missing or unsupported `jsonrpc` version (expected \"2.0\")"
+            }
+        }));
+    }
     let id = req.get("id").cloned()?;
     let reply = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     match req["method"].as_str().unwrap_or("") {
@@ -1141,24 +1163,59 @@ pub fn serve_lines<R: BufRead>(link: &LinkFactory, mut input: R, out: Shared) ->
     exit
 }
 
-/// The secret path segment that stands in for a credential. Clients that can
-/// only be given a URL (no custom headers) can still be kept out.
-pub fn token(paths: &Paths) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let file = paths.config.join("mcp_token");
-    if let Ok(meta) = std::fs::metadata(&file) {
-        if meta.permissions().mode() & 0o077 != 0 {
+/// Maximum number of JSON-RPC requests accepted in a single HTTP batch array.
+pub const MAX_HTTP_BATCH_SIZE: usize = 32;
+
+fn read_existing_token(file: &std::path::Path) -> Result<Option<String>, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let f = match opts.open(file) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
             return Err(format!(
-                "MCP token file {} is readable by other users; run `chmod 600 {}`",
-                file.display(),
+                "MCP token file {} cannot be opened safely: {e}",
                 file.display()
             ));
         }
-        if let Ok(t) = std::fs::read_to_string(&file) {
-            if t.trim().len() >= 32 {
-                return Ok(t.trim().to_string());
-            }
-        }
+    };
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot stat MCP token file {}: {e}", file.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "MCP token path {} is not a regular file",
+            file.display()
+        ));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "MCP token file {} is readable by other users; run `chmod 600 {}`",
+            file.display(),
+            file.display()
+        ));
+    }
+    let mut t = String::new();
+    f.take(4096)
+        .read_to_string(&mut t)
+        .map_err(|e| format!("cannot read MCP token file {}: {e}", file.display()))?;
+    let trimmed = t.trim();
+    if trimmed.len() >= 32 {
+        Ok(Some(trimmed.to_string()))
+    } else {
+        Err("invalid or incomplete MCP credential; repair it explicitly".into())
+    }
+}
+
+/// The secret path segment that stands in for a credential. Clients that can
+/// only be given a URL (no custom headers) can still be kept out.
+pub fn token(paths: &Paths) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = paths.config.join("mcp_token");
+    if let Some(existing) = read_existing_token(&file)? {
+        return Ok(existing);
     }
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")
@@ -1166,11 +1223,11 @@ pub fn token(paths: &Paths) -> Result<String, String> {
         .map_err(|e| format!("cannot read random bytes: {e}"))?;
     let t: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     crate::util::ensure_private_dir(&paths.config)?;
-    use std::os::unix::fs::OpenOptionsExt;
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&file)
     {
         Ok(mut f) => {
@@ -1178,15 +1235,9 @@ pub fn token(paths: &Paths) -> Result<String, String> {
             f.sync_all().map_err(|e| e.to_string())?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return std::fs::read_to_string(&file)
-                .map_err(|e| e.to_string())
-                .and_then(|s| {
-                    if s.trim().len() >= 32 {
-                        Ok(s.trim().to_owned())
-                    } else {
-                        Err("invalid or incomplete MCP credential; repair it explicitly".into())
-                    }
-                })
+            return read_existing_token(&file)?.ok_or_else(|| {
+                "invalid or incomplete MCP credential; repair it explicitly".to_string()
+            });
         }
         Err(e) => return Err(e.to_string()),
     }
@@ -1255,7 +1306,29 @@ fn verify_bearer_jwt(
     let sig = b64url_decode(s_b64)
         .ok_or(("401 Unauthorized", "invalid_token", "invalid JWT signature"))?;
 
-    let sig_ok = match alg {
+    let expected_alg = match (cfg.public_key.as_deref(), cfg.hs256_secret_env.as_deref()) {
+        (Some(_), Some(_)) => {
+            return Err((
+                "401 Unauthorized",
+                "invalid_token",
+                "ambiguous JWT algorithm configuration",
+            ));
+        }
+        (Some(_), None) => "EdDSA",
+        (None, Some(_)) => "HS256",
+        (None, None) => {
+            return Err((
+                "401 Unauthorized",
+                "invalid_token",
+                "no JWT verification key configured",
+            ));
+        }
+    };
+    if alg != expected_alg {
+        return Err(("401 Unauthorized", "invalid_token", "JWT algorithm mismatch"));
+    }
+
+    let sig_ok = match expected_alg {
         "EdDSA" => cfg
             .public_key
             .as_deref()
@@ -1298,7 +1371,10 @@ fn verify_bearer_jwt(
     if now_secs > exp.saturating_add(cfg.clock_skew_secs) {
         return Err(("401 Unauthorized", "invalid_token", "token expired"));
     }
-    if let Some(nbf) = claims["nbf"].as_u64() {
+    if let Some(nbf_val) = claims.get("nbf") {
+        let nbf = nbf_val
+            .as_u64()
+            .ok_or(("401 Unauthorized", "invalid_token", "invalid nbf claim"))?;
         if now_secs.saturating_add(cfg.clock_skew_secs) < nbf {
             return Err(("401 Unauthorized", "invalid_token", "token not yet valid"));
         }
@@ -1367,6 +1443,61 @@ fn host_allowed(
     })
 }
 
+fn verify_bearer_jwt_with_clock(
+    auth_header: Option<&str>,
+    cfg: &crate::util::McpAuthConfig,
+    now_secs: Result<u64, ()>,
+) -> Result<(), (&'static str, &'static str, &'static str)> {
+    let now = now_secs.map_err(|()| {
+        (
+            "500 Internal Server Error",
+            "server_error",
+            "system clock unavailable",
+        )
+    })?;
+    verify_bearer_jwt(auth_header, cfg, now)
+}
+
+fn handle_mcp_bounded(
+    link: &LinkFactory,
+    req: &Value,
+    remote: bool,
+    in_flight: &AtomicUsize,
+) -> Option<Value> {
+    if req["method"] == "tools/call" {
+        loop {
+            let cur = in_flight.load(Ordering::SeqCst);
+            if cur >= MAX_CONCURRENT_CALLS {
+                return req.get("id").cloned().map(|id| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": format!("server busy: {MAX_CONCURRENT_CALLS} tool calls in flight; retry when one finishes")
+                        }
+                    })
+                });
+            }
+            if in_flight
+                .compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        struct Release<'a>(&'a AtomicUsize);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _slot = Release(in_flight);
+        return handle_mcp(link, req, remote);
+    }
+    handle_mcp(link, req, remote)
+}
+
 #[cfg(test)]
 fn serve_connection(
     stream: crate::tls::NetStream,
@@ -1383,6 +1514,7 @@ fn serve_connection(
         auth,
         std::sync::Arc::new(Vec::new()),
         crate::listen::REQUEST_DEADLINE,
+        Arc::new(AtomicUsize::new(0)),
     );
 }
 
@@ -1403,9 +1535,11 @@ fn serve_connection_with_deadline(
         auth,
         std::sync::Arc::new(Vec::new()),
         request_deadline,
+        Arc::new(AtomicUsize::new(0)),
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_connection_with_hosts(
     stream: crate::tls::NetStream,
     local: Option<std::net::SocketAddr>,
@@ -1414,6 +1548,7 @@ fn serve_connection_with_hosts(
     auth: Option<std::sync::Arc<crate::util::McpAuthConfig>>,
     allowed_hosts: std::sync::Arc<Vec<String>>,
     request_deadline: Duration,
+    in_flight: Arc<AtomicUsize>,
 ) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(crate::listen::Deadline {
@@ -1490,8 +1625,8 @@ fn serve_connection_with_hosts(
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
-                .unwrap_or(0);
-            verify_bearer_jwt(head.authorization.as_deref(), cfg, now_secs).err()
+                .map_err(|_| ());
+            verify_bearer_jwt_with_clock(head.authorization.as_deref(), cfg, now_secs).err()
         });
         if let Some((status, code, desc)) = auth_err {
             let hdr = format!(
@@ -1518,7 +1653,15 @@ fn serve_connection_with_hosts(
             }
             continue;
         }
-        let length = head.content_length.unwrap_or(0);
+        let Some(length) = head.content_length else {
+            let _ = crate::listen::write_json_response(
+                &mut reader.get_mut().stream,
+                "411 Length Required",
+                b"{\"error\":\"Content-Length header is required\"}",
+                "Connection: close\r\n",
+            );
+            return;
+        };
         if length > 8 * 1024 * 1024 {
             let _ = crate::listen::write_json_response(
                 &mut reader.get_mut().stream,
@@ -1534,19 +1677,40 @@ fn serve_connection_with_hosts(
         let out_stream = &mut reader.get_mut().stream;
         let sent = match serde_json::from_slice::<Value>(&body) {
             Ok(Value::Array(batch)) => {
-                let replies: Vec<Value> = batch.iter().filter_map(|r| handle_mcp(&link, r, true)).collect();
-                if replies.is_empty() {
-                    crate::listen::write_json_response(out_stream, "202 Accepted", b"", "")
-                } else {
+                if batch.is_empty() {
+                    let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "empty JSON-RPC batch"}});
                     crate::listen::write_json_response(
                         out_stream,
-                        "200 OK",
-                        Value::Array(replies).to_string().as_bytes(),
+                        "400 Bad Request",
+                        err.to_string().as_bytes(),
                         "",
                     )
+                } else if batch.len() > MAX_HTTP_BATCH_SIZE {
+                    let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": format!("JSON-RPC batch too large (max {MAX_HTTP_BATCH_SIZE})")}});
+                    crate::listen::write_json_response(
+                        out_stream,
+                        "400 Bad Request",
+                        err.to_string().as_bytes(),
+                        "",
+                    )
+                } else {
+                    let replies: Vec<Value> = batch
+                        .iter()
+                        .filter_map(|r| handle_mcp_bounded(&link, r, true, &in_flight))
+                        .collect();
+                    if replies.is_empty() {
+                        crate::listen::write_json_response(out_stream, "202 Accepted", b"", "")
+                    } else {
+                        crate::listen::write_json_response(
+                            out_stream,
+                            "200 OK",
+                            Value::Array(replies).to_string().as_bytes(),
+                            "",
+                        )
+                    }
                 }
             }
-            Ok(req) => match handle_mcp(&link, &req, true) {
+            Ok(req) => match handle_mcp_bounded(&link, &req, true, &in_flight) {
                 Some(r) => crate::listen::write_json_response(out_stream, "200 OK", r.to_string().as_bytes(), ""),
                 None => crate::listen::write_json_response(out_stream, "202 Accepted", b"", ""),
             },
@@ -1655,6 +1819,7 @@ pub fn http(paths: &Paths, addr: &str) -> i32 {
     println!("  Every caller here is the same anonymous agent. To give agents their own identities, use `summonr listen` with familiars (see the Identity page of the book).");
     println!("  Callers can discover, preview, run, check and stop. They cannot grant authority or approve held actions.");
     let link = crate::link::factory(paths, None, None).expect("an unsigned link always builds");
+    let in_flight = Arc::new(AtomicUsize::new(0));
     crate::listen::serve_tcp(listener, tls, crate::listen::REQUEST_DEADLINE, move |net, local| {
         serve_connection_with_hosts(
             net,
@@ -1664,6 +1829,7 @@ pub fn http(paths: &Paths, addr: &str) -> i32 {
             auth.clone(),
             allowed_hosts.clone(),
             crate::listen::REQUEST_DEADLINE,
+            in_flight.clone(),
         );
     });
     0

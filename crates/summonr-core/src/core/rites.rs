@@ -136,11 +136,36 @@ impl Core {
         ));
     }
 
+    fn authorize_rite_def(
+        &self,
+        who: &principal::PrincipalId,
+        def: &RiteDef,
+    ) -> Result<(), RpcErr> {
+        for st in &def.stages {
+            self.authorize(who, &principal::Act::Run { ritual: &st.ritual })?;
+            if let Some((_, _, stage_def)) = self.load_ritual(&st.ritual, st.version)? {
+                self.authorize_run_tree(who, &stage_def)?;
+            }
+            if let Some(gate) = &st.gate {
+                if gate.kind == GateKind::Touchstone {
+                    if let Some(tr) = gate.ritual.as_deref() {
+                        self.authorize(who, &principal::Act::Run { ritual: tr })?;
+                        if let Some((_, _, ts_def)) = self.load_ritual(tr, gate.version)? {
+                            self.authorize_run_tree(who, &ts_def)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn rite_rehearse(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         let p: RiteStartArgs = requests::decode_raw(p)?;
         let text = self.read_host_file(&who, Path::new(&p.file))?;
         let mut def = rite::parse_rite_file(&text).map_err(RpcErr::invalid)?;
+        self.authorize_rite_def(&who, &def)?;
         let plan = rite::prepare_and_validate_rite(&mut def, &self.resolver(), &self.cfg)
             .map_err(|es| RpcErr::invalid(es.join("; ")))?;
         let inputs = Self::resolve_rite_inputs(&def, &p.args)?;
@@ -177,6 +202,7 @@ impl Core {
         let p: RiteStartArgs = requests::decode_raw(p)?;
         let text = self.read_host_file(&starter, Path::new(&p.file))?;
         let mut def = rite::parse_rite_file(&text).map_err(RpcErr::invalid)?;
+        self.authorize_rite_def(&starter, &def)?;
         let _plan = rite::prepare_and_validate_rite(&mut def, &self.resolver(), &self.cfg)
             .map_err(|es| RpcErr::invalid(es.join("; ")))?;
         let inputs = Self::resolve_rite_inputs(&def, &p.args)?;
@@ -468,9 +494,14 @@ impl Core {
                         let ts_start = self.invoke_spec(ts_spec, None, starter.clone())?;
                         let ts_id = ts_start["summon"].as_str().unwrap_or("").to_string();
                         let ts_end = self.wait(json!({"summon": ts_id, "timeout_ms": 60_000}))?;
+                        let res = &ts_end["result"];
+                        let explicit_pass = res.get("pass") == Some(&Value::Bool(true))
+                            || res.get("ok") == Some(&Value::Bool(true));
+                        let explicit_fail = res.get("pass") == Some(&Value::Bool(false))
+                            || res.get("ok") == Some(&Value::Bool(false));
                         let ts_ok = ts_end["outcome"] == "returned"
-                            && ts_end["result"].get("pass") != Some(&Value::Bool(false))
-                            && ts_end["result"].get("ok") != Some(&Value::Bool(false));
+                            && explicit_pass
+                            && !explicit_fail;
                         if ts_ok {
                             self.persisted(self.db.lock().unwrap().execute(
                                 "UPDATE rite_stages SET gate_status='accepted', accepted=1 WHERE rite=?1 AND stage=?2",
@@ -509,9 +540,10 @@ impl Core {
                             "against": gate.against,
                             "cwd": "/",
                         }));
-                        let accepted = assay_res
-                            .as_ref()
-                            .is_ok_and(|v| matches!(v["verdict"].as_str(), Some("within_tolerance" | "baseline")));
+                        let accepted = assay_res.as_ref().is_ok_and(|v| {
+                            v["drift"]["verdict"].as_str() == Some("within tolerance")
+                                || v["baseline"].as_str() == Some("recorded")
+                        });
                         if accepted {
                             self.persisted(self.db.lock().unwrap().execute(
                                 "UPDATE rite_stages SET gate_status='accepted', accepted=1 WHERE rite=?1 AND stage=?2",
@@ -557,10 +589,15 @@ impl Core {
                     "petition already claimed; nothing was decided",
                 ));
             }
-            tx.execute(
-                "UPDATE rite_stages SET gate_status=?3, accepted=?4 WHERE rite=?1 AND stage=?2",
-                params![rite_id, stage_id, gate_status, accepted],
+            let updated = tx.execute(
+                "UPDATE rite_stages SET gate_status=?3, accepted=?4 WHERE rite=?1 AND stage=?2 AND gate_status='pending_owner' AND petition_id=?5",
+                params![rite_id, stage_id, gate_status, accepted, pet.id],
             )?;
+            if updated != 1 {
+                return Err(RpcErr::conflict(
+                    "rite stage gate does not match pending petition; nothing was decided",
+                ));
+            }
             Ok(())
         })?;
         self.pin_table.remove(&pet.id);
@@ -1317,5 +1354,79 @@ stages:
         };
         assert_eq!((ps2.as_str(), gs2.as_str(), acc2, ec2), ("cancelled", "invalidated", 0, 0));
         drop(core);
+    }
+
+    #[test]
+    fn whet_r23_rites_touchstone_gate_auth_and_rehearse_stage_lookup() {
+        let _owner = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+        let root = std::env::temp_dir().join(new_id("summonr-whet-r23-rites"));
+        let paths = Paths {
+            runtime: root.join("run"),
+            state: root.join("state"),
+            config: root.join("config"),
+        };
+        let core = Core::open(paths).unwrap();
+        let r_a = root.join("r-a.yaml");
+        let r_b = root.join("r-b.yaml");
+        let ts_r = root.join("secret-ts.yaml");
+        std::fs::write(
+            &r_a,
+            "ritual: r-a\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.merge\n    arguments: {left: {a: 1}, right: {b: 2}}\nreturn: {ok: true}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &r_b,
+            "ritual: r-b\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.merge\n    arguments: {left: {a: 1}, right: {b: 2}}\nreturn: {ok: true}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ts_r,
+            "ritual: secret-ts\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.merge\n    arguments: {left: {a: 1}, right: {b: 2}}\nreturn: {pass: true}\n",
+        )
+        .unwrap();
+        core.dispatch("inscribe", json!({"path": r_a.to_str().unwrap()}))
+            .unwrap();
+        core.dispatch("inscribe", json!({"path": r_b.to_str().unwrap()}))
+            .unwrap();
+        core.dispatch("inscribe", json!({"path": ts_r.to_str().unwrap()}))
+            .unwrap();
+
+        // Kills foil-summonr-05fc7a68 (rites.rs:L177): rehearse stage lookup matches `&s.id == sid`.
+        let rite_path = root.join("two-stage.rite.yaml");
+        std::fs::write(
+            &rite_path,
+            "rite: two-stage\nstages:\n  - id: s0\n    ritual: r-a\n  - id: s1\n    ritual: r-b\n    after: [s0]\n",
+        )
+        .unwrap();
+        let reh = core
+            .rite_rehearse(json!({"file": rite_path.to_str().unwrap()}))
+            .unwrap();
+        let stages = reh["stages"].as_array().unwrap();
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0]["id"], "s0");
+        assert_eq!(stages[0]["ritual"], "r-a");
+        assert_eq!(stages[1]["id"], "s1");
+        assert_eq!(stages[1]["ritual"], "r-b");
+
+        // Kills foil-summonr-bc3c5244 (rites.rs:L150): authorize_rite_def checks touchstone gate ritual.
+        core.dispatch("familiar_new", json!({"name": "limited-fam"}))
+            .unwrap();
+        core.dispatch(
+            "familiar_allow",
+            json!({"name": "limited-fam", "rituals": ["r-a"]}),
+        )
+        .unwrap();
+        let ts_rite_yaml = "rite: ts-rite\nstages:\n  - id: s0\n    ritual: r-a\n    gate:\n      type: touchstone\n      ritual: secret-ts\n";
+        let ts_def = rite::parse_rite_file(ts_rite_yaml).unwrap();
+        let err = core
+            .authorize_rite_def(
+                &principal::PrincipalId::Familiar("limited-fam".into()),
+                &ts_def,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "not_authorized", "{err:?}");
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

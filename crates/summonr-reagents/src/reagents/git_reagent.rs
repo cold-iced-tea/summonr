@@ -34,7 +34,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
     ToolSpec::write("git", "merge_ff", "Fast-forward the trunk to a branch in a clean main checkout; nothing else", &["repo", "branch"]).bindable(),
     ToolSpec::write("git", "push", "Push one branch to the remote, never forced", &["repo", "branch"]).bindable(),
     ToolSpec::write("git", "delete_branch", "Delete a branch fully merged into the trunk", &["repo", "branch"]),
-    ToolSpec::write("git", "delete_remote_branch", "Delete a remote branch fully merged into the remote trunk", &["repo", "branch"]),
+    ToolSpec::write("git", "delete_remote_branch", "Delete a remote branch fully merged into the remote trunk", &["repo", "branch"]).bindable(),
     ToolSpec::write("git", "remove_worktree", "Remove a clean, listed worktree", &["repo", "path"]).with_segments(&["path"]),
     ToolSpec::write("git", "worktree_add", "Create a branch at an up-to-date trunk in a new worktree beside the main checkout", &["repo", "branch"]),
     ToolSpec::write("git", "commit", "Commit a branch worktree, or its reviewed staged tree when held", &["repo", "branch"]).bindable(),
@@ -364,6 +364,30 @@ pub(crate) fn merge_digest(
     let name = arg(args, "repo")?;
     let r = cfg.repos.get(name).ok_or_else(|| Fail::Denied(format!("unknown repository `{name}`")))?;
     ff_range(cfg, Path::new(&r.path), &r.trunk, arg(args, "branch")?, deadline).map(|range| ff_range_digest(&range))
+}
+
+fn remote_branch_tip(
+    cfg: &Config,
+    r: &RepoConfig,
+    main: &Path,
+    branch: &str,
+    deadline: Option<Instant>,
+) -> Result<Option<String>, Fail> {
+    valid_ref_name(branch)?;
+    let refname = format!("refs/heads/{branch}");
+    let out = git(cfg, main, &["ls-remote", &r.remote, &refname], deadline)?;
+    Ok(out.split_whitespace().next().map(str::to_owned))
+}
+
+pub(crate) fn delete_remote_branch_digest(
+    cfg: Option<&Config>,
+    args: &Value,
+    deadline: Option<Instant>,
+) -> Result<Option<String>, Fail> {
+    let cfg = cfg.ok_or_else(|| Fail::Denied("no repositories are configured".into()))?;
+    let name = arg(args, "repo")?;
+    let r = cfg.repos.get(name).ok_or_else(|| Fail::Denied(format!("unknown repository `{name}`")))?;
+    remote_branch_tip(cfg, r, Path::new(&r.path), arg(args, "branch")?, deadline)
 }
 
 fn commit_worktree(
@@ -700,6 +724,7 @@ impl Reagent for Git {
             "push" => target_digest(cfg, args, deadline).map(Some),
             "merge_ff" => merge_digest(cfg, args, deadline).map(Some),
             "commit" => commit_digest(cfg, args, deadline).map(Some),
+            "delete_remote_branch" => delete_remote_branch_digest(cfg, args, deadline),
             _ => Ok(None),
         }
     }
@@ -953,7 +978,7 @@ impl Reagent for Git {
                 Ok(json!({"branch": branch, "commit": tip}))
             }
             "delete_branch" => op_delete_branch(cfg, r, main, args, d),
-            "delete_remote_branch" => op_delete_remote_branch(cfg, r, main, args, d),
+            "delete_remote_branch" => op_delete_remote_branch(cfg, r, main, args, auth, d),
             "remove_worktree" => op_remove_worktree(cfg, r, main, args, d),
             "worktree_add" => op_worktree_add(cfg, r, main, args, d),
             "commit" => op_commit(cfg, r, args, auth, d),
@@ -1050,15 +1075,40 @@ fn op_delete_branch(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: 
                 Err(Fail::Invalid(format!("`{branch}` is not fully merged into {}", r.trunk)))
 }
 
-fn op_delete_remote_branch(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: Option<Instant>) -> Result<Value, Fail> {
+fn op_delete_remote_branch(
+    cfg: &Config,
+    r: &RepoConfig,
+    main: &Path,
+    args: &Value,
+    auth: &Authority<'_>,
+    d: Option<Instant>,
+) -> Result<Value, Fail> {
                 let branch = arg(args, "branch")?;
                 if branch == r.trunk {
                     return Err(Fail::Invalid(format!("refusing to delete the remote trunk ({branch})")));
                 }
                 let refname = format!("refs/heads/{branch}");
-                let out = git(cfg, main, &["ls-remote", &r.remote, &refname], d)?;
-                let Some(remote_sha) = out.split_whitespace().next() else {
-                    return Ok(json!({"deleted": branch, "remote": r.remote, "existed": false}));
+                let tip = remote_branch_tip(cfg, r, main, branch, d);
+                let remote_sha = if let Some(want) = auth.expected_digest {
+                    let current = reagent::verify_binding(
+                        want,
+                        tip,
+                        Clone::clone,
+                        format!("remote branch `{branch}` changed after its petition was filed"),
+                    )?;
+                    match current {
+                        Some(sha) => sha,
+                        None => {
+                            return Err(Fail::Failed(format!(
+                                "remote branch `{branch}` disappeared after its petition was filed"
+                            )));
+                        }
+                    }
+                } else {
+                    match tip? {
+                        Some(sha) => sha,
+                        None => return Ok(json!({"deleted": branch, "remote": r.remote, "existed": false})),
+                    }
                 };
                 let remote_trunk = format!("refs/remotes/{}/{}", r.remote, r.trunk);
                 let remote_trunk_exists = git_test(cfg, main, &["show-ref", "--verify", "--quiet", &remote_trunk], d)?;
@@ -1070,17 +1120,18 @@ fn op_delete_remote_branch(cfg: &Config, r: &RepoConfig, main: &Path, args: &Val
                 )?;
                 if !remote_trunk_exists
                     || !known_commit
-                    || !git_test(cfg, main, &["merge-base", "--is-ancestor", remote_sha, &remote_trunk], d)?
+                    || !git_test(cfg, main, &["merge-base", "--is-ancestor", &remote_sha, &remote_trunk], d)?
                 {
                     return Err(Fail::Invalid(format!(
                         "remote `{branch}` is not fully merged into {}/{}",
                         r.remote, r.trunk
                     )));
                 }
+                let lease = format!("--force-with-lease={refname}:{remote_sha}");
                 git(
                     cfg,
                     main,
-                    &["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", &r.remote, "--delete", &refname],
+                    &["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", &lease, &r.remote, "--delete", &refname],
                     d,
                 )?;
                 Ok(json!({"deleted": branch, "remote": r.remote, "existed": true}))

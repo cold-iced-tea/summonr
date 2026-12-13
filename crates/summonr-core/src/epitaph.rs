@@ -12,7 +12,15 @@ pub const LINK_DOMAIN: &[u8] = b"summonr-epitaph-v1\0";
 pub const WITNESS_DOMAIN: &[u8] = b"summonr-witness-v1\0";
 const FP_DOMAIN: &[u8] = b"summonr-fp-v1\0";
 const EVENTS_DOMAIN: &[u8] = b"summonr-events-v1\0";
+const MERKLE_EMPTY_DOMAIN: &[u8] = b"summonr-merkle-empty-v1\0";
+const MERKLE_LEAF_DOMAIN: &[u8] = b"summonr-merkle-leaf-v1\0";
+const MERKLE_NODE_DOMAIN: &[u8] = b"summonr-merkle-node-v1\0";
+const MAX_MERKLE_PROOF_DEPTH: usize = 64;
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 pub fn new_salt() -> [u8; 16] {
     use rand_core::RngCore;
@@ -35,10 +43,12 @@ pub fn event_bytes(seq: i64, kind: &str, data: &str) -> Vec<u8> {
     format!("{seq}\0{kind}\0{data}").into_bytes()
 }
 
-/// One hash over a run's event fingerprints, in order.
+/// One hash over a run's event fingerprints, in order, with length framing.
 pub fn events_root(fps: &[String]) -> String {
     let mut m = EVENTS_DOMAIN.to_vec();
+    m.extend_from_slice(&(fps.len() as u64).to_le_bytes());
     for fp in fps {
+        m.extend_from_slice(&(fp.len() as u64).to_le_bytes());
         m.extend_from_slice(fp.as_bytes());
     }
     sha256_hex(&m)
@@ -65,21 +75,24 @@ pub struct MerkleStep {
 }
 
 fn merkle_leaf(link_hash: &str) -> String {
-    let mut m = b"summonr-merkle-leaf-v1\0".to_vec();
+    let mut m = MERKLE_LEAF_DOMAIN.to_vec();
+    m.extend_from_slice(&(link_hash.len() as u64).to_le_bytes());
     m.extend_from_slice(link_hash.as_bytes());
     sha256_hex(&m)
 }
 
 fn merkle_node(left: &str, right: &str) -> String {
-    let mut m = b"summonr-merkle-node-v1\0".to_vec();
+    let mut m = MERKLE_NODE_DOMAIN.to_vec();
+    m.extend_from_slice(&(left.len() as u64).to_le_bytes());
     m.extend_from_slice(left.as_bytes());
+    m.extend_from_slice(&(right.len() as u64).to_le_bytes());
     m.extend_from_slice(right.as_bytes());
     sha256_hex(&m)
 }
 
 pub fn merkle_root(link_hashes: &[String]) -> String {
     if link_hashes.is_empty() {
-        return ZEROS.to_string();
+        return sha256_hex(MERKLE_EMPTY_DOMAIN);
     }
     let mut layer: Vec<String> = link_hashes.iter().map(|h| merkle_leaf(h)).collect();
     while layer.len() > 1 {
@@ -133,8 +146,14 @@ pub fn merkle_proof(link_hashes: &[String], mut idx: usize) -> Option<Vec<Merkle
 }
 
 pub fn verify_merkle_proof(link_hash: &str, root: &str, proof: &[MerkleStep]) -> bool {
+    if !is_hex64(link_hash) || !is_hex64(root) || proof.len() > MAX_MERKLE_PROOF_DEPTH {
+        return false;
+    }
     let mut cur = merkle_leaf(link_hash);
     for step in proof {
+        if !is_hex64(&step.hash) {
+            return false;
+        }
         cur = match step.side.as_str() {
             "left" => merkle_node(&step.hash, &cur),
             "right" => merkle_node(&cur, &step.hash),
@@ -203,8 +222,7 @@ pub fn parse_mark(s: &str) -> Option<(i64, String)> {
     let rest = s.trim().strip_prefix("summonr-mark:v1:")?;
     let (seq, hash) = rest.split_once(':')?;
     let seq: i64 = seq.parse().ok().filter(|n| *n >= 1)?;
-    let hash = hash.split_whitespace().next()?;
-    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| (seq, hash.to_lowercase()))
+    is_hex64(hash).then(|| (seq, hash.to_lowercase()))
 }
 
 pub const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -222,7 +240,15 @@ pub fn unhex16(s: &str) -> Option<[u8; 16]> {
 
 /// Check a revealed piece of an elegy against a (verified) epitaph body.
 pub fn verify_reveal(body: &Value, reveal: &Value) -> Result<(), String> {
-    if reveal["run"] != body["run"] {
+    let body_run = body["run"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("epitaph body missing run")?;
+    let reveal_run = reveal["run"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("reveal missing run")?;
+    if reveal_run != body_run {
         return Err("the reveal is for a different run".into());
     }
     let part = reveal["part"].as_str().ok_or("the reveal names no part")?;
@@ -231,6 +257,10 @@ pub fn verify_reveal(body: &Value, reveal: &Value) -> Result<(), String> {
     let fp = fingerprint(&salt, bytes.as_bytes());
     if let Some(n) = part.strip_prefix("event:") {
         let n: i64 = n.parse().map_err(|_| "bad event number")?;
+        if n < 1 {
+            return Err("bad event number".into());
+        }
+        let idx = usize::try_from(n - 1).map_err(|_| "bad event number")?;
         // The bytes name their own event number, and the fingerprint list must
         // be exactly events 1..=count in order, so no label can be moved.
         if !bytes.starts_with(&format!("{n}\0")) {
@@ -242,10 +272,10 @@ pub fn verify_reveal(body: &Value, reveal: &Value) -> Result<(), String> {
             .iter()
             .map(|e| (e["seq"].as_i64().unwrap_or(-1), e["fp"].as_str().unwrap_or("").to_string()))
             .collect();
-        if fps.iter().enumerate().any(|(i, (s, _))| *s != i as i64 + 1) {
+        if fps.iter().enumerate().any(|(i, (s, f))| *s != i as i64 + 1 || !is_hex64(f)) {
             return Err("the event fingerprints are not events 1..count in order".into());
         }
-        if fps.get((n - 1).max(0) as usize).map(|(_, f)| f.as_str()) != Some(fp.as_str()) {
+        if fps.get(idx).map(|(_, f)| f.as_str()) != Some(fp.as_str()) {
             return Err(format!("event {n} does not match its fingerprint"));
         }
         let list: Vec<String> = fps.into_iter().map(|(_, f)| f).collect();
@@ -270,41 +300,71 @@ pub fn verify_export(export: &Value, key: &PublicKey) -> Result<i64, (i64, Strin
         let shown = e["seq"].as_i64().unwrap_or(0);
         let link_text = e["link"].as_str().unwrap_or("");
         let link = check_link(link_text, e["sig"].as_str().unwrap_or(""), key).map_err(|r| (shown, r))?;
-        let seq = link["seq"].as_i64().unwrap_or(0);
+        let seq = link["seq"].as_i64().ok_or((shown, "link missing seq".to_string()))?;
+        if seq < 1 {
+            return Err((seq, "epitaph seq must be >= 1".into()));
+        }
         check_body(&link, e["body"].as_str().unwrap_or("")).map_err(|r| (seq, r))?;
         match &prev {
             Some((p, h)) => {
-                if seq != p + 1 {
-                    return Err((p + 1, format!("epitaph {} is missing or out of order", p + 1)));
+                let expected = p
+                    .checked_add(1)
+                    .ok_or((seq, "epitaph sequence overflow".to_string()))?;
+                if seq != expected {
+                    return Err((expected, format!("epitaph {expected} is missing or out of order")));
                 }
                 if link["prev"].as_str() != Some(h.as_str()) {
                     return Err((seq, "does not follow the previous epitaph".into()));
                 }
             }
-            None if seq == 1 && link["prev"] != ZEROS => return Err((1, "the first epitaph must follow nothing".into())),
-            None => {}
+            None if seq == 1 => {
+                if link["prev"].as_str() != Some(ZEROS) {
+                    return Err((1, "the first epitaph must follow nothing".into()));
+                }
+            }
+            None => {
+                let prev_hash = link["prev"].as_str().unwrap_or("");
+                if !is_hex64(prev_hash) || prev_hash == ZEROS {
+                    return Err((seq, "non-genesis epitaph must reference a valid previous hash".into()));
+                }
+            }
         }
         prev = Some((seq, hash(link_text)));
     }
     Ok(prev.map(|p| p.0).unwrap_or(0))
 }
 
-/// Whether a (verified) export still contains a mark; how many came after.
-pub fn verify_mark(export: &Value, mark: &(i64, String)) -> Result<i64, String> {
+/// Whether a verified export still contains a mark, verifying all link signatures
+/// and monotonic sequence order against `key`; returns how many came after.
+pub fn verify_mark_with_key(export: &Value, mark: &(i64, String), key: &PublicKey) -> Result<i64, String> {
+    if mark.0 < 1 || !is_hex64(&mark.1) {
+        return Err("invalid mark".into());
+    }
+    let last = verify_export(export, key).map_err(|(seq, why)| format!("epitaph {seq}: {why}"))?;
     let list = export["epitaphs"].as_array().ok_or("no epitaphs")?;
-    // Positions come from the signed links, never the file's own labels.
     let signed_seq = |e: &Value| -> Option<i64> {
         serde_json::from_str::<Value>(e["link"].as_str()?).ok()?["seq"].as_i64()
     };
-    let last = list.last().and_then(signed_seq).unwrap_or(0);
     let at = list
         .iter()
         .find(|e| signed_seq(e) == Some(mark.0))
         .ok_or_else(|| format!("the export does not reach seq {}", mark.0))?;
-    if hash(at["link"].as_str().unwrap_or("")) != mark.1 {
+    if hash(at["link"].as_str().unwrap_or("")) != mark.1.to_lowercase() {
         return Err(format!("the chain no longer contains this mark: seq {} has changed", mark.0));
     }
-    Ok(last - mark.0)
+    last.checked_sub(mark.0)
+        .filter(|&d| d >= 0)
+        .ok_or_else(|| "the export does not reach the mark".into())
+}
+
+/// Whether a (self-describing) export still contains a mark; verifies every link
+/// signature and monotonic sequence order using `export["core_key"]`.
+pub fn verify_mark(export: &Value, mark: &(i64, String)) -> Result<i64, String> {
+    let key_text = export["core_key"]
+        .as_str()
+        .ok_or("export missing core_key for signature verification")?;
+    let key = PublicKey::parse(key_text)?;
+    verify_mark_with_key(export, mark, &key)
 }
 
 #[cfg(test)]
@@ -404,8 +464,132 @@ mod tests {
 
     #[test]
     fn parse_mark_rejects_bad() {
-        for bad in ["summonr-mark:v2:1:".to_string() + &"a".repeat(64), "summonr-mark:v1:1:xyz".into(), "summonr-mark:v1::abc".into(), "nope".into()] {
+        for bad in [
+            "summonr-mark:v2:1:".to_string() + &"a".repeat(64),
+            "summonr-mark:v1:1:xyz".into(),
+            "summonr-mark:v1::abc".into(),
+            "nope".into(),
+            format!("summonr-mark:v1:1:{} trailing-garbage", "a".repeat(64)),
+            format!("summonr-mark:v1:0:{}", "a".repeat(64)),
+        ] {
             assert_eq!(parse_mark(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn bb_r18_0001_events_root_and_merkle_are_framed_and_distinct() {
+        // Length framing prevents concatenation ambiguity.
+        assert_ne!(
+            events_root(&["ab".into(), "c".into()]),
+            events_root(&["a".into(), "bc".into()])
+        );
+        assert_ne!(merkle_node("ab", "c"), merkle_node("a", "bc"));
+        // Empty Merkle tree does not collide with ZEROS.
+        assert_ne!(merkle_root(&[]), ZEROS);
+        assert_eq!(merkle_root(&[]).len(), 64);
+
+        // verify_merkle_proof rejects non-64-hex hashes and excessive proof depth.
+        let h = "a".repeat(64);
+        let root = merkle_root(std::slice::from_ref(&h));
+        assert!(verify_merkle_proof(&h, &root, &[]));
+        assert!(!verify_merkle_proof("short", &root, &[]));
+        assert!(!verify_merkle_proof(&h, "short", &[]));
+        assert!(!verify_merkle_proof(
+            &h,
+            &root,
+            &[MerkleStep { side: "right".into(), hash: "short".into() }]
+        ));
+        let too_deep: Vec<MerkleStep> = (0..=MAX_MERKLE_PROOF_DEPTH)
+            .map(|_| MerkleStep { side: "right".into(), hash: "b".repeat(64) })
+            .collect();
+        assert!(!verify_merkle_proof(&h, &root, &too_deep));
+    }
+
+    #[test]
+    fn bb_r18_0001_verify_reveal_rejects_nonpositive_event_and_missing_run() {
+        let salt = new_salt();
+        let salt_hex: String = salt.iter().map(|b| format!("{b:02x}")).collect();
+        let ev0_bytes = "0\0op\0{}".to_string();
+        let ev0_fp = fingerprint(&salt, ev0_bytes.as_bytes());
+        let ev1_bytes = "1\0op\0{}".to_string();
+        let ev1_fp = fingerprint(&salt, ev1_bytes.as_bytes());
+
+        let mut b = body();
+        b["fingerprints"]["events"] = json!({"count": 1, "root": events_root(std::slice::from_ref(&ev0_fp))});
+        let reveal_zero = json!({
+            "run": "s-1",
+            "part": "event:0",
+            "salt": salt_hex,
+            "bytes": ev0_bytes,
+            "fps": [{"seq": 1, "fp": ev0_fp}],
+        });
+        assert!(verify_reveal(&b, &reveal_zero).is_err());
+
+        let reveal_neg = json!({
+            "run": "s-1",
+            "part": "event:-5",
+            "salt": salt_hex,
+            "bytes": "-5\0op\0{}",
+            "fps": [{"seq": 1, "fp": ev1_fp}],
+        });
+        assert!(verify_reveal(&b, &reveal_neg).is_err());
+
+        // Missing run on both body and reveal must not match via Null == Null.
+        let mut b_no_run = body();
+        b_no_run.as_object_mut().unwrap().remove("run");
+        let fp_in = fingerprint(&salt, b"hello");
+        b_no_run["fingerprints"]["inputs"] = json!(fp_in);
+        let reveal_no_run = json!({
+            "part": "inputs",
+            "salt": salt_hex,
+            "bytes": "hello",
+        });
+        assert!(verify_reveal(&b_no_run, &reveal_no_run).is_err());
+    }
+
+    #[test]
+    fn bb_r18_0001_verify_export_and_verify_mark_enforce_seq_and_signatures() {
+        let k = generate();
+        let b = body();
+        // seq <= 0 must be rejected even when signed by the core key.
+        let s0 = seal(&k, 0, &"f".repeat(64), &b);
+        let export0 = json!({
+            "core_key": k.public().text(),
+            "epitaphs": [{"seq": 0, "link": s0.link, "body": s0.body, "sig": s0.sig}]
+        });
+        assert!(verify_export(&export0, &k.public()).is_err());
+
+        // Valid 2-entry chain.
+        let s1 = seal(&k, 1, ZEROS, &b);
+        let s2 = seal(&k, 2, &s1.hash, &b);
+        let good_export = json!({
+            "core_key": k.public().text(),
+            "epitaphs": [
+                {"seq": 1, "link": s1.link, "body": s1.body, "sig": s1.sig},
+                {"seq": 2, "link": s2.link, "body": s2.body, "sig": s2.sig},
+            ]
+        });
+        let mk = (1, s1.hash.clone());
+        assert_eq!(verify_mark(&good_export, &mk), Ok(1));
+
+        // Unsorted export must be rejected by verify_mark.
+        let unsorted_export = json!({
+            "core_key": k.public().text(),
+            "epitaphs": [
+                {"seq": 2, "link": s2.link, "body": s2.body, "sig": s2.sig},
+                {"seq": 1, "link": s1.link, "body": s1.body, "sig": s1.sig},
+            ]
+        });
+        assert!(verify_mark(&unsorted_export, &mk).is_err());
+
+        // Forged signature in export must be rejected by verify_mark.
+        let forged_export = json!({
+            "core_key": k.public().text(),
+            "epitaphs": [
+                {"seq": 1, "link": s1.link, "body": s1.body, "sig": B64.encode([0u8; 64])},
+                {"seq": 2, "link": s2.link, "body": s2.body, "sig": s2.sig},
+            ]
+        });
+        assert!(verify_mark(&forged_export, &mk).is_err());
     }
 }

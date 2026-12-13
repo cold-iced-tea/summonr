@@ -8,9 +8,11 @@ impl Core {
             return Err(RpcErr::invalid("job manifest exceeds 8 MiB"));
         }
         let manifest: jobs::Manifest = decode(p)?;
+        self.authorize(&creator, &principal::Act::Run { ritual: &manifest.ritual })?;
         let (version, hash, def) = self
             .load_ritual(&manifest.ritual, manifest.version)?
             .ok_or_else(|| RpcErr::not_found("job ritual must be saved first"))?;
+        self.authorize_run_tree(&creator, &def)?;
         let effects =
             ritual::validate_ritual(&def, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
                 .map_err(|e| RpcErr::invalid(e.join("; ")))?
@@ -38,30 +40,28 @@ impl Core {
         )
     }
 
-    pub(super) fn job_work(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+    pub(super) fn job_work(
+        self: &Arc<Self>,
+        who: &principal::PrincipalId,
+        p: Value,
+    ) -> Result<Value, RpcErr> {
         let p: requests::JobWork = decode(p)?;
         let job = p.job.as_str();
+        self.check_job_visible(who, job, "no such job")?;
         let count = p.count;
         let lease = p.lease_ms;
         let owner = new_id("worker");
-        let (spec, creator_raw, claims) = {
-            let _admission = self.admission.lock().unwrap();
-            if self.active.lock().unwrap().len() >= self.cfg.max_active_runs.unwrap_or(16) {
-                return Err(RpcErr::conflict("active run limit reached"));
-            }
-            let mut conn = self.db.lock().unwrap();
-            let spec = jobs::spec(&conn, job)?;
-            let creator_raw = jobs::creator(&conn, job)?;
-            let claims = jobs::claim(
-                &mut conn,
-                job,
-                &owner,
-                count as usize,
-                lease as i64,
-                now_ms(),
-            )?;
-            (spec, creator_raw, claims)
+        let (spec, creator_raw) = {
+            let conn = self.db.lock().unwrap();
+            (jobs::spec(&conn, job)?, jobs::creator(&conn, job)?)
         };
+        if let Some(ritual) = spec["target"].as_str() {
+            self.authorize(who, &principal::Act::Run { ritual })?;
+            let ver = spec["version"].as_u64().map(|v| v as u32);
+            if let Some((_, _, def)) = self.load_ritual(ritual, ver)? {
+                self.authorize_run_tree(who, &def)?;
+            }
+        }
         let job_creator: Option<principal::PrincipalId> = match creator_raw.as_deref() {
             Some(raw) => Some(principal::PrincipalId::parse(raw).ok_or_else(|| {
                 RpcErr::new(
@@ -71,6 +71,21 @@ impl Core {
                 )
             })?),
             None => None,
+        };
+        let claims = {
+            let _admission = self.admission.lock().unwrap();
+            if self.active.lock().unwrap().len() >= self.cfg.max_active_runs.unwrap_or(16) {
+                return Err(RpcErr::conflict("active run limit reached"));
+            }
+            let mut conn = self.db.lock().unwrap();
+            jobs::claim(
+                &mut conn,
+                job,
+                &owner,
+                count as usize,
+                lease as i64,
+                now_ms(),
+            )?
         };
         let mut records = Vec::new();
         for claim in claims {
@@ -90,6 +105,7 @@ impl Core {
                         claim.expires.saturating_sub(now_ms()).max(0)
                     ));
                     let mut resolved = self.resolve(&spec)?;
+                    self.authorize_run_tree(who, &resolved.def)?;
                     if let Some(ref creator) = job_creator {
                         self.authorize_run_tree(creator, &resolved.def)?;
                         resolved.on_behalf = Some(creator.clone());
@@ -100,7 +116,7 @@ impl Core {
                     let (id, mut run, _) = self.make_run(resolved, None, None, None);
                     run.job_claim = Some(claim.clone());
                     self.emit(&id,"job.claim","claimed shared job item",json!({"job":claim.job,"item":claim.item,"version":claim.version,"owner":claim.owner,"generation":claim.generation,"expires":claim.expires}));
-                    let attached = jobs::attach(&self.db.lock().unwrap(), &claim, &id, now_ms())
+                    let attached = jobs::attach(&mut self.db.lock().unwrap(), &claim, &id, now_ms())
                         .and_then(|_| self.storage_health());
                     if let Err(e) = attached {
                         self.fail_unstarted(&id, &e);
@@ -166,6 +182,17 @@ impl Core {
     pub(super) fn job_retry(&self, who: &principal::PrincipalId, p: Value) -> Result<Value, RpcErr> {
         let p: requests::JobItem = decode(p)?;
         self.check_job_visible(who, &p.job, "no such job item")?;
+        let spec = {
+            let conn = self.db.lock().unwrap();
+            jobs::spec(&conn, &p.job)?
+        };
+        if let Some(ritual) = spec["target"].as_str() {
+            self.authorize(who, &principal::Act::Run { ritual })?;
+            let ver = spec["version"].as_u64().map(|v| v as u32);
+            if let Some((_, _, def)) = self.load_ritual(ritual, ver)? {
+                self.authorize_run_tree(who, &def)?;
+            }
+        }
         jobs::retry(&self.db.lock().unwrap(), &p.job, &p.item)
     }
 }

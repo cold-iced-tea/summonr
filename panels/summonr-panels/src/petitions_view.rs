@@ -92,8 +92,8 @@ fn render_code_block(text: &str, fonts: &PanelFonts) -> impl IntoElement {
 pub struct PetitionsView {
     pub inbox: InboxState,
     pub tab: InboxTab,
-    pub selected_petition: usize,
-    pub selected_proposal: usize,
+    pub selected_petition_id: Option<String>,
+    pub selected_proposal_id: Option<String>,
     pub demo: bool,
     pub busy: bool,
     pub status_msg: Option<(String, bool)>,
@@ -115,11 +115,13 @@ impl PetitionsView {
         } else {
             InboxTab::Petitions
         };
+        let selected_petition_id = initial.petitions.first().map(|p| p.id.clone());
+        let selected_proposal_id = initial.proposals.first().map(|p| p.id.clone());
         let view = Self {
             inbox: initial,
             tab,
-            selected_petition: 0,
-            selected_proposal: 0,
+            selected_petition_id,
+            selected_proposal_id,
             demo,
             busy: false,
             status_msg: None,
@@ -164,29 +166,28 @@ impl PetitionsView {
 
     pub fn apply_inbox(&mut self, next: InboxState) {
         self.inbox = next;
-        self.clamp_selection();
+        self.reconcile_selection();
     }
 
-    fn clamp_selection(&mut self) {
-        if self.inbox.petitions.is_empty() {
-            self.selected_petition = 0;
-        } else {
-            self.selected_petition = self
-                .selected_petition
-                .min(self.inbox.petitions.len() - 1);
+    /// Pin selection by stable card ID across poll refreshes. If the previously
+    /// selected card disappeared (resolved/expired), clear the selection rather
+    /// than silently rebinding to another card at the same index (TOCTOU).
+    fn reconcile_selection(&mut self) {
+        if let Some(ref id) = self.selected_petition_id {
+            if !self.inbox.petitions.iter().any(|p| p.id == *id) {
+                self.selected_petition_id = None;
+            }
         }
-        if self.inbox.proposals.is_empty() {
-            self.selected_proposal = 0;
-        } else {
-            self.selected_proposal = self
-                .selected_proposal
-                .min(self.inbox.proposals.len() - 1);
+        if let Some(ref id) = self.selected_proposal_id {
+            if !self.inbox.proposals.iter().any(|p| p.id == *id) {
+                self.selected_proposal_id = None;
+            }
         }
     }
 
     pub fn switch_tab(&mut self, tab: InboxTab) {
         self.tab = tab;
-        self.clamp_selection();
+        self.reconcile_selection();
     }
 
     pub fn toggle_tab(&mut self) {
@@ -202,18 +203,46 @@ impl PetitionsView {
             InboxTab::Petitions => {
                 let len = self.inbox.petitions.len();
                 if len == 0 {
+                    self.selected_petition_id = None;
                     return;
                 }
-                self.selected_petition =
-                    (self.selected_petition as isize + delta).clamp(0, len as isize - 1) as usize;
+                let next_idx = match self
+                    .selected_petition_id
+                    .as_deref()
+                    .and_then(|id| self.inbox.petitions.iter().position(|p| p.id == id))
+                {
+                    Some(idx) => (idx as isize + delta).clamp(0, len as isize - 1) as usize,
+                    None => {
+                        if delta < 0 {
+                            len - 1
+                        } else {
+                            0
+                        }
+                    }
+                };
+                self.selected_petition_id = Some(self.inbox.petitions[next_idx].id.clone());
             }
             InboxTab::Proposals => {
                 let len = self.inbox.proposals.len();
                 if len == 0 {
+                    self.selected_proposal_id = None;
                     return;
                 }
-                self.selected_proposal =
-                    (self.selected_proposal as isize + delta).clamp(0, len as isize - 1) as usize;
+                let next_idx = match self
+                    .selected_proposal_id
+                    .as_deref()
+                    .and_then(|id| self.inbox.proposals.iter().position(|p| p.id == id))
+                {
+                    Some(idx) => (idx as isize + delta).clamp(0, len as isize - 1) as usize,
+                    None => {
+                        if delta < 0 {
+                            len - 1
+                        } else {
+                            0
+                        }
+                    }
+                };
+                self.selected_proposal_id = Some(self.inbox.proposals[next_idx].id.clone());
             }
         }
     }
@@ -232,22 +261,26 @@ impl PetitionsView {
             };
             self.status_msg = Some(("switched to live core".into(), false));
         }
-        self.clamp_selection();
+        self.selected_petition_id = self.inbox.petitions.first().map(|p| p.id.clone());
+        self.selected_proposal_id = self.inbox.proposals.first().map(|p| p.id.clone());
     }
 
-    fn current_petition(&self) -> Option<&PetitionCard> {
-        self.inbox.petitions.get(self.selected_petition)
+    pub fn current_petition(&self) -> Option<&PetitionCard> {
+        let id = self.selected_petition_id.as_deref()?;
+        self.inbox.petitions.iter().find(|p| p.id == id)
     }
 
-    fn current_proposal(&self) -> Option<&ProposalCard> {
-        self.inbox.proposals.get(self.selected_proposal)
+    pub fn current_proposal(&self) -> Option<&ProposalCard> {
+        let id = self.selected_proposal_id.as_deref()?;
+        self.inbox.proposals.iter().find(|p| p.id == id)
     }
 
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
         if self.demo {
             self.inbox = demo_inbox(now_ms());
             self.status_msg = Some(("demo inbox reset".into(), false));
-            self.clamp_selection();
+            self.selected_petition_id = self.inbox.petitions.first().map(|p| p.id.clone());
+            self.selected_proposal_id = self.inbox.proposals.first().map(|p| p.id.clone());
             cx.notify();
             return;
         }
@@ -261,9 +294,11 @@ impl PetitionsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.apply_inbox(next);
-                view.status_msg = Some(("refreshed".into(), false));
-                cx.notify();
+                if !view.demo {
+                    view.apply_inbox(next);
+                    view.status_msg = Some(("refreshed".into(), false));
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -280,7 +315,7 @@ impl PetitionsView {
                 };
                 if self.demo {
                     self.inbox.petitions.retain(|p| p.id != card.id);
-                    self.clamp_selection();
+                    self.reconcile_selection();
                     self.status_msg = Some((
                         format!(
                             "demo: {} {} (no core change)",
@@ -311,11 +346,13 @@ impl PetitionsView {
                         .await;
                     let _ = this.update(cx, |view, cx| {
                         view.busy = false;
-                        view.apply_inbox(next);
-                        view.status_msg = match res {
-                            Ok(msg) => Some((msg, false)),
-                            Err(err) => Some((err, true)),
-                        };
+                        if !view.demo {
+                            view.apply_inbox(next);
+                            view.status_msg = match res {
+                                Ok(msg) => Some((msg, false)),
+                                Err(err) => Some((err, true)),
+                            };
+                        }
                         cx.notify();
                     });
                 })
@@ -327,7 +364,7 @@ impl PetitionsView {
                 };
                 if self.demo {
                     self.inbox.proposals.retain(|p| p.id != card.id);
-                    self.clamp_selection();
+                    self.reconcile_selection();
                     self.status_msg = Some((
                         format!(
                             "demo: {} {} (no core change)",
@@ -359,11 +396,13 @@ impl PetitionsView {
                         .await;
                     let _ = this.update(cx, |view, cx| {
                         view.busy = false;
-                        view.apply_inbox(next);
-                        view.status_msg = match res {
-                            Ok(msg) => Some((msg, false)),
-                            Err(err) => Some((err, true)),
-                        };
+                        if !view.demo {
+                            view.apply_inbox(next);
+                            view.status_msg = match res {
+                                Ok(msg) => Some((msg, false)),
+                                Err(err) => Some((err, true)),
+                            };
+                        }
                         cx.notify();
                     });
                 })
@@ -388,7 +427,7 @@ impl PetitionsView {
             if self.demo {
                 cmd.arg("--demo");
             } else {
-                cmd.arg(&card.summon);
+                cmd.arg("--").arg(&card.summon);
             }
             match cmd.spawn() {
                 Ok(_) => {
@@ -580,7 +619,8 @@ impl PetitionsView {
                     );
                 } else {
                     for (idx, p) in self.inbox.petitions.iter().enumerate() {
-                        let selected = idx == self.selected_petition;
+                        let selected = self.selected_petition_id.as_deref() == Some(p.id.as_str());
+                        let pid = p.id.clone();
                         let age = format_age(p.created_ms, now);
                         let who = p
                             .familiar
@@ -605,7 +645,7 @@ impl PetitionsView {
                                     ink_rgba(Ink::Paper, 1.0)
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_petition = idx;
+                                    this.selected_petition_id = Some(pid.clone());
                                     cx.notify();
                                 }))
                                 .flex()
@@ -681,7 +721,8 @@ impl PetitionsView {
                     );
                 } else {
                     for (idx, p) in self.inbox.proposals.iter().enumerate() {
-                        let selected = idx == self.selected_proposal;
+                        let selected = self.selected_proposal_id.as_deref() == Some(p.id.as_str());
+                        let pid = p.id.clone();
                         let age = format_age(p.created_ms, now);
                         list = list.child(
                             div()
@@ -701,7 +742,7 @@ impl PetitionsView {
                                     ink_rgba(Ink::Paper, 1.0)
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_proposal = idx;
+                                    this.selected_proposal_id = Some(pid.clone());
                                     cx.notify();
                                 }))
                                 .flex()

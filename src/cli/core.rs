@@ -1,3 +1,4 @@
+use summonr_proto::util::{sanitize_terminal, sanitize_terminal_strict};
 use summonr_ritual::ritual;
 use summonr_core::core;
 use crate::grammar::{self, Op, Style};
@@ -13,13 +14,7 @@ use serde_json::{json, Value};
 pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     let file = target(op, "ritual file")?;
     let path = std::path::Path::new(&file);
-    let text = std::fs::read_to_string(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            RpcErr::not_found(format!("{file}: {e}"))
-        } else {
-            RpcErr::invalid(format!("{file}: {e}"))
-        }
-    })?;
+    let text = super::files::read_regular_file_to_string(&file, super::files::MAX_CLI_FILE_BYTES)?;
     let mut def = ritual::parse_definition(path, &text).map_err(RpcErr::invalid)?;
     let db = if paths.db().exists() {
         Some(
@@ -29,8 +24,18 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     } else {
         None
     };
+    let resolve_err: std::cell::RefCell<Option<RpcErr>> = std::cell::RefCell::new(None);
     let resolve = |name: &str, version: Option<u32>| -> Option<ritual::Resolved> {
-        db.as_ref()?.resolve_saved_ritual(name, version)
+        match db.as_ref()?.resolve_saved_ritual(name, version) {
+            Ok(found) => found,
+            Err(e) => {
+                let mut slot = resolve_err.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(e);
+                }
+                None
+            }
+        }
     };
     summonr_core::ritual::prepare(
         &mut def,
@@ -38,12 +43,19 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
         &resolve,
     )
     .map_err(RpcErr::invalid)?;
+    if let Some(err) = resolve_err.borrow_mut().take() {
+        return Err(err);
+    }
     let cfg = load_config(paths)?;
+    let validation = summonr_reagents::reagent::validate_ritual(&def, &resolve, Some(&cfg), cfg.max_depth());
+    if let Some(err) = resolve_err.borrow_mut().take() {
+        return Err(err);
+    }
     let ritual::ValidationReport {
         effects,
         mut warnings,
         ..
-    } = summonr_reagents::reagent::validate_ritual(&def, &resolve, Some(&cfg), cfg.max_depth())
+    } = validation
         .map_err(|errors| RpcErr::invalid(ritual::contract_message(&errors)).with(json!({"diagnostics": errors.into_iter().map(|message|json!({"code":"invalid_definition","file":file,"message":message})).collect::<Vec<_>>()})))?;
     warnings.extend(ritual::lint(&def));
     let schema_orders = ritual::collect_schema_orders(&def);
@@ -69,25 +81,35 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
 /// Check if the running core reports a supervisor.
 /// - `kind == "systemd"`: refuse `core stop` / `core restart` with the `systemctl` command.
 /// - `kind == "unknown"`: allow the action and return a warning naming the unit.
+///
+/// Fails closed if a core socket is connectable but `ping` fails or times out.
 fn check_supervisor(paths: &Paths, action: &str) -> Result<Option<String>, RpcErr> {
-    let Ok(mut client) = Client::connect_existing(paths) else {
-        return Ok(None);
+    let mut client = match Client::connect_existing(paths) {
+        Ok(c) => c,
+        Err(_) if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
     };
-    let Ok(ping) = client.call("ping", json!({})) else {
-        return Ok(None);
-    };
+    let ping = client.call("ping", json!({}))?;
     let Some(sup) = ping.get("supervisor").and_then(Value::as_object) else {
         return Ok(None);
     };
-    let kind = sup.get("kind").and_then(Value::as_str).unwrap_or("unknown");
-    let unit = sup.get("unit").and_then(Value::as_str).unwrap_or("unknown");
-    if kind == "systemd" {
+    let raw_kind = sup.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+    let raw_unit = sup.get("unit").and_then(Value::as_str).unwrap_or("unknown");
+    let kind = sanitize_terminal_strict(raw_kind);
+    let unit = sanitize_terminal_strict(raw_unit);
+    if raw_kind == "systemd" {
         let cmd_key = if action == "restart" { "restart_command" } else { "stop_command" };
         let fallback = format!(
             "sudo systemctl {action} {}",
-            unit.strip_suffix(".service").unwrap_or(unit)
+            unit.strip_suffix(".service").unwrap_or(&unit)
         );
-        let cmd = sup.get(cmd_key).and_then(Value::as_str).unwrap_or(&fallback);
+        let cmd = sup
+            .get(cmd_key)
+            .and_then(Value::as_str)
+            .map(sanitize_terminal_strict)
+            .unwrap_or(fallback);
         return Err(RpcErr::conflict(format!(
             "this core is supervised by {kind} ({unit}); run `{cmd}` instead of `summonr core {action}`"
         ))
@@ -184,11 +206,11 @@ pub(crate) fn possessed_session(paths: &Paths) -> Result<Option<PossessedSession
             });
         }
     }
-    if !paths.socket().exists() {
-        if let Some(sock) = crate::link::discover_agent_socket(paths) {
-            if let Ok(mut client) = Client::connect_socket(&sock) {
-                if let Ok(who) = client.call("agent_whoami", json!({})) {
-                    if let Some(session) = PossessedSession::from_greeting(sock, &who) {
+    if let Some(sock) = crate::link::discover_agent_socket(paths) {
+        if let Ok(mut client) = Client::connect_socket(&sock) {
+            if let Ok(who) = client.call("agent_whoami", json!({})) {
+                if let Some(session) = PossessedSession::from_greeting(sock, &who) {
+                    if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
                         crate::rpc::report_core_version(&who);
                         return Ok(Some(session));
                     }
@@ -238,7 +260,76 @@ pub(crate) fn restart_core(paths: &Paths) -> Result<Value, RpcErr> {
     Ok(ping)
 }
 
+fn validate_core_clauses(op: &Op) -> Result<(), RpcErr> {
+    if op.positionals.len() > 1 {
+        return Err(RpcErr::syntax(
+            "core takes at most one operation: `core`, `core status`, `core stop`, or `core restart`",
+        ));
+    }
+    let allowed = Op {
+        verb: op.verb.clone(),
+        positionals: op.positionals.clone(),
+        json: op.json,
+        ..Op::default()
+    };
+    if *op != allowed {
+        return Err(RpcErr::syntax(
+            "unknown or unsupported option for core",
+        ));
+    }
+    Ok(())
+}
+
+fn format_core_status_lines(d: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "The core keeps vigil: pid {}, {} active, socket {}.",
+        d["pid"],
+        d["active"],
+        sanitize_terminal_strict(s(d, "socket"))
+    ));
+    lines.push(format!(
+        "  version {} ({})",
+        sanitize_terminal_strict(d["version"].as_str().unwrap_or("unknown")),
+        sanitize_terminal_strict(d["binary_path"].as_str().unwrap_or("unknown"))
+    ));
+    if let Some(h) = d["home"].as_str() {
+        lines.push(format!("  home    {}", sanitize_terminal_strict(h)));
+    }
+    lines.push(format!(
+        "  config  {}{}",
+        sanitize_terminal_strict(s(d, "config_path")),
+        if d["config_loaded"] == false { " (none; defaults)" } else { "" }
+    ));
+    lines.push(format!(
+        "  ollama  {}",
+        sanitize_terminal_strict(s(d, "ollama_url"))
+    ));
+    if let Some(res) = d["resident"].as_array().filter(|a| !a.is_empty()) {
+        let list: Vec<String> = res
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sanitize_terminal_strict)
+            .collect();
+        lines.push(format!("  resident {}", list.join(", ")));
+    }
+    if let Some(sup) = d["supervisor"].as_object() {
+        lines.push(format!(
+            "  supervisor {} ({})",
+            sanitize_terminal_strict(sup.get("kind").and_then(Value::as_str).unwrap_or("unknown")),
+            sanitize_terminal_strict(sup.get("unit").and_then(Value::as_str).unwrap_or("unknown")),
+        ));
+    }
+    if let Some(warning) = d["saved_ritual_warning"].as_str() {
+        lines.push(format!("  {}", sanitize_terminal_strict(warning)));
+    }
+    lines
+}
+
 pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
+    if let Err(err) = validate_core_clauses(op) {
+        return finish(Err(err), op.json, |_| {});
+    }
     match op.positionals.first().map(String::as_str) {
         None => match if std::env::var_os(crate::rpc::MCP_AUTOSTART).is_some() {
             core::Core::open_mcp(paths.clone())
@@ -247,7 +338,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
         }.and_then(core::Core::serve) {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("summonr core: {e}");
+                eprintln!("summonr core: {}", sanitize_terminal(&e));
                 8
             }
         },
@@ -262,7 +353,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                 }
                 finish(Ok(payload), op.json, |_| {
                     if let Some(w) = &warning {
-                        eprintln!("warning: {w}");
+                        eprintln!("warning: {}", sanitize_terminal_strict(w));
                     }
                     println!("The core is stopping.");
                 })
@@ -273,7 +364,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
             if let Some(ws) = d["warnings"].as_array() {
                 for w in ws {
                     if let Some(msg) = w.as_str() {
-                        eprintln!("warning: {msg}");
+                        eprintln!("warning: {}", sanitize_terminal_strict(msg));
                     }
                 }
             }
@@ -281,13 +372,13 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                 println!(
                     "The core restarted: pid {}, socket {}.",
                     d["pid"],
-                    s(d, "socket")
+                    sanitize_terminal_strict(s(d, "socket"))
                 );
             } else {
                 println!(
                     "The core started: pid {}, socket {}.",
                     d["pid"],
-                    s(d, "socket")
+                    sanitize_terminal_strict(s(d, "socket"))
                 );
             }
         }),
@@ -324,7 +415,10 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                     op.json,
                     |d| {
                         if let Some(err) = d["config_error"].as_str() {
-                            println!("No core is running (config.yaml failed to parse: {err}).");
+                            println!(
+                                "No core is running (config.yaml failed to parse: {}).",
+                                sanitize_terminal_strict(err)
+                            );
                         } else {
                             println!("No core is running. Any command starts one.");
                         }
@@ -343,43 +437,15 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                     d
                 });
             finish(res, op.json, |d| {
-                println!(
-                    "The core keeps vigil: pid {}, {} active, socket {}.",
-                    d["pid"],
-                    d["active"],
-                    s(d, "socket")
-                );
-                println!("  version {} ({})",
-                    d["version"].as_str().unwrap_or("unknown"),
-                    d["binary_path"].as_str().unwrap_or("unknown"));
-                if let Some(h) = d["home"].as_str() {
-                    println!("  home    {h}");
-                }
-                println!(
-                    "  config  {}{}",
-                    s(d, "config_path"),
-                    if d["config_loaded"] == false { " (none; defaults)" } else { "" }
-                );
-                println!("  ollama  {}", s(d, "ollama_url"));
-                if let Some(res) = d["resident"].as_array().filter(|a| !a.is_empty()) {
-                    let list: Vec<&str> = res.iter().filter_map(Value::as_str).collect();
-                    println!("  resident {}", list.join(", "));
-                }
-                if let Some(sup) = d["supervisor"].as_object() {
-                    println!(
-                        "  supervisor {} ({})",
-                        sup.get("kind").and_then(Value::as_str).unwrap_or("unknown"),
-                        sup.get("unit").and_then(Value::as_str).unwrap_or("unknown"),
-                    );
-                }
-                if let Some(warning) = d["saved_ritual_warning"].as_str() {
-                    println!("  {warning}");
+                for line in format_core_status_lines(d) {
+                    println!("{line}");
                 }
             })
         }
         Some(other) => finish(
             Err(crate::syntax_at(1, format!(
-                "unknown core operation `{other}`; use `core`, `core status`, `core stop`, or `core restart`"
+                "unknown core operation `{}`; use `core`, `core status`, `core stop`, or `core restart`",
+                sanitize_terminal_strict(other)
             ))),
             op.json,
             |_| {},
@@ -617,5 +683,114 @@ mod tests {
         drop(core_guard);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r23_0002_check_supervisor_fails_closed_on_ping_error_and_sanitizes_output() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(new_id("summonr-sup-r23"));
+        let paths = Paths {
+            runtime: dir.join("run"),
+            state: dir.join("state"),
+            config: dir.join("config"),
+        };
+        std::fs::create_dir_all(&paths.runtime).unwrap();
+        let sock = paths.socket();
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        // Accept and immediately close the connection so `ping` errors out.
+        let handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+
+        let err = check_supervisor(&paths, "stop").unwrap_err();
+        assert_ne!(err.exit, 0, "check_supervisor must fail closed on ping error");
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Core clause validation and status output sanitization.
+        let extra = Op {
+            verb: "core".into(),
+            positionals: vec!["stop".into(), "extra".into()],
+            ..Op::default()
+        };
+        assert!(validate_core_clauses(&extra).is_err());
+        let stray = Op {
+            verb: "core".into(),
+            positionals: vec!["status".into()],
+            wait: true,
+            ..Op::default()
+        };
+        assert!(validate_core_clauses(&stray).is_err());
+
+        let lines = format_core_status_lines(&json!({
+            "pid": 123,
+            "active": 0,
+            "socket": "/work/s\x1b[31m",
+            "version": "1.0\x1b[2J",
+            "binary_path": "/bin/s\x1b]52;c;x\x07",
+            "home": "/work/h\x1b[32m",
+            "config_path": "/work/c\x1b[33m",
+            "config_loaded": true,
+            "ollama_url": "http://localhost\x1b[34m",
+            "resident": ["m\x1b[35m"],
+            "supervisor": {"kind": "systemd\x1b[36m", "unit": "u\x1b[37m"},
+            "saved_ritual_warning": "warn\x1b[31m",
+        }));
+        for line in &lines {
+            assert!(!line.contains('\x1b'), "unsanitized ESC in: {line}");
+            assert!(!line.contains('\x07'), "unsanitized BEL in: {line}");
+        }
+    }
+
+    #[test]
+    fn r23_0002_possessed_session_discovers_agent_sock_despite_stale_core_sock() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("sr23-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths {
+            runtime: dir.join("r"),
+            state: dir.join("s"),
+            config: dir.join("c"),
+        };
+        std::fs::create_dir_all(&paths.runtime).unwrap();
+        // Plant a stale (unconnectable) core.sock file on disk.
+        std::fs::write(paths.socket(), b"stale").unwrap();
+        assert!(paths.socket().exists());
+
+        // Bind a mock agent.sock in the discovered summonr-agents directory.
+        let agents_dir = dir.join("summonr-agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let agent_sock = agents_dir.join("agent.sock");
+        let listener = UnixListener::bind(&agent_sock).unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = summonr_proto::ipc_frame::read_frame(&mut stream);
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"familiar": "scout", "user": "alice", "version": env!("CARGO_PKG_VERSION")}
+                });
+                let _ = summonr_proto::ipc_frame::write_frame(&mut stream, &resp);
+            }
+        });
+
+        // Ensure SUMMONR_SOCKET is unset for this test.
+        let prev = std::env::var_os("SUMMONR_SOCKET");
+        std::env::remove_var("SUMMONR_SOCKET");
+        let found = possessed_session(&paths).unwrap();
+        if let Some(v) = prev {
+            std::env::set_var("SUMMONR_SOCKET", v);
+        }
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let sess = found.expect("stale core.sock must not block agent.sock discovery");
+        assert_eq!(sess.familiar, "scout");
     }
 }

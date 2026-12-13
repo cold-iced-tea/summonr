@@ -109,10 +109,10 @@ impl Core {
             let mut out = Vec::new();
             for row in rows {
                 let raw = row.map_err(|e| deny(format!("cannot read grants: {e}")))?;
-                if let Ok(parsed) = serde_json::from_str::<Grant>(&raw) {
-                    if parsed.same_scope(atom) {
-                        out.push(parsed);
-                    }
+                let parsed = serde_json::from_str::<Grant>(&raw)
+                    .map_err(|e| deny(format!("corrupt stored grant for `{ritual}`: {e}")))?;
+                if parsed.same_scope(atom) {
+                    out.push(parsed);
                 }
             }
             out
@@ -125,11 +125,12 @@ impl Core {
     }
 
     /// Collect the names of the pinned ritual and every ritual reachable in
-    /// its call tree (bounded by `max_depth` and cycle-safe).
-    fn pinned_call_tree(&self, root_name: &str, root_hash: &str) -> Vec<String> {
+    /// its call tree (bounded by `max_depth` and cycle-safe). Fails closed on
+    /// DB/decode errors, missing pinned root, child load errors, or depth limit.
+    fn pinned_call_tree(&self, root_name: &str, root_hash: &str) -> Result<Vec<String>, RpcErr> {
         let mut names = vec![root_name.to_string()];
         let mut visited = HashSet::from([(root_name.to_string(), root_hash.to_string())]);
-        let root_def = {
+        let raw: String = {
             let db = self.db.lock().unwrap();
             db.query_row(
                 "SELECT def FROM rituals WHERE name=?1 AND hash=?2",
@@ -137,26 +138,33 @@ impl Core {
                 |r| r.get::<_, String>(0),
             )
             .optional()
-            .ok()
-            .flatten()
-            .and_then(|raw| crate::ritual::decode_stored(&raw).ok())
+            .map_err(|e| deny(format!("cannot read pinned ritual `{root_name}`: {e}")))?
+            .ok_or_else(|| {
+                deny(format!(
+                    "pinned ritual `{root_name}` ({root_hash}) is not stored"
+                ))
+            })?
         };
-        if let Some(def) = root_def {
-            let max_depth = self.cfg.max_depth();
-            self.collect_call_tree(&def, 0, max_depth, &mut visited, &mut names);
-        }
-        names
+        let def = crate::ritual::decode_stored(&raw).map_err(|e| {
+            deny(format!(
+                "pinned ritual `{root_name}` definition is corrupt: {e}"
+            ))
+        })?;
+        let max_depth = self.cfg.max_depth();
+        self.collect_call_tree(&def, 0, max_depth, &mut visited, &mut names)?;
+        Ok(names)
     }
 
     /// Every child ritual name reachable in `def`'s call tree, recursively,
     /// reading each child from the saved definitions at its pinned version
-    /// (bounded by `max_depth` and cycle-safe).
-    pub(crate) fn call_tree(&self, def: &Ritual) -> Vec<String> {
+    /// (bounded by `max_depth` and cycle-safe). Fails closed on load errors or
+    /// exceeding `max_depth`.
+    pub(crate) fn call_tree(&self, def: &Ritual) -> Result<Vec<String>, RpcErr> {
         let mut names = Vec::new();
         let mut visited = HashSet::new();
         let max_depth = self.cfg.max_depth();
-        self.collect_call_tree(def, 0, max_depth, &mut visited, &mut names);
-        names
+        self.collect_call_tree(def, 0, max_depth, &mut visited, &mut names)?;
+        Ok(names)
     }
 
     fn collect_call_tree(
@@ -166,27 +174,33 @@ impl Core {
         max_depth: u32,
         visited: &mut HashSet<(String, String)>,
         names: &mut Vec<String>,
-    ) {
-        for (child_name, version) in def.direct_child_refs() {
+    ) -> Result<(), RpcErr> {
+        let children = def.direct_child_refs();
+        if !children.is_empty() && depth >= max_depth {
+            return Err(deny(format!(
+                "ritual call tree exceeds maximum depth ({max_depth})"
+            )));
+        }
+        for (child_name, version) in children {
             if !names.iter().any(|n| n == &child_name) {
                 names.push(child_name.clone());
             }
-            if depth < max_depth {
-                if let Ok(Some((_, child_hash, child_def))) =
-                    self.load_ritual(&child_name, version)
-                {
-                    if visited.insert((child_name, child_hash)) {
-                        self.collect_call_tree(
-                            &child_def,
-                            depth + 1,
-                            max_depth,
-                            visited,
-                            names,
-                        );
-                    }
-                }
+            let Some((_, child_hash, child_def)) = self
+                .load_ritual(&child_name, version)
+                .map_err(|e| {
+                    deny(format!(
+                        "cannot load child ritual `{child_name}`: {}",
+                        e.message
+                    ))
+                })?
+            else {
+                continue;
+            };
+            if visited.insert((child_name, child_hash)) {
+                self.collect_call_tree(&child_def, depth + 1, max_depth, visited, names)?;
             }
         }
+        Ok(())
     }
 
     fn authorize_agent(&self, act: &Act<'_>) -> Result<(), RpcErr> {
@@ -296,15 +310,18 @@ impl Core {
             super::super::pacts::terms_of(&db, &id)
                 .map_err(|_| deny(format!("pact `{name}` terms are unavailable")))?
         };
-        if let Some(conn_key) = current_counterparty_key() {
-            let expected = self.other_key(&terms).map_err(|e| {
-                deny(format!("pact `{name}` counterparty key invalid: {}", e.message))
-            })?;
-            if conn_key.id() != expected.id() {
-                return Err(deny(format!(
-                    "connection key does not match pact `{name}` counterparty key"
-                )));
-            }
+        let Some(conn_key) = current_counterparty_key() else {
+            return Err(deny(format!(
+                "pact `{name}` requires an authenticated counterparty key"
+            )));
+        };
+        let expected = self.other_key(&terms).map_err(|e| {
+            deny(format!("pact `{name}` counterparty key invalid: {}", e.message))
+        })?;
+        if conn_key.id() != expected.id() {
+            return Err(deny(format!(
+                "connection key does not match pact `{name}` counterparty key"
+            )));
         }
         if crate::pact::expires_ms(&terms.expires).map_or(true, |e| super::super::now_ms() > e) {
             return Err(deny(format!("pact `{name}` has expired")));
@@ -319,7 +336,7 @@ impl Core {
         agreer: &PrincipalId,
         t: &crate::pact::Terms,
     ) -> Result<(), RpcErr> {
-        for ritual in self.pinned_call_tree(&t.ritual.name, &t.ritual.hash) {
+        for ritual in self.pinned_call_tree(&t.ritual.name, &t.ritual.hash)? {
             self.authorize(agreer, &Act::Run { ritual: &ritual })?;
         }
         let grants = self
@@ -429,7 +446,7 @@ impl Core {
             ))),
             Act::Run { ritual } => {
                 let (terms, agreer) = self.live_callee_pact(name, false)?;
-                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
+                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash)?;
                 let in_tree = !ritual.contains('*')
                     && call_tree
                         .iter()
@@ -448,7 +465,7 @@ impl Core {
                 effect,
             } => {
                 let (terms, agreer) = self.live_callee_pact(name, true)?;
-                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
+                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash)?;
                 let in_tree = !ritual.contains('*')
                     && call_tree
                         .iter()
@@ -489,7 +506,7 @@ impl Core {
             }
             Act::Model { ritual, model } => {
                 let (terms, agreer) = self.live_callee_pact(name, true)?;
-                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
+                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash)?;
                 let in_tree = !ritual.contains('*')
                     && call_tree
                         .iter()
@@ -646,7 +663,7 @@ impl Core {
         def: &crate::ritual::Ritual,
     ) -> Result<(), RpcErr> {
         self.authorize(who, &Act::Run { ritual: &def.ritual })?;
-        for child in self.call_tree(def) {
+        for child in self.call_tree(def)? {
             self.authorize(who, &Act::Run { ritual: &child })?;
         }
         Ok(())

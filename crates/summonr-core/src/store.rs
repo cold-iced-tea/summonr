@@ -77,18 +77,17 @@ impl Proposal {
         let mut p = Self::from_row(row)?;
         p.revises_version = row.get(4)?;
         p.revises_hash = row.get(5)?;
-        if let Ok(review) = json_value(Some(row.get(6)?)) {
-            p.kind = review["revision_diff"]["kind"]
-                .as_str()
-                .map(str::to_string);
-            // The submitter is answered again with what it was first told,
-            // not with what the owner's review has since added.
-            // A proposal stored before that was recorded is answered
-            // without a proof: its stored one may cover runs the submitter
-            // could not see.
-            if let Some(summary) = review.get("proposer_proof_summary").filter(|v| !v.is_null()) {
-                p.proof_summary = Some(summary.clone());
-            }
+        let review = json_value(row.get::<_, Option<String>>(6)?)?;
+        p.kind = review["revision_diff"]["kind"]
+            .as_str()
+            .map(str::to_string);
+        // The submitter is answered again with what it was first told,
+        // not with what the owner's review has since added.
+        // A proposal stored before that was recorded is answered
+        // without a proof: its stored one may cover runs the submitter
+        // could not see.
+        if let Some(summary) = review.get("proposer_proof_summary").filter(|v| !v.is_null()) {
+            p.proof_summary = Some(summary.clone());
         }
         Ok(p)
     }
@@ -177,16 +176,11 @@ impl Store {
         &self,
         name: &str,
         version: Option<u32>,
-    ) -> Option<ritual::Resolved> {
-        let db = self.lock().ok()?;
-        let row: (u32, String, String) = db
-            .query_row(
-                "SELECT version,hash,def FROM rituals WHERE name=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC LIMIT 1",
-                params![name, version],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .ok()?;
-        Some((row.0, row.1, ritual::decode_stored(&row.2).ok()?))
+    ) -> Result<Option<ritual::Resolved>, RpcErr> {
+        let db = self
+            .lock()
+            .map_err(|_| RpcErr::storage("database lock poisoned"))?;
+        Self::ritual_in(&db, name, version)
     }
     /// Explicit transactions and migrations may borrow the connection; ordinary reads use named methods.
     pub(crate) fn lock(&self) -> LockResult<DbGuard<'_>> {
@@ -280,7 +274,17 @@ impl Store {
             "SELECT name, version, def, {source} FROM rituals ORDER BY name, version"
         )).map_err(error)?;
         let mut rows = query.query([]).map_err(error)?;
-        let resolve = |name: &str, version| Self::ritual_in(db, name, version).ok().flatten();
+        let resolve_err: std::cell::RefCell<Option<RpcErr>> = std::cell::RefCell::new(None);
+        let resolve = |name: &str, version| match Self::ritual_in(db, name, version) {
+            Ok(found) => found,
+            Err(e) => {
+                let mut slot = resolve_err.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(e);
+                }
+                None
+            }
+        };
         let mut checked = 0;
         let mut invalid = Vec::new();
         while let Some(row) = rows.next().map_err(error)? {
@@ -295,6 +299,9 @@ impl Store {
                     ritual::validate_ritual(&def, &resolve, Some(cfg), cfg.max_depth())
                         .map_err(|errors| ritual::contract_message(&errors))
                 });
+            if let Some(err) = resolve_err.borrow_mut().take() {
+                return Err(err);
+            }
             if let Err(error) = result {
                 invalid.push(json!({"ritual": name, "version": version, "source_path": source_path, "error": error}));
             }
@@ -347,10 +354,9 @@ impl Store {
         let rows = query
             .query_map([limit], |row| {
                 let mut proposal = Proposal::owner_summary(row)?;
-                if let Ok(review) = json_value(Some(row.get(8)?)) {
-                    if let Some(kind) = review["revision_diff"]["kind"].as_str() {
-                        proposal["kind"] = json!(kind);
-                    }
+                let review = json_value(row.get::<_, Option<String>>(8)?)?;
+                if let Some(kind) = review["revision_diff"]["kind"].as_str() {
+                    proposal["kind"] = json!(kind);
                 }
                 Ok(proposal)
             })
@@ -410,11 +416,11 @@ impl Store {
             let mut out = Vec::new();
             for row in rows {
                 let (id, raw) = row.map_err(error)?;
-                if let (Some(name), Ok(scope)) =
-                    (id.strip_prefix("familiar:"), serde_json::from_str::<crate::scope::Scope>(&raw))
-                {
-                    out.push((name.to_string(), scope));
-                }
+                let name = id.strip_prefix("familiar:").ok_or_else(|| {
+                    RpcErr::storage(format!("invalid familiar principal id `{id}`"))
+                })?;
+                let scope: crate::scope::Scope = decode(&raw)?;
+                out.push((name.to_string(), scope));
             }
             out
         };
@@ -501,11 +507,26 @@ impl Store {
                    created INTEGER NOT NULL, ritual_hash TEXT,
                    PRIMARY KEY (ritual, grant_json, ritual_hash));
                  INSERT INTO grants_by_hash (ritual, grant_json, created, ritual_hash)
-                   SELECT ritual, grant_json, created, ritual_hash FROM grants;
+                   SELECT ritual, grant_json, MIN(created), ritual_hash FROM grants
+                   GROUP BY ritual, grant_json, ritual_hash;
                  DROP TABLE grants;
                  ALTER TABLE grants_by_hash RENAME TO grants;",
             )?;
         }
+        // SQLite treats NULL != NULL in composite PRIMARY KEYs; deduplicate any
+        // duplicate NULL-hash rows and guard with a partial unique index without
+        // altering SCHEMA_VERSION.
+        tx.execute_batch(
+            "DELETE FROM grants
+               WHERE ritual_hash IS NULL
+                 AND rowid NOT IN (
+                   SELECT MIN(rowid) FROM grants
+                    WHERE ritual_hash IS NULL
+                    GROUP BY ritual, grant_json
+                 );
+             CREATE UNIQUE INDEX IF NOT EXISTS grants_null_hash_uniq
+               ON grants (ritual, grant_json) WHERE ritual_hash IS NULL;",
+        )?;
         Ok(())
     }
 
@@ -676,5 +697,104 @@ pub(crate) fn petition_evidence(
         Some(s) => serde_json::from_str(&s).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(20, rusqlite::types::Type::Text, Box::new(e))
         }),
+    }
+}
+
+#[cfg(test)]
+mod bb_r17_0003_tests {
+    use super::*;
+
+    #[test]
+    fn standing_grants_fails_closed_on_corrupt_familiar_scope() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE principals (
+               id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope_json TEXT NOT NULL,
+               revoked INTEGER, expires INTEGER);
+             CREATE TABLE rituals (
+               name TEXT NOT NULL, version INTEGER NOT NULL, hash TEXT NOT NULL,
+               def TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (name, version));
+             CREATE TABLE grants (
+               ritual TEXT NOT NULL, grant_json TEXT NOT NULL, created INTEGER NOT NULL,
+               ritual_hash TEXT, PRIMARY KEY (ritual, grant_json, ritual_hash));
+             INSERT INTO principals (id, kind, scope_json, revoked, expires)
+               VALUES ('familiar:bad', 'familiar', '{not-valid-json', NULL, NULL);",
+        )
+        .unwrap();
+        let err = Store::standing_grants(&conn, None)
+            .err()
+            .expect("corrupt familiar scope_json must fail closed");
+        assert_eq!(err.code, "storage_failed");
+    }
+
+    #[test]
+    fn proposal_list_and_replay_fail_closed_on_corrupt_review_json() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ritual_proposals (
+               id TEXT PRIMARY KEY, caller TEXT NOT NULL, submitter TEXT NOT NULL,
+               source_hash TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL,
+               source TEXT NOT NULL, def TEXT NOT NULL, review TEXT NOT NULL,
+               status TEXT NOT NULL, created INTEGER NOT NULL,
+               revises_version INTEGER, revises_hash TEXT);
+             INSERT INTO ritual_proposals
+               (id, caller, submitter, source_hash, name, hash, source, def, review, status, created)
+               VALUES ('p1', 'c1', 's1', 'sh1', 'r1', 'h1', 'src', '{}', '{corrupt', 'pending', 1);",
+        )
+        .unwrap();
+        let replay_err = Store::proposal_replay(&conn, "c1", "sh1")
+            .err()
+            .expect("corrupt proposal review JSON must fail closed");
+        assert_eq!(replay_err.code, "storage_failed");
+        let store = Store::new(conn);
+        let list_err = store.proposal_list(10).unwrap_err();
+        assert_eq!(list_err.code, "storage_failed");
+    }
+
+    #[test]
+    fn resolve_saved_ritual_fails_closed_on_corrupt_def() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE rituals (
+               name TEXT NOT NULL, version INTEGER NOT NULL, hash TEXT NOT NULL,
+               def TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (name, version));
+             INSERT INTO rituals (name, version, hash, def, created)
+               VALUES ('broken', 1, 'h1', '{not-json', 1);",
+        )
+        .unwrap();
+        let store = Store::new(conn);
+        assert!(store.resolve_saved_ritual("missing", None).unwrap().is_none());
+        let err = store.resolve_saved_ritual("broken", None).unwrap_err();
+        assert_eq!(err.code, "storage_failed");
+    }
+
+    #[test]
+    fn bind_legacy_grants_deduplicates_and_forbids_duplicate_null_hash_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE rituals (
+               name TEXT NOT NULL, version INTEGER NOT NULL, hash TEXT NOT NULL,
+               def TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (name, version));
+             CREATE TABLE grants (
+               ritual TEXT NOT NULL, grant_json TEXT NOT NULL, created INTEGER NOT NULL,
+               ritual_hash TEXT, PRIMARY KEY (ritual, grant_json, ritual_hash));
+             INSERT INTO grants (ritual, grant_json, created, ritual_hash)
+               VALUES ('orphan', '{\"reagent\":\"mail\",\"action\":\"read\"}', 10, NULL);
+             INSERT INTO grants (ritual, grant_json, created, ritual_hash)
+               VALUES ('orphan', '{\"reagent\":\"mail\",\"action\":\"read\"}', 20, NULL);",
+        )
+        .unwrap();
+        Store::migrate_grant_hashes(&conn).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM grants WHERE ritual='orphan'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "duplicate NULL-hash rows must be deduplicated");
+        // Inserting another duplicate NULL-hash row must now fail the partial unique index.
+        let dup = conn.execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash)
+               VALUES ('orphan', '{\"reagent\":\"mail\",\"action\":\"read\"}', 30, NULL)",
+            [],
+        );
+        assert!(dup.is_err(), "partial unique index must reject duplicate NULL-hash rows");
     }
 }

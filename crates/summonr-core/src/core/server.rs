@@ -291,37 +291,79 @@ impl Core {
     /// Serve until asked to stop.
     pub fn serve(self: Arc<Self>) -> Result<(), String> {
         let sock = self.paths.socket();
-        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-            return Err(format!("a core is already serving {}", sock.display()));
+        let socket_id = |p: &std::path::Path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()))
+        };
+        let unlink_if_same_socket = |p: &std::path::Path, expected: Option<(u64, u64)>| {
+            if expected.is_some() && socket_id(p) == expected {
+                let _ = std::fs::remove_file(p);
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+            if let Some(parent) = sock.parent() {
+                let pmeta = std::fs::symlink_metadata(parent)
+                    .map_err(|e| format!("cannot inspect {}: {e}", parent.display()))?;
+                if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+                    return Err(format!(
+                        "refusing to bind socket inside non-directory or symlink {}",
+                        parent.display()
+                    ));
+                }
+                // Keep runtime directory 0700 so core.sock cannot be accessed
+                // between bind() and chmod(0600).
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("cannot chmod {}: {e}", parent.display()))?;
+            }
+            match std::fs::symlink_metadata(&sock) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                        return Err(format!(
+                            "refusing to remove non-socket at {}",
+                            sock.display()
+                        ));
+                    }
+                    if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+                        return Err(format!("a core is already serving {}", sock.display()));
+                    }
+                    std::fs::remove_file(&sock)
+                        .map_err(|e| format!("cannot remove stale {}: {e}", sock.display()))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot inspect {}: {e}", sock.display())),
+            }
         }
-        let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock)
             .map_err(|e| format!("cannot bind {}: {e}", sock.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+            if let Err(e) =
+                std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&sock);
+                return Err(format!("cannot chmod {}: {e}", sock.display()));
+            }
         }
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         // The socket is the only way in. If it is removed or replaced (the
         // home was deleted, the runtime dir cleared, another core bound it),
         // nothing can reach this core again, so it ends.
-        let socket_id = |p: &std::path::Path| {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()))
-        };
         let bound = socket_id(&sock);
         let mut checked = std::time::Instant::now();
         let agent_listener = match &self.resolved_agents {
             Some(resolved) => {
                 let (listener, path) = agent_socket::bind_agent_socket(resolved)?;
+                let agent_bound = socket_id(&path);
                 eprintln!(
                     "summonr core {} serving agent.sock at {} (group {})",
                     env!("CARGO_PKG_VERSION"),
                     path.display(),
                     resolved.group
                 );
-                Some((listener, path, resolved.clone()))
+                Some((listener, path, agent_bound, resolved.clone()))
             }
             None => None,
         };
@@ -342,7 +384,7 @@ impl Core {
                 break;
             }
             let mut accepted = false;
-            if let Some((ref alistener, _, ref resolved)) = agent_listener {
+            if let Some((ref alistener, _, _, ref resolved)) = agent_listener {
                 match alistener.accept() {
                     Ok((stream, _)) => {
                         accepted = true;
@@ -364,7 +406,15 @@ impl Core {
                         while let Ok(Some(req)) = read_frame(&mut stream) {
                             let id = req["id"].clone();
                             if req.get("signed").is_some() {
-                                let sealed = core.handle_signed(&req);
+                                let transport_ok = req.as_object().is_some_and(|m| {
+                                    m.keys().all(|k| matches!(k.as_str(), "signed" | "jsonrpc" | "id"))
+                                });
+                                let envelope_frame = if transport_ok {
+                                    json!({"signed": req["signed"]})
+                                } else {
+                                    req.clone()
+                                };
+                                let sealed = core.handle_signed(&envelope_frame);
                                 let reply = json!({"jsonrpc": "2.0", "id": id, "signed": sealed["signed"]});
                                 if write_frame(&mut stream, &reply).is_err() {
                                     break;
@@ -399,19 +449,19 @@ impl Core {
                     eprintln!("summonr core: {} was removed or replaced; stopping", sock.display());
                     self.stop.store(true, Ordering::SeqCst);
                     self.pin_table.clear();
-                    if let Some((_, ref apath, _)) = agent_listener {
-                        let _ = std::fs::remove_file(apath);
+                    if let Some((_, ref apath, agent_bound, _)) = agent_listener {
+                        unlink_if_same_socket(apath, agent_bound);
                     }
                     return Ok(());
                 }
             }
         }
         drop(listener);
-        if let Some((alistener, ref apath, _)) = agent_listener {
+        if let Some((alistener, ref apath, agent_bound, _)) = agent_listener {
             drop(alistener);
-            let _ = std::fs::remove_file(apath);
+            unlink_if_same_socket(apath, agent_bound);
         }
-        let _ = std::fs::remove_file(&sock);
+        unlink_if_same_socket(&sock, bound);
         if stopped_by_signal {
             self.drain_active_on_signal(&STOP_SIGNALS, sig_base);
         }
@@ -500,5 +550,91 @@ mod signal_tests {
 
         core.drain_active_on_signal(&signals, 0);
         finisher.join().unwrap();
+    }
+
+    /// Bandit Bob R10 #6 (`summonr-wave3-bb-r10-0006`):
+    /// `Core::serve` refuses to unlink non-socket files/symlinks at `core.sock`,
+    /// and on takeover never unlinks a replacement core's `agent.sock` with a
+    /// different `(dev, ino)`.
+    #[test]
+    fn bb_r10_0006_serve_refuses_non_socket_and_preserves_replaced_agent_sock() {
+        let dir = crate::store::test_support::TempDir::new("s-sv");
+        let paths = Paths {
+            config: dir.join("config"),
+            state: dir.join("state"),
+            runtime: dir.join("run"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        std::fs::create_dir_all(&paths.runtime).unwrap();
+
+        // 1. Regular file at `core.sock` must be refused and left intact.
+        let core_sock = paths.socket();
+        std::fs::write(&core_sock, "do-not-delete").unwrap();
+        let core = Core::open(paths.clone()).unwrap();
+        let err = core.serve().unwrap_err();
+        assert!(err.contains("non-socket"), "{err}");
+        assert_eq!(std::fs::read_to_string(&core_sock).unwrap(), "do-not-delete");
+
+        // 2. Symlink at `core.sock` must be refused and left intact.
+        std::fs::remove_file(&core_sock).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "intact").unwrap();
+        std::os::unix::fs::symlink(&victim, &core_sock).unwrap();
+        let core2 = Core::open(paths.clone()).unwrap();
+        let err = core2.serve().unwrap_err();
+        assert!(err.contains("non-socket"), "{err}");
+        assert!(std::fs::symlink_metadata(&core_sock).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intact");
+        std::fs::remove_file(&core_sock).unwrap();
+
+        // 3. Replacement core takeover: replacing both `core.sock` and `agent.sock`
+        //    with new sockets causes the old `Core::serve` to stop WITHOUT deleting
+        //    the replacement `agent.sock`.
+        let agents_dir = dir.join("agents");
+        let gid = unsafe { libc::getegid() };
+        let resolved = agent_socket::ResolvedAgents {
+            gid,
+            group: "self".into(),
+            dir: agents_dir.clone(),
+            by_uid: std::collections::HashMap::new(),
+        };
+        let mut core3 = Core::open(paths.clone()).unwrap();
+        Arc::get_mut(&mut core3).unwrap().resolved_agents = Some(Arc::new(resolved.clone()));
+        let agent_sock = resolved.socket_path();
+
+        let serve_core = core3.clone();
+        let handle = std::thread::spawn(move || serve_core.serve());
+
+        // Wait for both sockets to be bound by core3.
+        for _ in 0..80 {
+            if core_sock.exists() && agent_sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(core_sock.exists() && agent_sock.exists());
+
+        // Simulate a replacement core binding fresh inodes at `core.sock` and `agent.sock`.
+        std::fs::remove_file(&agent_sock).unwrap();
+        let _new_agent_listener = UnixListener::bind(&agent_sock).unwrap();
+        let new_agent_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(&agent_sock).unwrap().ino()
+        };
+        std::fs::remove_file(&core_sock).unwrap();
+        let _new_core_listener = UnixListener::bind(&core_sock).unwrap();
+
+        // Wait for old core3 to notice takeover (~1s poll) and exit cleanly.
+        handle.join().unwrap().unwrap();
+
+        // Replacement `agent.sock` must still exist with the replacement's inode!
+        let remaining_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(&agent_sock)
+                .expect("replacement agent.sock must NOT be unlinked by superseded core")
+                .ino()
+        };
+        assert_eq!(remaining_ino, new_agent_ino);
     }
 }

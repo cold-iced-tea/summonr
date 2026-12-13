@@ -1,7 +1,7 @@
 //! `summonr allow` (`grant`) and `summonr revoke` CLI handlers.
 
 use crate::cli;
-use crate::cli::output::count;
+use crate::cli::output::{count, sanitize_terminal_strict};
 use crate::grammar::Op;
 use crate::rpc;
 use crate::theme::{bold, paint, Ink};
@@ -10,37 +10,50 @@ use serde_json::{json, Value};
 
 const DIFF_LINE_LIMIT: usize = 40;
 
+fn clean(text: &str) -> String {
+    sanitize_terminal_strict(text)
+}
+
 fn format_grant_confirm(d: &Value, style: Style, show_diff: bool) -> String {
     let mut lines = Vec::new();
+    let ritual = clean(s(d, "ritual"));
+    let hash = clean(s(d, "hash"));
+    let version = clean(&d["version"].to_string());
     let pending = d["pending"].as_array().map(Vec::as_slice).unwrap_or_default();
     let confirmed = d["confirmed"].as_array().map_or(0, Vec::len);
     if confirmed == 0 && pending.is_empty() {
         let state = if d["active"] == true { "its grants are active for" } else { "no grants are active for" };
-        lines.push(format!("No suspended grants for {}; {state} version {}.", s(d, "ritual"), d["version"]));
+        lines.push(format!("No suspended grants for {ritual}; {state} version {version}."));
         return lines.join("\n");
     }
 
     let mut diff_lines = Vec::new();
     for diff in d["effect_diff"].as_array().into_iter().flatten() {
-        diff_lines.push(format!("Changes since {}", s(diff, "from_hash")));
+        diff_lines.push(format!("Changes since {}", clean(s(diff, "from_hash"))));
         for diagnostic in diff["previous_diagnostics"].as_array().into_iter().flatten() {
-            diff_lines.push(format!("  Previous contract: {}", diagnostic.as_str().unwrap_or("")));
+            diff_lines.push(format!("  Previous contract: {}", clean(diagnostic.as_str().unwrap_or(""))));
         }
         for (key, marker) in [("removed", "-"), ("added", "+")] {
             for effect in diff[key].as_array().into_iter().flatten() {
-                diff_lines.push(format!("  {marker} {} {} ({})", s(effect, "step"), s(effect, "what"), s(effect, "effect")));
+                diff_lines.push(format!(
+                    "  {marker} {} {} ({})",
+                    clean(s(effect, "step")),
+                    clean(s(effect, "what")),
+                    clean(s(effect, "effect"))
+                ));
                 for note in effect["notes"].as_array().into_iter().flatten() {
-                    diff_lines.push(format!("      {}", note.as_str().unwrap_or("")));
+                    diff_lines.push(format!("      {}", clean(note.as_str().unwrap_or(""))));
                 }
             }
         }
         for change in diff["definition_diff"].as_array().into_iter().flatten() {
-            diff_lines.push(format!("  {} {}", s(change, "kind"), s(change, "path")));
-            if s(change, "kind") != "added" {
-                diff_lines.push(format!("    - {}", change["before"]));
+            let kind = s(change, "kind");
+            diff_lines.push(format!("  {} {}", clean(kind), clean(s(change, "path"))));
+            if kind != "added" {
+                diff_lines.push(format!("    - {}", clean(&change["before"].to_string())));
             }
-            if s(change, "kind") != "removed" {
-                diff_lines.push(format!("    + {}", change["after"]));
+            if kind != "removed" {
+                diff_lines.push(format!("    + {}", clean(&change["after"].to_string())));
             }
         }
         if diff["removed"].as_array().is_some_and(Vec::is_empty)
@@ -57,9 +70,9 @@ fn format_grant_confirm(d: &Value, style: Style, show_diff: bool) -> String {
             lines.extend(diff_lines);
         } else if confirmed == 0 {
             let how = if style == Style::Keyword {
-                format!("`summonr grant {} confirm diff`", s(d, "ritual"))
+                format!("`summonr grant {ritual} confirm diff`")
             } else {
-                format!("`summonr allow {} --confirm --diff`", s(d, "ritual"))
+                format!("`summonr allow {ritual} --confirm --diff`")
             };
             lines.push(format!(
                 "Definition diff omitted ({} lines; run {how} to show it).",
@@ -75,23 +88,26 @@ fn format_grant_confirm(d: &Value, style: Style, show_diff: bool) -> String {
     }
 
     if confirmed == 0 {
-        lines.push(format!("Review suspended grants for {} at {}.", s(d, "ritual"), s(d, "hash")));
+        lines.push(format!("Review suspended grants for {ritual} at {hash}."));
         for grant in pending {
-            lines.push(format!("  {}.{}{}", s(grant, "reagent"), s(grant, "action"), cli::output::grant_scope(grant)));
+            lines.push(format!(
+                "  {}.{}{}",
+                clean(s(grant, "reagent")),
+                clean(s(grant, "action")),
+                clean(&cli::output::grant_scope(grant))
+            ));
         }
         if let Some(command) = d["next"].as_str().or_else(|| d["confirm_command"].as_str()) {
             if style == Style::Keyword {
-                lines.push(format!("Keyword spelling: summonr grant {} confirm hash {}", s(d, "ritual"), s(d, "hash")));
+                lines.push(format!("Keyword spelling: summonr grant {ritual} confirm hash {hash}"));
             }
-            lines.push(format!("To approve exactly this version, run: {command}"));
+            lines.push(format!("To approve exactly this version, run: {}", clean(command)));
         }
         lines.push("Review only — nothing approved yet.".to_string());
     } else {
         lines.push(format!(
-            "Confirmed {} for {} at {}.",
-            count(confirmed as u64, "grant", "grants"),
-            s(d, "ritual"),
-            s(d, "hash")
+            "Confirmed {} for {ritual} at {hash}.",
+            count(confirmed as u64, "grant", "grants")
         ));
     }
     lines.join("\n")
@@ -107,160 +123,214 @@ pub(crate) fn grant_confirm_command(op: &Op, style: Style, client: &mut rpc::Cli
     })
 }
 
+fn format_grant_list(d: &Value) -> String {
+    let mut lines = Vec::new();
+    let grants = d["grants"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut bindings = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for grant in grants {
+        bindings.entry((s(grant, "ritual"), s(grant, "hash"))).or_default().push(grant);
+    }
+    let mut previous = None;
+    for ((ritual, hash), rows) in bindings {
+        if previous != Some(ritual) {
+            lines.push(clean(ritual));
+            let names: Vec<_> = rows[0]["familiars"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(clean)
+                .collect();
+            if !names.is_empty() {
+                lines.push(format!("  Familiars allowed to invoke: {}", names.join(", ")));
+            }
+            previous = Some(ritual);
+        }
+        let hash_short = if hash.is_empty() {
+            "unknown".to_string()
+        } else {
+            clean(hash.get(..12).unwrap_or(hash))
+        };
+        let state = if rows[0]["suspended"] == true { "suspended for the latest version" } else { "active" };
+        lines.push(format!("  {hash_short} · {state}"));
+        let tools: Vec<_> = rows
+            .iter()
+            .map(|grant| format!("{}.{}", clean(s(grant, "reagent")), clean(s(grant, "action"))))
+            .collect();
+        let width = tools.iter().map(String::len).max().unwrap_or(0);
+        for (tool, grant) in tools.iter().zip(rows) {
+            let scope = clean(&cli::output::grant_scope(grant));
+            if scope.is_empty() {
+                lines.push(format!("    {tool}"));
+            } else {
+                lines.push(format!("    {tool:<width$}{scope}"));
+            }
+        }
+    }
+    if grants.is_empty() {
+        lines.push("No standing grants.".to_string());
+    }
+    lines.join("\n")
+}
+
 pub(crate) fn grant_list_command(op: &Op, client: &mut rpc::Client) -> i32 {
     let json_out = op.json;
-            let res = client.call("grant_list", json!({"ritual": op.positionals.get(1)}));
-            finish(res, json_out, |d| {
-                let grants = d["grants"].as_array().map(Vec::as_slice).unwrap_or_default();
-                let mut bindings = std::collections::BTreeMap::<_, Vec<_>>::new();
-                for grant in grants {
-                    bindings.entry((s(grant, "ritual"), s(grant, "hash"))).or_default().push(grant);
+    let res = client.call("grant_list", json!({"ritual": op.positionals.get(1)}));
+    finish(res, json_out, |d| {
+        println!("{}", format_grant_list(d));
+    })
+}
+
+fn format_grant_check(d: &Value) -> String {
+    let mut lines = Vec::new();
+    let list = |v: &Value| v.as_array().map(Vec::as_slice).unwrap_or_default().to_vec();
+    for r in d["rituals"].as_array().into_iter().flatten() {
+        let missing = list(&r["missing"]);
+        let depends = list(&r["depends_on_inputs"]);
+        let state = match r["called_by"].as_str() {
+            Some(_) => {
+                let under_missing = list(&r["under_caller"]["missing"]);
+                let under_depends = list(&r["under_caller"]["depends_on_inputs"]);
+                if !under_missing.is_empty() {
+                    paint(Ink::Rubric, "missing under its caller's grants")
+                } else if !under_depends.is_empty() {
+                    paint(Ink::Dim, "under its caller's grants: depends on inputs")
+                } else {
+                    paint(Ink::Verdigris, "covered by its caller's grants")
                 }
-                let mut previous = None;
-                for ((ritual, hash), rows) in bindings {
-                    if previous != Some(ritual) {
-                        println!("{ritual}");
-                        let names: Vec<_> = rows[0]["familiars"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                        if !names.is_empty() {
-                            println!("  Familiars allowed to invoke: {}", names.join(", "));
-                        }
-                        previous = Some(ritual);
-                    }
-                    let hash = if hash.is_empty() { "unknown" } else { hash.get(..12).unwrap_or(hash) };
-                    let state = if rows[0]["suspended"] == true { "suspended for the latest version" } else { "active" };
-                    println!("  {hash} · {state}");
-                    let tools: Vec<_> = rows.iter().map(|grant| format!("{}.{}", s(grant, "reagent"), s(grant, "action"))).collect();
-                    let width = tools.iter().map(String::len).max().unwrap_or(0);
-                    for (tool, grant) in tools.iter().zip(rows) {
-                        let scope = cli::output::grant_scope(grant);
-                        if scope.is_empty() {
-                            println!("    {tool}");
-                        } else {
-                            println!("    {tool:<width$}{scope}");
-                        }
-                    }
-                }
-                if grants.is_empty() {
-                    println!("No standing grants.");
-                }
-            })
+            }
+            None if !missing.is_empty() => paint(Ink::Rubric, "missing"),
+            None if !depends.is_empty() => paint(Ink::Dim, "depends on inputs"),
+            None => paint(Ink::Verdigris, "granted"),
+        };
+        let ritual_name = clean(s(r, "ritual"));
+        let version = clean(&r["version"].to_string());
+        lines.push(format!("{} v{} {}", bold(Ink::Bone, &ritual_name), version, state));
+        if let Some(by) = r["called_by"].as_str() {
+            for m in list(&r["under_caller"]["missing"]) {
+                lines.push(format!(
+                    "  {} {}",
+                    clean(m.as_str().unwrap_or("")),
+                    paint(Ink::Dim, "is not covered by what its caller holds")
+                ));
+            }
+            for m in list(&r["under_caller"]["depends_on_inputs"]) {
+                lines.push(format!(
+                    "  {} {}",
+                    clean(m.as_str().unwrap_or("")),
+                    paint(Ink::Dim, "is covered or not depending on the inputs; check with --arg")
+                ));
+            }
+            if !missing.is_empty() || !depends.is_empty() {
+                lines.push(format!(
+                    "  {}",
+                    paint(
+                        Ink::Dim,
+                        &format!("called by {}; its own grants matter only if invoked directly", clean(by))
+                    )
+                ));
+            }
+            continue;
+        }
+        let grant_commands = list(&r["grant_commands"]);
+        for (i, m) in missing.iter().enumerate() {
+            lines.push(format!("  {}", clean(m.as_str().unwrap_or(""))));
+            if let Some(cmd) = grant_commands.get(i).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                lines.push(format!("    {}", paint(Ink::Dim, &clean(cmd))));
+            }
+        }
+        for m in &depends {
+            lines.push(format!(
+                "  {} {}",
+                clean(m.as_str().unwrap_or("")),
+                paint(Ink::Dim, "is scoped by an input; granted for some inputs only. Check with --arg")
+            ));
+        }
+    }
+    if d["ready"] == true {
+        lines.push("Ready: every ritual that can be invoked has the authority it declares.".to_string());
+    } else if d["depends_on_inputs"] == true {
+        lines.push("Not known: whether the grants cover the run depends on its inputs. Check with --arg k=v.".to_string());
+    }
+    lines.join("\n")
 }
 
 pub(crate) fn grant_check_command(op: &Op, client: &mut rpc::Client) -> i32 {
     let json_out = op.json;
-            let ritual = op.positionals.get(1).cloned();
-            let args: serde_json::Map<String, Value> = op
-                .args
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                .collect();
-            let res = client.call("grant_check", json!({"ritual": ritual, "args": args}));
-            finish(res, json_out, |d| {
-                let list = |v: &Value| v.as_array().map(Vec::as_slice).unwrap_or_default().to_vec();
-                for r in d["rituals"].as_array().into_iter().flatten() {
-                    let missing = list(&r["missing"]);
-                    let depends = list(&r["depends_on_inputs"]);
-                    let state = match r["called_by"].as_str() {
-                        Some(_) => {
-                            let under_missing = list(&r["under_caller"]["missing"]);
-                            let under_depends = list(&r["under_caller"]["depends_on_inputs"]);
-                            if !under_missing.is_empty() {
-                                paint(Ink::Rubric, "missing under its caller's grants")
-                            } else if !under_depends.is_empty() {
-                                paint(Ink::Dim, "under its caller's grants: depends on inputs")
-                            } else {
-                                paint(Ink::Verdigris, "covered by its caller's grants")
-                            }
-                        }
-                        None if !missing.is_empty() => paint(Ink::Rubric, "missing"),
-                        None if !depends.is_empty() => paint(Ink::Dim, "depends on inputs"),
-                        None => paint(Ink::Verdigris, "granted"),
-                    };
-                    println!("{} v{} {}", bold(Ink::Bone, s(r, "ritual")), r["version"], state);
-                    if let Some(by) = r["called_by"].as_str() {
-                        for m in list(&r["under_caller"]["missing"]) {
-                            println!("  {} {}", m.as_str().unwrap_or(""), paint(Ink::Dim, "is not covered by what its caller holds"));
-                        }
-                        for m in list(&r["under_caller"]["depends_on_inputs"]) {
-                            println!("  {} {}", m.as_str().unwrap_or(""), paint(Ink::Dim, "is covered or not depending on the inputs; check with --arg"));
-                        }
-                        if !missing.is_empty() || !depends.is_empty() {
-                            println!("  {}", paint(Ink::Dim, &format!("called by {by}; its own grants matter only if invoked directly")));
-                        }
-                        continue;
-                    }
-                    for (m, c) in missing.iter().zip(list(&r["grant_commands"])) {
-                        println!("  {}", m.as_str().unwrap_or(""));
-                        println!("    {}", paint(Ink::Dim, c.as_str().unwrap_or("")));
-                    }
-                    for m in &depends {
-                        println!("  {} {}", m.as_str().unwrap_or(""), paint(Ink::Dim, "is scoped by an input; granted for some inputs only. Check with --arg"));
-                    }
-                }
-                if d["ready"] == true {
-                    println!("Ready: every ritual that can be invoked has the authority it declares.");
-                } else if d["depends_on_inputs"] == true {
-                    println!("Not known: whether the grants cover the run depends on its inputs. Check with --arg k=v.");
-                }
-            })
+    let ritual = op.positionals.get(1).cloned();
+    let args: serde_json::Map<String, Value> = op
+        .args
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    let res = client.call("grant_check", json!({"ritual": ritual, "args": args}));
+    finish(res, json_out, |d| {
+        println!("{}", format_grant_check(d));
+    })
+}
+
+fn format_grant_or_revoke(verb: &str, d: &Value) -> String {
+    let mut lines = Vec::new();
+    let (key, word) = if verb == "grant" {
+        ("granted", "Granted")
+    } else {
+        ("revoked", "Revoked")
+    };
+    let ritual = clean(s(d, "ritual"));
+    let items = d[key].as_array().map(Vec::as_slice).unwrap_or_default();
+    if items.is_empty() {
+        lines.push("Nothing matched.".to_string());
+    }
+    for g in items {
+        lines.push(format!(
+            "{word} {ritual} {}.{}{}",
+            clean(s(g, "reagent")),
+            clean(s(g, "action")),
+            paint(Ink::Dim, &clean(&cli::output::grant_scope(g)))
+        ));
+    }
+    if verb == "grant" && items.iter().any(|g| g["hold"].as_str() == Some("always")) {
+        lines.push(format!(
+            "  {}",
+            paint(
+                Ink::Dim,
+                &format!("lower with: summonr allow {ritual} … --hold never (needs presence)")
+            )
+        ));
+    }
+    if let Some(open) = d["open_target_steps"].as_array().filter(|a| !a.is_empty()) {
+        let list: Vec<_> = open.iter().filter_map(Value::as_str).map(clean).collect();
+        lines.push(format!(
+            "  {}",
+            paint(
+                Ink::Gold,
+                &format!("warning: unwarded write targets (open_target: true) on step(s): {}", list.join(", "))
+            )
+        ));
+    }
+    lines.join("\n")
 }
 
 pub(crate) fn grant_or_revoke_command(op: &Op, client: &mut rpc::Client) -> i32 {
     let json_out = op.json;
-            let res = target(op, "a ritual name").and_then(|name| {
-                let mut body = json!({"ritual": name, "scopes": op.scopes, "on": op.on, "into": op.into, "expected_hash": op.expected_hash});
-                if op.verb == "grant" && op.confirm {
-                    body["confirm"] = json!(true);
-                }
-                if op.verb == "grant" {
-                    if let Some(hold) = op.hold {
-                        body["hold"] = json!(hold);
-                    }
-                    if let Some(open) = op.open_targets {
-                        body["open_targets"] = json!(open);
-                    }
-                }
-                client.call(&op.verb, body)
-            });
-            finish(res, json_out, |d| {
-                let (key, word) = if op.verb == "grant" {
-                    ("granted", "Granted")
-                } else {
-                    ("revoked", "Revoked")
-                };
-                let items = d[key].as_array().map(Vec::as_slice).unwrap_or_default();
-                if items.is_empty() {
-                    println!("Nothing matched.");
-                }
-                for g in items {
-                    println!(
-                        "{word} {} {}.{}{}",
-                        s(d, "ritual"),
-                        s(g, "reagent"),
-                        s(g, "action"),
-                        paint(Ink::Dim, &cli::output::grant_scope(g))
-                    );
-                }
-                if op.verb == "grant" && items.iter().any(|g| g["hold"].as_str() == Some("always")) {
-                    println!(
-                        "  {}",
-                        paint(
-                            Ink::Dim,
-                            &format!("lower with: summonr allow {} … --hold never (needs presence)", s(d, "ritual"))
-                        )
-                    );
-                }
-                if let Some(open) = d["open_target_steps"].as_array().filter(|a| !a.is_empty()) {
-                    let list: Vec<_> = open.iter().filter_map(Value::as_str).collect();
-                    println!(
-                        "  {}",
-                        paint(
-                            Ink::Gold,
-                            &format!("warning: unwarded write targets (open_target: true) on step(s): {}", list.join(", "))
-                        )
-                    );
-                }
-            })
+    let res = target(op, "a ritual name").and_then(|name| {
+        let mut body = json!({"ritual": name, "scopes": op.scopes, "on": op.on, "into": op.into, "expected_hash": op.expected_hash});
+        if op.verb == "grant" && op.confirm {
+            body["confirm"] = json!(true);
+        }
+        if op.verb == "grant" {
+            if let Some(hold) = op.hold {
+                body["hold"] = json!(hold);
+            }
+            if let Some(open) = op.open_targets {
+                body["open_targets"] = json!(open);
+            }
+        }
+        client.call(&op.verb, body)
+    });
+    finish(res, json_out, |d| {
+        println!("{}", format_grant_or_revoke(&op.verb, d));
+    })
 }
 
 #[cfg(test)]
@@ -348,5 +418,75 @@ mod tests {
         let rev_lines: Vec<&str> = rev_out.lines().collect();
         assert!(rev_lines[0].starts_with("Changes since aaaa1111"), "{rev_out}");
         assert_eq!(rev_lines.last().copied(), Some("Review only — nothing approved yet."), "{rev_out}");
+    }
+
+    #[test]
+    fn r21_0006_grants_cli_sanitizes_terminal_and_never_truncates_missing_grants() {
+        let evil = "bad\x1b[1A\x1b[2K\u{202E}spoof";
+
+        // 1. format_grant_confirm sanitizes ritual, hash, diagnostics, effects, notes, and definition_diff.
+        let confirm_val = json!({
+            "ritual": evil,
+            "hash": evil,
+            "version": 1,
+            "pending": [{"reagent": evil, "action": evil, "on": {}, "into": {}}],
+            "confirmed": [],
+            "next": evil,
+            "effect_diff": [{
+                "from_hash": evil,
+                "previous_diagnostics": [evil],
+                "removed": [],
+                "added": [{"step": evil, "what": evil, "effect": evil, "notes": [evil]}],
+                "definition_diff": [{"kind": "changed", "path": evil, "before": evil, "after": evil}],
+            }],
+        });
+        let confirm_out = format_grant_confirm(&confirm_val, Style::Flag, true);
+        assert!(!confirm_out.contains('\x1b'), "raw ESC leaked in grant_confirm: {confirm_out:?}");
+        assert!(!confirm_out.contains('\u{202E}'), "raw RLO leaked in grant_confirm: {confirm_out:?}");
+
+        // 2. format_grant_list sanitizes ritual, familiars, hash, reagent/action, and scope.
+        let list_val = json!({
+            "grants": [{
+                "ritual": evil,
+                "hash": evil,
+                "suspended": false,
+                "familiars": [evil],
+                "reagent": evil,
+                "action": evil,
+                "on": {"path": evil},
+                "into": {},
+            }]
+        });
+        let list_out = format_grant_list(&list_val);
+        assert!(!list_out.contains('\x1b'), "raw ESC leaked in grant_list: {list_out:?}");
+        assert!(!list_out.contains('\u{202E}'), "raw RLO leaked in grant_list: {list_out:?}");
+
+        // 3. format_grant_check sanitizes all fields AND never truncates missing grants via .zip().
+        let check_val = json!({
+            "ready": false,
+            "rituals": [{
+                "ritual": evil,
+                "version": 1,
+                "missing": ["file.read_text", "file.write_text", "git.commit"],
+                "grant_commands": ["summonr allow r --from file --only read_text"],
+                "depends_on_inputs": [evil],
+            }]
+        });
+        let check_out = format_grant_check(&check_val);
+        assert!(check_out.contains("file.read_text"), "{check_out}");
+        assert!(check_out.contains("file.write_text"), "second missing grant truncated: {check_out}");
+        assert!(check_out.contains("git.commit"), "third missing grant truncated: {check_out}");
+        assert!(!check_out.contains('\u{202E}'), "raw RLO leaked in grant_check: {check_out:?}");
+        assert!(!check_out.contains("\x1b[1A"), "raw CSI cursor-up leaked in grant_check: {check_out:?}");
+
+        // 4. format_grant_or_revoke sanitizes ritual, reagent/action, scope, and open_target_steps.
+        let grant_val = json!({
+            "ritual": evil,
+            "granted": [{"reagent": evil, "action": evil, "hold": "always", "on": {}, "into": {}}],
+            "open_target_steps": [evil],
+        });
+        let grant_out = format_grant_or_revoke("grant", &grant_val);
+        assert!(!grant_out.contains('\u{202E}'), "raw RLO leaked in grant_or_revoke: {grant_out:?}");
+        assert!(!grant_out.contains("\x1b[1A"), "raw CSI cursor-up leaked in grant_or_revoke: {grant_out:?}");
     }
 }

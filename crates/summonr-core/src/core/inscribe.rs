@@ -49,10 +49,13 @@ impl Core {
         let p: requests::Inscribe = decode(p)?;
         let path = PathBuf::from(&p.cwd).join(&p.path);
         self.authorize(&who, &Act::ReadPath { path: &path })?;
-        if path.is_dir() {
-            return self.inscribe_dir(&who, &path, &p);
+        let canon = std::fs::canonicalize(&path)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        self.authorize(&who, &Act::ReadPath { path: &canon })?;
+        if canon.is_dir() {
+            return self.inscribe_dir(&who, &canon, &p);
         }
-        self.inscribe_one(&who, &path, &p)
+        self.inscribe_one(&who, &canon, &p)
     }
 
     pub(super) fn inscribe_one(
@@ -339,6 +342,8 @@ impl Core {
     }
 
     pub(super) fn rituals(&self) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let eff = self.effective_principal(&who)?;
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare("SELECT name, MAX(version), COUNT(*), MAX(created) FROM rituals GROUP BY name ORDER BY name")
@@ -359,6 +364,7 @@ impl Core {
         drop(db);
         Ok(Value::Array(
             list.into_iter()
+                .filter(|(name, _, _, _)| eff.scope.allows_ritual(name))
                 .map(|(name, version, versions, created)| {
                     let def = self.load_ritual(&name, Some(version))?.map(|r| r.2);
                     Ok(json!({
@@ -376,8 +382,17 @@ impl Core {
     }
 
     pub(super) fn ritual_read(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let eff = self.effective_principal(&who)?;
         let p: requests::RitualRead = decode(p)?;
         let name = p.name.as_str();
+        if !eff.scope.allows_ritual(name) {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!("ritual `{name}` is outside your scope"),
+            ));
+        }
         let version = p.version;
         let (v, hash, def) = self
             .load_ritual(name, version)?

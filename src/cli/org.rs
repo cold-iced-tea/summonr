@@ -114,8 +114,10 @@ pub(crate) fn org_command(op: &Op, paths: &Paths, client: &mut rpc::Client) -> i
             let scope = if let Some(tpl) = op.template.as_deref() {
                 scope::template(tpl).map_err(RpcErr::invalid)?
             } else if let Some(sf) = op.scope.as_deref() {
-                let text = std::fs::read_to_string(sf)
-                    .map_err(|e| RpcErr::invalid(format!("cannot read scope file `{sf}`: {e}")))?;
+                let text = super::output::read_regular_file_to_string(
+                    sf,
+                    super::output::MAX_CLI_FILE_BYTES,
+                )?;
                 serde_yaml::from_str::<scope::Scope>(&text)
                     .map_err(|e| RpcErr::invalid(format!("invalid scope file `{sf}`: {e}")))?
             } else {
@@ -137,8 +139,10 @@ pub(crate) fn org_command(op: &Op, paths: &Paths, client: &mut rpc::Client) -> i
             let (org_id, parent_charter) = if parent == "root" {
                 let root_path = paths.config.join("root.pub");
                 let org_id = if root_path.exists() {
-                    let text = std::fs::read_to_string(&root_path)
-                        .map_err(|e| RpcErr::invalid(format!("cannot read root.pub: {e}")))?;
+                    let text = super::output::read_regular_file_to_string(
+                        &root_path.to_string_lossy(),
+                        super::output::MAX_CLI_FILE_BYTES,
+                    )?;
                     keys::PublicKey::parse(&text)
                         .map_err(RpcErr::invalid)?
                         .id()
@@ -194,8 +198,10 @@ pub(crate) fn org_command(op: &Op, paths: &Paths, client: &mut rpc::Client) -> i
         })(),
         (Some("admit"), 2) => (|| -> Result<Value, RpcErr> {
             let file = &p[1];
-            let text = std::fs::read_to_string(file)
-                .map_err(|e| RpcErr::invalid(format!("cannot read charter `{file}`: {e}")))?;
+            let text = super::output::read_regular_file_to_string(
+                file,
+                super::output::MAX_CLI_FILE_BYTES,
+            )?;
             let c: charter::Charter = serde_json::from_str(&text)
                 .or_else(|_| serde_yaml::from_str(&text))
                 .map_err(|e| RpcErr::invalid(format!("invalid charter `{file}`: {e}")))?;

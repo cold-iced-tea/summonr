@@ -27,18 +27,63 @@ pub const SSH_SK_USER_PRESENCE_REQD: u8 = 0x01;
 /// FIDO2 authenticator data flag: user verification (PIN / biometric) verified.
 pub const SSH_SK_USER_VERIFICATION_REQD: u8 = 0x04;
 
+/// Maximum accepted size of `/etc/summonr/presence-policy` on disk (256 KiB).
+pub const MAX_POLICY_BYTES: u64 = 256 * 1024;
+/// Maximum accepted size of an ASCII-armored SSHSIG input (16 KiB).
+pub const MAX_SSHSIG_BYTES: usize = 16 * 1024;
+/// Trusted system paths checked for OpenSSH `ssh-keygen` (never untrusted `PATH`).
+const TRUSTED_SSH_KEYGEN_PATHS: &[&str] = &[
+    "/usr/bin/ssh-keygen",
+    "/bin/ssh-keygen",
+    "/usr/local/bin/ssh-keygen",
+];
+
+/// Resolve `ssh-keygen` from trusted fixed system paths only, verifying it is
+/// a regular executable file owned by root and not group- or world-writable.
+pub fn resolve_ssh_keygen() -> Result<PathBuf, crate::rpc::RpcErr> {
+    use crate::rpc::RpcErr;
+    for candidate in TRUSTED_SSH_KEYGEN_PATHS {
+        let p = Path::new(candidate);
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let mode = meta.mode() & 0o777;
+        if meta.uid() == 0 && (mode & 0o022 == 0) && (mode & 0o111 != 0) {
+            return Ok(p.to_path_buf());
+        }
+    }
+    Err(RpcErr::new(
+        "presence_sign_failed",
+        11,
+        "cannot locate a trusted system `ssh-keygen` binary in /usr/bin, /bin, or /usr/local/bin",
+    ))
+}
+
 /// Sign `payload` with OpenSSH `ssh-keygen -Y sign -n summonr-presence-v1`.
 pub fn sign_with_ssh_keygen(key_path: &Path, payload: &str) -> Result<String, crate::rpc::RpcErr> {
     use crate::rpc::RpcErr;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("ssh-keygen")
+    let key_str = key_path.to_string_lossy();
+    if key_str.is_empty() || key_str.starts_with('-') {
+        return Err(RpcErr::new(
+            "presence_sign_failed",
+            2,
+            "invalid signing key path for `ssh-keygen -Y sign`",
+        ));
+    }
+    let ssh_keygen = resolve_ssh_keygen()?;
+
+    let mut child = Command::new(&ssh_keygen)
         .args([
             "-Y",
             "sign",
             "-f",
-            &key_path.to_string_lossy(),
+            key_str.as_ref(),
             "-n",
             PRESENCE_NAMESPACE,
         ])
@@ -288,12 +333,70 @@ pub enum PolicyLoad {
     Invalid(String),
 }
 
-/// Load and validate the presence policy file, checking ownership and permissions.
+/// Load and validate the presence policy file, checking parent directory,
+/// ownership, permissions, and size via a single non-following file descriptor
+/// (`O_NOFOLLOW | O_NONBLOCK` + `fstat`) to eliminate stat-then-read TOCTOU.
 pub fn load_policy(source: &PolicySource) -> PolicyLoad {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let path = &source.path;
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let pmeta = match std::fs::symlink_metadata(parent) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PolicyLoad::Absent,
+            Err(e) => {
+                return PolicyLoad::Invalid(format!(
+                    "cannot stat presence policy directory `{}`: {e}",
+                    parent.display()
+                ));
+            }
+        };
+        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+            return PolicyLoad::Invalid(format!(
+                "presence policy directory `{}` must be a real directory, not a symlink",
+                parent.display()
+            ));
+        }
+        if source.require_root_owner && pmeta.uid() != 0 {
+            return PolicyLoad::Invalid(format!(
+                "presence policy directory `{}` must be owned by root (uid 0), found uid {}",
+                parent.display(),
+                pmeta.uid()
+            ));
+        }
+        let pmode = pmeta.mode() & 0o777;
+        if pmode & 0o022 != 0 {
+            return PolicyLoad::Invalid(format!(
+                "presence policy directory `{}` must not be group- or world-writable (mode {:04o})",
+                parent.display(),
+                pmode
+            ));
+        }
+    }
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PolicyLoad::Absent,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return PolicyLoad::Invalid(format!(
+                "presence policy `{}` must be a regular file, not a symlink",
+                path.display()
+            ));
+        }
+        Err(e) => {
+            return PolicyLoad::Invalid(format!(
+                "cannot open presence policy `{}`: {e}",
+                path.display()
+            ));
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
         Err(e) => {
             return PolicyLoad::Invalid(format!(
                 "cannot stat presence policy `{}`: {e}",
@@ -301,9 +404,9 @@ pub fn load_policy(source: &PolicySource) -> PolicyLoad {
             ));
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if !meta.file_type().is_file() {
         return PolicyLoad::Invalid(format!(
-            "presence policy `{}` must be a regular file, not a symlink",
+            "presence policy `{}` must be a regular file, not a symlink or special file",
             path.display()
         ));
     }
@@ -322,11 +425,33 @@ pub fn load_policy(source: &PolicySource) -> PolicyLoad {
             mode
         ));
     }
-    let raw = match std::fs::read_to_string(path) {
+    if meta.len() > MAX_POLICY_BYTES {
+        return PolicyLoad::Invalid(format!(
+            "presence policy `{}` exceeds maximum size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_POLICY_BYTES
+        ));
+    }
+    let mut buf = Vec::new();
+    if let Err(e) = file.take(MAX_POLICY_BYTES + 1).read_to_end(&mut buf) {
+        return PolicyLoad::Invalid(format!(
+            "cannot read presence policy `{}`: {e}",
+            path.display()
+        ));
+    }
+    if buf.len() as u64 > MAX_POLICY_BYTES {
+        return PolicyLoad::Invalid(format!(
+            "presence policy `{}` exceeds maximum size ({} bytes)",
+            path.display(),
+            MAX_POLICY_BYTES
+        ));
+    }
+    let raw = match String::from_utf8(buf) {
         Ok(s) => s,
         Err(e) => {
             return PolicyLoad::Invalid(format!(
-                "cannot read presence policy `{}`: {e}",
+                "presence policy `{}` is not valid UTF-8: {e}",
                 path.display()
             ));
         }
@@ -349,24 +474,79 @@ pub fn load_policy(source: &PolicySource) -> PolicyLoad {
     PolicyLoad::Valid(policy)
 }
 
-/// Atomically write `policy` to `path` with mode `0644`.
+/// Atomically write `policy` to `path` with mode `0644` using an exclusive,
+/// non-following temp file (`O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK`)
+/// and `sync_all()` before rename.
 pub fn write_policy_atomic(path: &Path, policy: &PresencePolicy) -> Result<(), String> {
+    use rand_core::RngCore;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
     policy.validate()?;
     let parent = path
         .parent()
         .ok_or_else(|| format!("policy path `{}` has no parent directory", path.display()))?;
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
+    if !parent.as_os_str().is_empty() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "policy parent `{}` must be a real directory, not a symlink",
+                        parent.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
+            }
+            Err(e) => return Err(format!("cannot stat `{}`: {e}", parent.display())),
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlink policy path `{}`",
+                path.display()
+            ));
+        }
+    }
     let bytes = serde_json::to_string_pretty(policy)
         .map_err(|e| format!("cannot serialize presence policy: {e}"))?;
+    let payload = format!("{bytes}\n");
+    if payload.len() as u64 > MAX_POLICY_BYTES {
+        return Err(format!(
+            "serialized presence policy exceeds maximum size ({} > {} bytes)",
+            payload.len(),
+            MAX_POLICY_BYTES
+        ));
+    }
+
+    let mut rand_bytes = [0u8; 16];
+    rand_core::OsRng.fill_bytes(&mut rand_bytes);
     let tmp = parent.join(format!(
-        ".presence-policy.tmp.{}",
-        std::process::id()
+        ".presence-policy.tmp.{}.{}",
+        std::process::id(),
+        crate::util::hex(&rand_bytes)
     ));
-    std::fs::write(&tmp, format!("{bytes}\n"))
-        .map_err(|e| format!("cannot write `{}`: {e}", tmp.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
-        .map_err(|e| format!("cannot chmod `{}`: {e}", tmp.display()))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&tmp)
+        .map_err(|e| format!("cannot create `{}`: {e}", tmp.display()))?;
+    // Ensure mode is 0o644 even under restrictive umasks, without loosening group/other write.
+    if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o644)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot chmod `{}`: {e}", tmp.display()));
+    }
+    if let Err(e) = file.write_all(payload.as_bytes()).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write `{}`: {e}", tmp.display()));
+    }
+    drop(file);
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("cannot install `{}`: {e}", path.display())
@@ -396,26 +576,47 @@ pub struct VerifiedPresence {
 
 /// Parse an ASCII-armored OpenSSH SSHSIG (`-----BEGIN SSH SIGNATURE-----`).
 pub fn parse_sshsig(armored: &str) -> Result<ParsedSshSig, String> {
+    if armored.len() > MAX_SSHSIG_BYTES {
+        return Err(format!(
+            "SSHSIG input exceeds maximum size ({} > {} bytes)",
+            armored.len(),
+            MAX_SSHSIG_BYTES
+        ));
+    }
     let mut in_body = false;
     let mut b64 = String::new();
     let mut found_end = false;
     for line in armored.lines() {
         let trimmed = line.trim();
-        if trimmed == "-----BEGIN SSH SIGNATURE-----" {
-            in_body = true;
+        if !in_body && !found_end {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "-----BEGIN SSH SIGNATURE-----" {
+                in_body = true;
+                continue;
+            }
+            return Err("invalid SSHSIG armor: unexpected text before BEGIN SSH SIGNATURE".into());
+        }
+        if found_end {
+            if !trimmed.is_empty() {
+                return Err("invalid SSHSIG armor: unexpected text after END SSH SIGNATURE".into());
+            }
             continue;
         }
-        if trimmed == "-----END SSH SIGNATURE-----" {
-            if in_body {
-                found_end = true;
-            }
-            break;
+        if trimmed == "-----BEGIN SSH SIGNATURE-----" {
+            return Err("invalid SSHSIG armor: duplicate BEGIN SSH SIGNATURE marker".into());
         }
-        if in_body && !trimmed.is_empty() {
+        if trimmed == "-----END SSH SIGNATURE-----" {
+            in_body = false;
+            found_end = true;
+            continue;
+        }
+        if !trimmed.is_empty() {
             b64.push_str(trimmed);
         }
     }
-    if !in_body || !found_end {
+    if in_body || !found_end {
         return Err("invalid SSHSIG armor: missing BEGIN/END SSH SIGNATURE markers".into());
     }
     let raw = B64
@@ -434,6 +635,12 @@ pub fn parse_sshsig(armored: &str) -> Result<ParsedSshSig, String> {
     let public_key = SkEd25519PublicKey::parse_blob(pk_blob)?;
     let namespace = read_ssh_str(&mut cur, "SSHSIG namespace")?.to_string();
     let reserved = read_ssh_bytes(&mut cur, "SSHSIG reserved")?.to_vec();
+    if !reserved.is_empty() {
+        return Err(format!(
+            "unsupported non-empty SSHSIG reserved field ({} bytes)",
+            reserved.len()
+        ));
+    }
     let hash_algorithm = read_ssh_str(&mut cur, "SSHSIG hash_algorithm")?.to_string();
     if !matches!(hash_algorithm.as_str(), "sha512" | "sha256") {
         return Err(format!(
@@ -517,6 +724,9 @@ pub fn verify_with_key(
     key: &EnrolledKey,
 ) -> Result<VerifiedPresence, String> {
     let parsed = parse_sshsig(armored)?;
+    if !parsed.reserved.is_empty() {
+        return Err("SSHSIG reserved field must be empty".into());
+    }
     if parsed.namespace != expected_namespace {
         return Err(format!(
             "wrong SSHSIG namespace `{}`; expected `{expected_namespace}`",
@@ -904,5 +1114,90 @@ mod tests {
             PolicyLoad::Invalid(msg) => assert!(msg.contains("symlink"), "{msg}"),
             other => panic!("expected Invalid(symlink), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bb_r17_0001_presence_hardening() {
+        // 1. Oversized SSHSIG rejected before decode.
+        let huge = format!(
+            "-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----\n",
+            "A".repeat(MAX_SSHSIG_BYTES + 128)
+        );
+        assert!(parse_sshsig(&huge).unwrap_err().contains("maximum size"));
+
+        // 2. Leading or trailing unauthenticated prose rejected.
+        let key = TestSkKey::from_seed([11u8; 32], "ssh:summonr");
+        let valid = key.sign(PRESENCE_NAMESPACE, b"msg", SSH_SK_USER_PRESENCE_REQD, 1);
+        let with_lead = format!("unauthenticated header\n{valid}");
+        assert!(parse_sshsig(&with_lead)
+            .unwrap_err()
+            .contains("before BEGIN"));
+        let with_trail = format!("{valid}\nunauthenticated trailer\n");
+        assert!(parse_sshsig(&with_trail)
+            .unwrap_err()
+            .contains("after END"));
+
+        // 3. Non-empty reserved field rejected in parse_sshsig and verify_with_key.
+        let msg = b"msg";
+        let blob_to_sign = sshsig_blob_to_sign(PRESENCE_NAMESPACE, b"nonempty", "sha512", msg).unwrap();
+        let sk_payload = sk_signed_payload(
+            &key.pubkey.application,
+            SSH_SK_USER_PRESENCE_REQD,
+            1,
+            &blob_to_sign,
+        );
+        let raw_sig = ed25519_dalek::Signer::sign(&key.signing_key, &sk_payload).to_bytes();
+        let mut sig_blob = Vec::new();
+        write_ssh_bytes(&mut sig_blob, SK_ED25519_TYPE.as_bytes());
+        write_ssh_bytes(&mut sig_blob, &raw_sig);
+        sig_blob.push(SSH_SK_USER_PRESENCE_REQD);
+        write_u32(&mut sig_blob, 1);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"SSHSIG");
+        write_u32(&mut frame, 1);
+        write_ssh_bytes(&mut frame, &key.pubkey.raw_blob);
+        write_ssh_bytes(&mut frame, PRESENCE_NAMESPACE.as_bytes());
+        write_ssh_bytes(&mut frame, b"nonempty");
+        write_ssh_bytes(&mut frame, b"sha512");
+        write_ssh_bytes(&mut frame, &sig_blob);
+        let armored_reserved = format!(
+            "-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----\n",
+            B64.encode(&frame)
+        );
+        assert!(parse_sshsig(&armored_reserved)
+            .unwrap_err()
+            .contains("reserved"));
+        assert!(verify_with_key(
+            &armored_reserved,
+            msg,
+            PRESENCE_NAMESPACE,
+            &key.enrolled(false, true),
+        )
+        .is_err());
+
+        // 4. write_policy_atomic refuses symlink destination and symlink parent; load_policy rejects oversized file.
+        let dir = crate::store::test_support::TempDir::new("summonr-bb-r17-0001");
+        let policy = PresencePolicy {
+            version: 1,
+            core_ids: vec!["core-1".into()],
+            keys: vec![key.enrolled(false, true)],
+        };
+        let real_file = dir.join("real");
+        let link_dest = dir.join("link-dest");
+        std::os::unix::fs::symlink(&real_file, &link_dest).unwrap();
+        assert!(write_policy_atomic(&link_dest, &policy)
+            .unwrap_err()
+            .contains("symlink"));
+
+        let oversized = dir.join("oversized-policy");
+        std::fs::write(&oversized, vec![b' '; (MAX_POLICY_BYTES + 16) as usize]).unwrap();
+        std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o644)).unwrap();
+        match load_policy(&PolicySource::for_test(oversized, false)) {
+            PolicyLoad::Invalid(msg) => assert!(msg.contains("maximum size"), "{msg}"),
+            other => panic!("expected Invalid(maximum size), got {other:?}"),
+        }
+
+        // 5. sign_with_ssh_keygen rejects option-like key paths.
+        assert!(sign_with_ssh_keygen(Path::new("-oProxyCommand=evil"), "payload").is_err());
     }
 }

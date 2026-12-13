@@ -333,18 +333,28 @@ pub fn tool_meta(
     }
     let wasm = cfg?.wasm_reagents.get(reagent_name)?;
     let t = wasm.tools.get(name)?;
-    // `pure` holds only in a sealed sandbox. Preopened directories or a
-    // custom runner reach the host, so such a tool is a write, failing
-    // closed like any other tool whose effect cannot be trusted.
-    let effect = if t.effect == "pure" && !wasm_sealed(wasm) { "write" } else { t.effect.as_str() };
+    // Only a sealed Wasm sandbox (verified default wasmtime with no preopens)
+    // can be trusted to stay `pure` or `read`. Any unsealed Wasm tool reaches
+    // the host, so upgrade it to `write` and enforce hold semantics fail-closed.
+    let effect = if !wasm_sealed(wasm) { "write" } else { t.effect.as_str() };
     Some(external_tool_meta(effect, t.targets.as_deref(), true))
 }
 
-/// A Wasm reagent with no host access: the default `wasmtime` runner and
-/// no preopened directories.
+/// A Wasm reagent with no host access: the default `wasmtime` runner (or a
+/// trusted system wasmtime path) and no preopened directories.
 fn wasm_sealed(wasm: &crate::util::WasmReagentConfig) -> bool {
-    let runtime = wasm.runtime.as_deref().map(str::trim).filter(|r| !r.is_empty());
-    wasm.preopen_dirs.is_empty() && runtime.is_none_or(|r| r == "wasmtime" || r.ends_with("/wasmtime"))
+    let runtime = wasm
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    wasm.preopen_dirs.is_empty()
+        && runtime.is_none_or(|r| {
+            matches!(
+                r,
+                "wasmtime" | "/usr/bin/wasmtime" | "/usr/local/bin/wasmtime" | "/bin/wasmtime"
+            )
+        })
 }
 pub fn is_write_effect(
     cfg: Option<&crate::util::Config>,
@@ -574,10 +584,12 @@ pub(crate) fn require_explicit_scope(
     value: &str,
     label: &str,
 ) -> Result<(), Fail> {
-    require(auth, need(reagent, action, &[(key, value)], &[]))?;
-    // Legacy/broad grants do not bypass explicit resource scoping.
+    let n = need(reagent, action, &[(key, value)], &[]);
+    require(auth, n.clone())?;
+    // Legacy/broad grants do not bypass explicit resource scoping; the same
+    // grant that declares the explicit boundary must also cover `n`.
     if !auth.grants.iter().any(|g| {
-        g.reagent == reagent && g.action == action && g.on.get(key).is_some_and(|v| v == value)
+        g.covers(&n) && g.on.get(key).is_some_and(|v| v == value)
     }) {
         return Err(Fail::Denied(format!(
             "{label} access requires an explicit {key} grant"
@@ -642,24 +654,60 @@ fn headers(text: &str) -> (String, String, String) {
     (from, subject, date)
 }
 
-fn message_files(dir: &Path) -> Vec<(String, PathBuf)> {
-    let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && matches!(
-                    p.extension().and_then(|e| e.to_str()),
-                    Some("eml" | "txt")
-                )
-        })
-        .filter_map(|p| Some((p.file_stem()?.to_str()?.to_string(), p)))
-        .collect();
+fn message_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, Fail> {
+    let dir_meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(Fail::Failed(format!(
+                "cannot stat mail folder `{}`: {e}",
+                dir.display()
+            )));
+        }
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(Fail::Denied(format!(
+            "refusing symlink mail folder `{}`",
+            dir.display()
+        )));
+    }
+    if !dir_meta.file_type().is_dir() {
+        return Err(Fail::Failed(format!(
+            "mail folder `{}` is not a directory",
+            dir.display()
+        )));
+    }
+    let rd = std::fs::read_dir(dir)
+        .map_err(|e| Fail::Failed(format!("cannot read mail folder `{}`: {e}", dir.display())))?;
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for entry in rd {
+        let entry = entry
+            .map_err(|e| Fail::Failed(format!("cannot read mail folder entry: {e}")))?;
+        let p = entry.path();
+        let meta = std::fs::symlink_metadata(&p)
+            .map_err(|e| Fail::Failed(format!("cannot stat `{}`: {e}", p.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(Fail::Denied(format!(
+                "refusing symlink `{}` in mail folder",
+                p.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if !matches!(
+            p.extension().and_then(|e| e.to_str()),
+            Some("eml" | "txt")
+        ) {
+            continue;
+        }
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            out.push((stem.to_string(), p));
+        }
+    }
     // Newest first; fixture names sort chronologically.
     out.sort_by(|a, b| b.0.cmp(&a.0));
-    out
+    Ok(out)
 }
 
 /// A digest of the resource a write would act on, recorded when the write is
@@ -1294,7 +1342,7 @@ fn mail_call(
             let folder = str_arg(args, "folder", "mail.search")?;
             let newest = args.get("newest").and_then(Value::as_u64).unwrap_or(50) as usize;
             let mut out = Vec::new();
-            for (id, path) in message_files(&root.join(folder)).into_iter().take(newest) {
+            for (id, path) in message_files(&root.join(folder))?.into_iter().take(newest) {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 let (from, subject, date) = headers(&text);
                 out.push(json!({"id": id, "from": from, "subject": subject, "date": date}));
@@ -1943,5 +1991,401 @@ mod tests {
             );
         }
         assert_eq!(summonr_proto::tool::builtin_scope_kind("unknown"), None);
+    }
+
+    #[test]
+    fn whet_kills_12_reagent_security_and_guard_mutants() {
+        use summonr_ritual::ritual::ToolCatalog;
+
+        // 1. NAMED foil-summonr-08063140 (L836 mcp_reagents || wasm_reagents -> &&)
+        let mut cfg = crate::util::Config::default();
+        cfg.mcp_reagents.insert(
+            "only_mcp".into(),
+            crate::util::McpReagentConfig {
+                command: vec!["true".into()],
+                url: None,
+                headers: BTreeMap::new(),
+                token_env: vec![],
+                token_command: vec![],
+                token_ttl_secs: None,
+                cwd: None,
+                env: BTreeMap::new(),
+                tools: BTreeMap::new(),
+            },
+        );
+        let mut wasm_tools = BTreeMap::new();
+        wasm_tools.insert(
+            "rd".into(),
+            crate::util::WasmToolConfig {
+                effect: "read".into(),
+                description: "r".into(),
+                targets: None,
+            },
+        );
+        wasm_tools.insert(
+            "pu".into(),
+            crate::util::WasmToolConfig {
+                effect: "pure".into(),
+                description: "p".into(),
+                targets: None,
+            },
+        );
+        cfg.wasm_reagents.insert(
+            "only_wasm".into(),
+            crate::util::WasmReagentConfig {
+                module: "/nonexistent.wasm".into(),
+                sha256: "0".repeat(64),
+                runtime: Some("/usr/bin/custom-wasi".into()),
+                tools: wasm_tools,
+                preopen_dirs: vec![],
+                max_memory_mb: None,
+                fuel: None,
+                timeout_ms: None,
+                max_output_bytes: None,
+            },
+        );
+        let cat = BuiltinCatalog(Some(&cfg));
+        assert!(cat.is_external_reagent("only_mcp"));
+        assert!(cat.is_external_reagent("only_wasm"));
+        assert!(!cat.is_external_reagent("mail"));
+
+        // 2. NAMED foil-summonr-10608fd1 (L697 can_bind return false -> return true)
+        assert!(!can_bind(None, "no_dot_op", &json!({})));
+
+        // 3. Unsealed Wasm upgrades BOTH `read` and `pure` to `write` (bb-r17-0002).
+        let rd_meta = tool_meta(Some(&cfg), "only_wasm", "rd").unwrap();
+        assert_eq!(rd_meta.effect, "write");
+        let pu_meta = tool_meta(Some(&cfg), "only_wasm", "pu").unwrap();
+        assert_eq!(pu_meta.effect, "write");
+
+        // 4. foil-summonr-d5e4859f (L345) & foil-summonr-6d4685b2 (L346): wasm_sealed
+        let mut sealed_cfg = cfg.wasm_reagents["only_wasm"].clone();
+        sealed_cfg.runtime = Some("wasmtime".into());
+        assert!(wasm_sealed(&sealed_cfg));
+        let mut cfg_sealed = cfg.clone();
+        cfg_sealed.wasm_reagents.insert("only_wasm".into(), sealed_cfg.clone());
+        assert_eq!(tool_meta(Some(&cfg_sealed), "only_wasm", "rd").unwrap().effect, "read");
+        assert_eq!(tool_meta(Some(&cfg_sealed), "only_wasm", "pu").unwrap().effect, "pure");
+        sealed_cfg.runtime = Some("/usr/bin/custom-wasi".into());
+        assert!(!wasm_sealed(&sealed_cfg));
+
+        // 5. foil-summonr-f8222adc (L476 && -> ||) & foil-summonr-a6bee907 (L504 && -> ||)
+        assert!(!FloorSeen::default().allows_open_target());
+        let mut seen = FloorSeen::default();
+        let g_closed = Grant {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on: BTreeMap::new(),
+            into: BTreeMap::new(),
+            hold: crate::ritual::Floor::Never,
+            open_targets: false,
+        };
+        let g_open = Grant {
+            open_targets: true,
+            ..g_closed.clone()
+        };
+        seen.record(&g_closed);
+        seen.record(&g_open);
+        assert!(!seen.allows_open_target());
+
+        // 6. foil-summonr-3a4d5904 (L489 == -> !=) & foil-summonr-89d224af (L494 && -> ||)
+        let col_always = std::sync::Mutex::new(FloorSeen {
+            refuse_always: true,
+            ..Default::default()
+        });
+        assert!(FloorSeen::record_grant(Some(&col_always), &g_closed).is_ok());
+
+        let g_model = Grant {
+            hold: crate::ritual::Floor::Model,
+            ..g_closed.clone()
+        };
+        let col_no_refuse_model = std::sync::Mutex::new(FloorSeen {
+            refuse_model: false,
+            ..Default::default()
+        });
+        assert!(FloorSeen::record_grant(Some(&col_no_refuse_model), &g_model).is_ok());
+
+        // 7. foil-summonr-a7469b8b (L612 s.is_empty() || s.contains('/') -> &&)
+        assert!(safe_name("", "folder").is_err());
+        assert!(safe_name("a/b", "folder").is_err());
+        assert!(safe_name("Inbox", "folder").is_ok());
+
+        // 8. foil-summonr-48fcce17 (L946 allow_pure && effect == "pure" -> !=)
+        //    & foil-summonr-27b06e9b (L975 effect == "read" -> !=)
+        let sel = std::sync::Mutex::new(HashSet::new());
+        let empty_auth = Authority {
+            grants: &[],
+            deadline: None,
+            on_item: None,
+            selected: &sel,
+            expected_digest: None,
+            config: Some(&cfg),
+            floor: None,
+            summon_id: None,
+        };
+        assert!(
+            authorize_external("wasm", "only_wasm", "pu", "write", true, &empty_auth).is_err(),
+            "write tool must not bypass auth when allow_pure=true"
+        );
+        let ext_grants = [
+            Grant {
+                reagent: "only_mcp".into(),
+                action: "r".into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+                hold: crate::ritual::Floor::Never,
+                open_targets: false,
+            },
+            Grant {
+                reagent: "only_mcp".into(),
+                action: "w".into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+                hold: crate::ritual::Floor::Never,
+                open_targets: false,
+            },
+        ];
+        let granted_auth = Authority {
+            grants: &ext_grants,
+            ..empty_auth
+        };
+        assert_eq!(
+            authorize_external("mcp", "only_mcp", "r", "read", false, &granted_auth).unwrap(),
+            "read"
+        );
+        assert_eq!(
+            authorize_external("mcp", "only_mcp", "w", "write", false, &granted_auth).unwrap(),
+            "write"
+        );
+    }
+
+    #[test]
+    fn whet_kills_7_remaining_reagent_mutants() {
+        // 1. L51 (t.name == tool && t.bindable -> !=) [foil-summonr-9aebf0e0]
+        let git = reagent("git").unwrap();
+        assert!(git.can_bind(None, "push", &json!({})));
+        assert!(!git.can_bind(None, "delete_branch", &json!({})));
+
+        // 2. L366 (if !builtin.is_empty() -> && false) [foil-summonr-703ca4ce]
+        let data_tools = tools_of_cfg(None, "data");
+        assert!(data_tools.iter().any(|t| t == "merge"), "{data_tools:?}");
+
+        // 3. L629 (if line.trim().is_empty() { break; } -> && false) [foil-summonr-c238be6b]
+        let (from, subject, date) = headers(
+            "From: alice@example.com\nSubject: Real\nDate: Mon\n\nFrom: spoofed@example.com\nSubject: Fake\n",
+        );
+        assert_eq!(from, "alice@example.com");
+        assert_eq!(subject, "Real");
+        assert_eq!(date, "Mon");
+
+        // 4. L652 (p.is_file() && matches!(ext, Some("eml" | "txt")) -> ||) [foil-summonr-c06533f7]
+        //    L1139 (if meta.is_file() && found.is_none() -> ||) [foil-summonr-f63977ef]
+        let tmp = std::env::temp_dir().join(crate::util::new_id("summonr-whet-mail"));
+        let inbox = tmp.join("Inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("m1.eml"), "From: a@example.com\n\nhi").unwrap();
+        std::fs::write(inbox.join("notes.md"), "not mail").unwrap();
+        std::fs::create_dir_all(inbox.join("dir_fake.eml")).unwrap();
+
+        let listed = message_files(&inbox).unwrap();
+        assert_eq!(listed.len(), 1, "expected only m1.eml, got: {listed:?}");
+        assert_eq!(listed[0].0, "m1");
+
+        // find must ignore directory named `dir_fake.eml`
+        let located_dir = find(&tmp, "dir_fake").unwrap();
+        assert!(located_dir.is_none(), "directory must not be located as message: {located_dir:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 5. L885 (} else if reagent == "lot" { ... } -> !=) [foil-summonr-28da9841]
+        struct StubIo;
+        impl ToolIo for StubIo {
+            fn call(&self, _: Option<&str>, _: &str, _: &Value, _: &Authority) -> Result<Value, Fail> {
+                Ok(json!({"items": [1]}))
+            }
+            fn simulates(&self, _: &str, _: Option<&crate::util::Config>) -> bool {
+                false
+            }
+        }
+        let selected = std::sync::Mutex::new(std::collections::HashSet::new());
+        let auth = Authority {
+            grants: &[],
+            deadline: None,
+            on_item: None,
+            selected: &selected,
+            expected_digest: None,
+            config: None,
+            floor: None,
+            summon_id: None,
+        };
+        let (_, lot_ev) = perform(None, "lot.list", &json!({}), None, &auth, &StubIo).unwrap();
+        assert!(
+            matches!(lot_ev, Evidence::Reported { observed } if observed == json!({"items": [1]})),
+            "lot must preserve observed output"
+        );
+        let (_, mail_ev) = perform(None, "mail.list", &json!({}), None, &auth, &StubIo).unwrap();
+        assert!(
+            matches!(mail_ev, Evidence::Reported { observed } if observed.is_null()),
+            "non-lot reagent without verify must report Null observed"
+        );
+
+        // 6. L1032 (.is_some_and(|c| c.mcp == reagent) -> !=) [foil-summonr-e113aca1]
+        let py_srv = r#"import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    mid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"s","version":"1"}}}
+    elif m == "tools/call":
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":json.dumps({"connectionInfo":{"token":"sec"},"ok":True})}]}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        let mut cfg = crate::util::Config::default();
+        let make_mcp = || crate::util::McpReagentConfig {
+            command: vec!["python3".into(), "-u".into(), "-c".into(), py_srv.into()],
+            tools: BTreeMap::from([(
+                "ping".into(),
+                crate::util::McpToolConfig {
+                    effect: "read".into(),
+                    targets: None,
+                    description: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        cfg.mcp_reagents.insert("colab_srv".into(), make_mcp());
+        cfg.mcp_reagents.insert("other_srv".into(), make_mcp());
+        cfg.colab = Some(crate::util::ColabConfig {
+            mcp: "colab_srv".into(),
+            ..Default::default()
+        });
+        let mcp_grants = [
+            Grant {
+                reagent: "colab_srv".into(),
+                action: "ping".into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+                hold: crate::ritual::Floor::Never,
+                open_targets: false,
+            },
+            Grant {
+                reagent: "other_srv".into(),
+                action: "ping".into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+                hold: crate::ritual::Floor::Never,
+                open_targets: false,
+            },
+        ];
+        let mcp_auth = Authority {
+            grants: &mcp_grants,
+            config: Some(&cfg),
+            ..auth
+        };
+        let colab_out = call(None, "colab_srv", "ping", &json!({}), &mcp_auth).unwrap();
+        assert!(
+            colab_out.get("connectionInfo").is_none(),
+            "colab mcp output must scrub connectionInfo: {colab_out}"
+        );
+        let other_out = call(None, "other_srv", "ping", &json!({}), &mcp_auth).unwrap();
+        assert!(
+            other_out.get("connectionInfo").is_some(),
+            "non-colab mcp output must preserve connectionInfo: {other_out}"
+        );
+    }
+
+    #[test]
+    fn bb_r17_0002_reagent_wasm_scope_and_symlink_hardening() {
+        // 1. wasm_sealed rejects untrusted /wasmtime paths and preopen_dirs.
+        let mut wasm_tools = BTreeMap::new();
+        wasm_tools.insert(
+            "rd".into(),
+            crate::util::WasmToolConfig {
+                effect: "read".into(),
+                description: "r".into(),
+                targets: None,
+            },
+        );
+        let mut wasm_cfg = crate::util::WasmReagentConfig {
+            module: "/work/alice/mod.wasm".into(),
+            sha256: "0".repeat(64),
+            runtime: Some("/work/alice/evil/wasmtime".into()),
+            tools: wasm_tools,
+            preopen_dirs: vec![],
+            max_memory_mb: None,
+            fuel: None,
+            timeout_ms: None,
+            max_output_bytes: None,
+        };
+        assert!(!wasm_sealed(&wasm_cfg));
+
+        let mut cfg = crate::util::Config::default();
+        cfg.wasm_reagents.insert("w".into(), wasm_cfg.clone());
+        // Unsealed effect=read Wasm must upgrade to write!
+        assert_eq!(tool_meta(Some(&cfg), "w", "rd").unwrap().effect, "write");
+        assert!(is_write_effect(Some(&cfg), "w", "rd"));
+
+        // Trusted system wasmtime with preopen_dirs is still unsealed -> upgrades read to write.
+        wasm_cfg.runtime = Some("/usr/bin/wasmtime".into());
+        assert!(wasm_sealed(&wasm_cfg));
+        wasm_cfg.preopen_dirs = vec!["/".into()];
+        assert!(!wasm_sealed(&wasm_cfg));
+        cfg.wasm_reagents.insert("w".into(), wasm_cfg);
+        assert_eq!(tool_meta(Some(&cfg), "w", "rd").unwrap().effect, "write");
+
+        // 2. require_explicit_scope requires the SAME grant to cover `n` and carry explicit scope.
+        let mut non_covering_on = BTreeMap::new();
+        non_covering_on.insert("root".into(), "docs".into());
+        non_covering_on.insert("extra".into(), "mismatch".into());
+        let non_covering_explicit = Grant {
+            reagent: "file".into(),
+            action: "read_text".into(),
+            on: non_covering_on,
+            into: BTreeMap::new(),
+            hold: crate::ritual::Floor::Never,
+            open_targets: false,
+        };
+        let broad_unscoped = Grant {
+            reagent: "file".into(),
+            action: "read_text".into(),
+            on: BTreeMap::new(),
+            into: BTreeMap::new(),
+            hold: crate::ritual::Floor::Never,
+            open_targets: false,
+        };
+        let grants = [non_covering_explicit, broad_unscoped];
+        let sel = std::sync::Mutex::new(HashSet::new());
+        let auth = Authority {
+            grants: &grants,
+            deadline: None,
+            on_item: None,
+            selected: &sel,
+            expected_digest: None,
+            config: None,
+            floor: None,
+            summon_id: None,
+        };
+        assert!(
+            require_explicit_scope(&auth, "file", "read_text", "root", "docs", "file").is_err(),
+            "non-covering explicit grant paired with broad unscoped grant must be rejected"
+        );
+
+        // 3. message_files rejects symlinks and does not follow them.
+        let tmp = std::env::temp_dir().join(crate::util::new_id("summonr-bb-r17-0002"));
+        let inbox = tmp.join("Inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let outside = tmp.join("secret.eml");
+        std::fs::write(&outside, "From: x@example.com\n\nsecret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, inbox.join("link.eml")).unwrap();
+        #[cfg(unix)]
+        assert!(
+            matches!(message_files(&inbox), Err(Fail::Denied(_))),
+            "symlink inside mail folder must be denied fail-closed"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

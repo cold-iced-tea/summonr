@@ -248,13 +248,13 @@ pub fn pattern_meet(a: &str, b: &str) -> Option<String> {
 }
 
 fn valid_path_entry(p: &str) -> bool {
-    if p.is_empty() {
+    if p.is_empty() || p.trim().is_empty() {
         return false;
     }
     if p == "*" {
         return true;
     }
-    if p.contains('*') {
+    if p.contains('*') || p.contains('\\') {
         return false;
     }
     !p.split('/').any(|seg| seg == "..")
@@ -268,18 +268,20 @@ pub fn normalize_path_pattern(p: &str) -> Option<String> {
     if p == "*" {
         return Some("*".to_string());
     }
-    if !p.starts_with('/') {
-        let trimmed = p.trim_end_matches('/');
-        return (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
     let parts: Vec<&str> = p
         .split('/')
         .filter(|seg| !seg.is_empty() && *seg != ".")
         .collect();
-    if parts.is_empty() {
-        Some("/".to_string())
+    if p.starts_with('/') {
+        if parts.is_empty() {
+            Some("/".to_string())
+        } else {
+            Some(format!("/{}", parts.join("/")))
+        }
+    } else if parts.is_empty() {
+        None
     } else {
-        Some(format!("/{}", parts.join("/")))
+        Some(parts.join("/"))
     }
 }
 
@@ -1208,5 +1210,27 @@ mod tests {
     fn unknown_template_is_an_error() {
         let err = template("superhero").unwrap_err();
         assert!(err.contains("superhero"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn relative_path_patterns_normalize_dot_and_double_slash() {
+        assert_eq!(normalize_path_pattern("./src/lib.rs").as_deref(), Some("src/lib.rs"));
+        assert_eq!(normalize_path_pattern("src//sub/./a.rs").as_deref(), Some("src/sub/a.rs"));
+        assert_eq!(normalize_path_pattern("."), None);
+        assert_eq!(normalize_path_pattern("./"), None);
+        assert!(path_pattern_covers("src", "./src/lib.rs"));
+        assert!(path_pattern_covers("./src", "src/lib.rs"));
+        assert!(path_pattern_covers("src//sub", "src/sub/a.rs"));
+        assert_eq!(path_pattern_meet("./src", "src//sub/a.rs").as_deref(), Some("src/sub/a.rs"));
+    }
+
+    #[test]
+    fn path_pattern_rejects_backslashes_and_whitespace_only() {
+        assert_eq!(normalize_path_pattern("   "), None);
+        assert_eq!(normalize_path_pattern("\t\n"), None);
+        assert_eq!(normalize_path_pattern("src/..\\..\\etc\\passwd"), None);
+        assert_eq!(normalize_path_pattern("/allowed/sub\\..\\..\\etc"), None);
+        assert!(!path_pattern_covers("/allowed", "/allowed/sub\\..\\..\\etc"));
+        assert!(!path_pattern_covers("/allowed", "   "));
     }
 }

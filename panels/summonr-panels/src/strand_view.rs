@@ -37,10 +37,67 @@ pub struct StrandView {
     pub selected: Option<StrandTarget>,
     pub camera: Camera,
     pub scene: Rc<StrandScene>,
+    generation: u64,
     drag: Option<Drag>,
     started_at: Instant,
     scan_started_at: Option<Instant>,
     focus: FocusHandle,
+}
+
+struct FetchPin<'a> {
+    demo: bool,
+    generation: u64,
+    run_id: Option<&'a str>,
+}
+
+/// Apply an asynchronously fetched strand only when the view is still live
+/// (not in demo mode), on the same generation, and pinned to `fetched_id`.
+fn apply_polled_strand_state(
+    pin: FetchPin<'_>,
+    fetched_id: &str,
+    expected_gen: u64,
+    next: Strand,
+    strand: &mut Strand,
+    selected: &mut Option<StrandTarget>,
+) -> bool {
+    if pin.demo || pin.generation != expected_gen || pin.run_id != Some(fetched_id) {
+        return false;
+    }
+    *strand = next;
+    if selected.is_none() {
+        *selected = strand.beads.first().map(|b| StrandTarget::Bead(b.id));
+    }
+    true
+}
+
+/// Apply an asynchronously fetched baseline comparison only when the view is
+/// still live (not in demo mode), on the same generation, and still displaying
+/// `expected_run_id` / `expected_ritual`.
+fn apply_compare_baseline_state(
+    pin: FetchPin<'_>,
+    expected_ritual: &str,
+    expected_gen: u64,
+    found: Option<Strand>,
+    strand: &mut Strand,
+    compare: &mut Option<(Strand, StrandDiff)>,
+) -> bool {
+    if pin.demo
+        || pin.generation != expected_gen
+        || pin.run_id != Some(strand.run_id.as_str())
+        || strand.ritual != expected_ritual
+    {
+        return false;
+    }
+    if let Some(base) = found {
+        let diff = diff_strands(strand, &base);
+        *compare = Some((base, diff));
+    } else {
+        strand.notice = Some(format!(
+            "no other `{}` run found to compare against",
+            strand.ritual
+        ));
+    }
+    true
 }
 
 impl StrandView {
@@ -73,6 +130,7 @@ impl StrandView {
             selected,
             camera: Camera::default(),
             scene: Rc::new(StrandScene::default()),
+            generation: 0,
             drag: None,
             started_at: Instant::now(),
             scan_started_at: None,
@@ -89,26 +147,35 @@ impl StrandView {
 
     fn start_poller(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
-            let (is_demo, target_id) = match this.update(cx, |v, _| (v.demo, v.run_id.clone())) {
-                Ok(pair) => pair,
-                Err(_) => break,
-            };
+            let (is_demo, target_id, gen) =
+                match this.update(cx, |v, _| (v.demo, v.run_id.clone(), v.generation)) {
+                    Ok(triple) => triple,
+                    Err(_) => break,
+                };
             if is_demo {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 continue;
             }
             let bin = summonr_bin();
             if let Some(id) = target_id {
+                let fetched_id = id.clone();
                 let next = cx
                     .background_executor()
                     .spawn(async move { fetch_strand(&bin, &id) })
                     .await;
                 let ok = this.update(cx, |v, cx| {
-                    if !v.demo {
-                        v.strand = next;
-                        if v.selected.is_none() {
-                            v.selected = v.strand.beads.first().map(|b| StrandTarget::Bead(b.id));
-                        }
+                    if apply_polled_strand_state(
+                        FetchPin {
+                            demo: v.demo,
+                            generation: v.generation,
+                            run_id: v.run_id.as_deref(),
+                        },
+                        &fetched_id,
+                        gen,
+                        next,
+                        &mut v.strand,
+                        &mut v.selected,
+                    ) {
                         cx.notify();
                     }
                 });
@@ -121,7 +188,7 @@ impl StrandView {
                     .spawn(async move { fetch_recent_runs(&bin) })
                     .await;
                 let ok = this.update(cx, |v, cx| {
-                    if !v.demo {
+                    if !v.demo && v.generation == gen && v.run_id.is_none() {
                         match runs {
                             Ok(list) => {
                                 v.recent_runs = list;
@@ -266,6 +333,7 @@ impl StrandView {
 
     pub fn toggle_compare(&mut self, cx: &mut Context<Self>) {
         if self.compare.is_some() {
+            self.generation = self.generation.wrapping_add(1);
             self.compare = None;
             cx.notify();
             return;
@@ -280,22 +348,29 @@ impl StrandView {
         let bin = summonr_bin();
         let ritual = self.strand.ritual.clone();
         let exclude = self.strand.run_id.clone();
+        let expected_ritual = ritual.clone();
+        let expected_run_id = exclude.clone();
+        let expected_gen = self.generation;
         cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
                 .spawn(async move { fetch_baseline_run(&bin, &ritual, &exclude) })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                if let Some(base) = found {
-                    let diff = diff_strands(&v.strand, &base);
-                    v.compare = Some((base, diff));
-                } else {
-                    v.strand.notice = Some(format!(
-                        "no other `{}` run found to compare against",
-                        v.strand.ritual
-                    ));
+                if apply_compare_baseline_state(
+                    FetchPin {
+                        demo: v.demo,
+                        generation: v.generation,
+                        run_id: Some(expected_run_id.as_str()),
+                    },
+                    &expected_ritual,
+                    expected_gen,
+                    found,
+                    &mut v.strand,
+                    &mut v.compare,
+                ) {
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -305,15 +380,45 @@ impl StrandView {
         self.flat_table = !self.flat_table;
     }
 
-    pub fn toggle_demo(&mut self) {
+    pub fn toggle_demo(&mut self, cx: &mut Context<Self>) {
         self.demo = !self.demo;
+        self.generation = self.generation.wrapping_add(1);
+        self.compare = None;
         if self.demo {
             self.strand = demo_strand();
             self.selected = Some(StrandTarget::Bead(0));
-        } else if let Some(ref id) = self.run_id {
-            self.strand = fetch_strand(&summonr_bin(), id);
-            self.selected = self.strand.beads.first().map(|b| StrandTarget::Bead(b.id));
+            cx.notify();
+            return;
         }
+        if let Some(id) = self.run_id.clone() {
+            let bin = summonr_bin();
+            let fetched_id = id.clone();
+            let expected_gen = self.generation;
+            cx.spawn(async move |this, cx| {
+                let next = cx
+                    .background_executor()
+                    .spawn(async move { fetch_strand(&bin, &id) })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    if apply_polled_strand_state(
+                        FetchPin {
+                            demo: v.demo,
+                            generation: v.generation,
+                            run_id: v.run_id.as_deref(),
+                        },
+                        &fetched_id,
+                        expected_gen,
+                        next,
+                        &mut v.strand,
+                        &mut v.selected,
+                    ) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     fn open_petitions(&self) {
@@ -956,8 +1061,7 @@ impl Render for StrandView {
                         cx.notify();
                     }
                     "d" => {
-                        this.toggle_demo();
-                        cx.notify();
+                        this.toggle_demo(cx);
                     }
                     _ => {}
                 }
@@ -1003,5 +1107,155 @@ impl Render for StrandView {
                     })
                     .child(self.render_right_column(&fonts, cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        apply_compare_baseline_state, apply_polled_strand_state, demo_strand, FetchPin, Strand,
+    };
+
+    fn stub_strand(run_id: &str, ritual: &str) -> Strand {
+        let mut s = demo_strand();
+        s.run_id = run_id.to_string();
+        s.ritual = ritual.to_string();
+        s
+    }
+
+    #[test]
+    fn poller_discards_stale_run_id_demo_and_generation_responses() {
+        let mut active = stub_strand("run-2", "triage");
+        let mut selected = None;
+        let stale = stub_strand("run-1", "triage");
+
+        // Mismatched run_id is discarded.
+        assert!(!apply_polled_strand_state(
+            FetchPin {
+                demo: false,
+                generation: 3,
+                run_id: Some("run-2"),
+            },
+            "run-1",
+            3,
+            stale.clone(),
+            &mut active,
+            &mut selected,
+        ));
+        assert_eq!(active.run_id, "run-2");
+
+        // Demo mode active discards live fetch.
+        assert!(!apply_polled_strand_state(
+            FetchPin {
+                demo: true,
+                generation: 3,
+                run_id: Some("run-2"),
+            },
+            "run-2",
+            3,
+            stale.clone(),
+            &mut active,
+            &mut selected,
+        ));
+        assert_eq!(active.run_id, "run-2");
+
+        // Stale generation discards fetch even for the same run_id.
+        assert!(!apply_polled_strand_state(
+            FetchPin {
+                demo: false,
+                generation: 4,
+                run_id: Some("run-2"),
+            },
+            "run-2",
+            3,
+            stale,
+            &mut active,
+            &mut selected,
+        ));
+        assert_eq!(active.run_id, "run-2");
+
+        // Matching live state accepts the update.
+        let fresh = stub_strand("run-2", "triage-v2");
+        assert!(apply_polled_strand_state(
+            FetchPin {
+                demo: false,
+                generation: 4,
+                run_id: Some("run-2"),
+            },
+            "run-2",
+            4,
+            fresh,
+            &mut active,
+            &mut selected,
+        ));
+        assert_eq!(active.ritual, "triage-v2");
+        assert!(selected.is_some());
+    }
+
+    #[test]
+    fn compare_baseline_discards_stale_demo_run_id_or_generation() {
+        let mut active = stub_strand("run-2", "triage");
+        let mut compare = None;
+        let base = stub_strand("run-0", "triage");
+
+        // Demo mode rejects in-flight baseline comparison.
+        assert!(!apply_compare_baseline_state(
+            FetchPin {
+                demo: true,
+                generation: 1,
+                run_id: Some("run-2"),
+            },
+            "triage",
+            1,
+            Some(base.clone()),
+            &mut active,
+            &mut compare,
+        ));
+        assert!(compare.is_none());
+
+        // Switched active run_id rejects comparison started for run-1.
+        assert!(!apply_compare_baseline_state(
+            FetchPin {
+                demo: false,
+                generation: 1,
+                run_id: Some("run-1"),
+            },
+            "triage",
+            1,
+            Some(base.clone()),
+            &mut active,
+            &mut compare,
+        ));
+        assert!(compare.is_none());
+
+        // Stale generation rejects comparison.
+        assert!(!apply_compare_baseline_state(
+            FetchPin {
+                demo: false,
+                generation: 2,
+                run_id: Some("run-2"),
+            },
+            "triage",
+            1,
+            Some(base.clone()),
+            &mut active,
+            &mut compare,
+        ));
+        assert!(compare.is_none());
+
+        // Matching state attaches the comparison.
+        assert!(apply_compare_baseline_state(
+            FetchPin {
+                demo: false,
+                generation: 2,
+                run_id: Some("run-2"),
+            },
+            "triage",
+            2,
+            Some(base),
+            &mut active,
+            &mut compare,
+        ));
+        assert!(compare.is_some());
     }
 }

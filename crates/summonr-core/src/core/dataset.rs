@@ -130,6 +130,7 @@ impl Core {
         if args.ritual.as_deref() == Some("") {
             return Err(RpcErr::invalid("ritual name must not be empty"));
         }
+        let vis = self.sql_visibility(&who, false);
         let count = self.write_host_export(
             &who,
             storage::HostExport {
@@ -157,6 +158,7 @@ impl Core {
                 let extra_secrets = super::petition_brief::collect_configured_secrets(&self.cfg);
                 let count = write_dataset(
                     &snapshot,
+                    &vis,
                     &args,
                     since,
                     until,
@@ -181,8 +183,10 @@ impl Core {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_dataset(
     db: &Connection,
+    vis: &principal::SqlVisibility,
     args: &Export,
     since: Option<i64>,
     until: Option<i64>,
@@ -190,24 +194,40 @@ fn write_dataset(
     extra_secrets: &[String],
     out: &mut impl Write,
 ) -> Result<usize, RpcErr> {
-    let mut runs = db.prepare(
+    let (vis_clause, vis_params) = vis.summon_sql_clause("s.", 5);
+    let sql = format!(
         "SELECT s.id,s.ritual,s.hash,s.version,s.outcome,s.series,r.def,s.inputs,s.result
          FROM summons s LEFT JOIN rituals r ON r.name=s.ritual AND r.version=s.version AND r.hash=s.hash
          WHERE s.status='ended' AND s.ended IS NOT NULL AND (?1 IS NULL OR s.ritual=?1)
            AND (?2 IS NULL OR s.ended>=?2) AND (?3 IS NULL OR s.ended<?3)
            AND (?4 IS NULL OR s.outcome=?4)
+           AND ({vis_clause})
            AND (EXISTS (SELECT 1 FROM events e WHERE e.summon=s.id AND e.kind IN ('model','model.attempt'))
                 OR EXISTS (SELECT 1 FROM petitions p WHERE p.summon=s.id AND p.status IN ('applied','denied','stale'))
                 OR s.series IS NOT NULL)
-         ORDER BY s.ended,s.id",
-    ).map_err(storage_error)?;
+         ORDER BY s.ended,s.id"
+    );
+    let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(4 + vis_params.len());
+    bind.push(match &args.ritual {
+        Some(r) => rusqlite::types::Value::Text(r.clone()),
+        None => rusqlite::types::Value::Null,
+    });
+    bind.push(match since {
+        Some(ms) => rusqlite::types::Value::Integer(ms),
+        None => rusqlite::types::Value::Null,
+    });
+    bind.push(match until {
+        Some(ms) => rusqlite::types::Value::Integer(ms),
+        None => rusqlite::types::Value::Null,
+    });
+    bind.push(match args.outcome {
+        Some(o) => rusqlite::types::Value::Text(o.as_str().to_string()),
+        None => rusqlite::types::Value::Null,
+    });
+    bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
+    let mut runs = db.prepare(&sql).map_err(storage_error)?;
     let mut rows = runs
-        .query(params![
-            args.ritual,
-            since,
-            until,
-            args.outcome.map(Outcome::as_str)
-        ])
+        .query(rusqlite::params_from_iter(bind.iter()))
         .map_err(storage_error)?;
     let mut count = 0;
     while let Some(row) = rows.next().map_err(storage_error)? {
@@ -315,7 +335,7 @@ fn write_dataset(
             let mut labels = Map::new();
             let decisions: Vec<_> = petitions
                 .iter()
-                .filter_map(|(held_step, label)| {
+                .filter(|(held_step, _)| {
                     step_id
                         .and_then(|step_id| {
                             deps.as_ref()
@@ -323,15 +343,26 @@ fn write_dataset(
                                 .map(|sources| sources.contains(step_id))
                         })
                         .unwrap_or(true)
-                        .then_some(label)
+                })
+                .map(|(_, label)| {
+                    let mut entry = label.clone();
+                    if args.fingerprints_only {
+                        if let Some(correction) = entry.get("correction").cloned() {
+                            entry["correction"] = redact(correction);
+                        }
+                    }
+                    entry
                 })
                 .collect();
             labels.insert("petitions".into(), json!(decisions));
             if !assay.correctness.is_null() {
-                labels.insert("assay".into(), assay.correctness.clone());
+                labels.insert("assay".into(), redact(assay.correctness.clone()));
             }
             if !drift.is_empty() || !assay.drift.is_null() {
-                labels.insert("drift".into(), json!({"run":drift,"assay":assay.drift}));
+                labels.insert(
+                    "drift".into(),
+                    redact(json!({"run":drift,"assay":assay.drift})),
+                );
             }
             let val = Value::Object(labels);
             if args.r_core {
@@ -812,7 +843,18 @@ mod tests {
             exported[0]["output"]["sha256"],
             canonical_sha256(&original[0]["output"])
         );
-        assert_eq!(exported[0]["labels"], original[0]["labels"]);
+        assert_eq!(
+            exported[0]["labels"]["petitions"],
+            original[0]["labels"]["petitions"]
+        );
+        assert_eq!(
+            exported[0]["labels"]["assay"]["sha256"],
+            canonical_sha256(&original[0]["labels"]["assay"])
+        );
+        assert_eq!(
+            exported[0]["labels"]["drift"]["sha256"],
+            canonical_sha256(&original[0]["labels"]["drift"])
+        );
         let db = h.core.db.lock().unwrap();
         let rows: i64 = db
             .query_row(

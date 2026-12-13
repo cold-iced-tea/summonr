@@ -52,8 +52,9 @@ impl Core {
     }
 
     pub(in crate::core) fn pact_end(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = super::principal::require_principal()?;
         let Which { pact, reason } = parse(p)?;
-        let row = self.pact_row(&pact)?;
+        let row = self.pact_row_visible(&who, &pact, true)?;
         if !matches!(row.state.as_str(), "agreed" | "offered") {
             return Err(RpcErr::conflict(format!("pact `{}` is already {}", row.name, row.state)));
         }

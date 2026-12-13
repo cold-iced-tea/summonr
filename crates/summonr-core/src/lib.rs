@@ -13,11 +13,17 @@ pub(crate) use summonr_ritual::touchstone;
 #[cfg(test)]
 pub(crate) use summonr_test_support::git_fixture;
 
+pub mod actuarial;
+pub mod apert;
+pub mod chancery;
 pub mod core;
 pub mod drill;
 pub mod envelope;
 pub mod epitaph;
 pub mod exec;
+pub mod foqa;
+pub mod immunity;
+pub mod inoculation;
 pub mod jobs;
 pub mod keys;
 pub mod link;
@@ -29,6 +35,7 @@ pub mod requests;
 pub mod rite;
 pub mod ritual;
 pub mod rpc;
+pub mod sidecar;
 pub mod store;
 pub mod tls;
 pub mod tsa;

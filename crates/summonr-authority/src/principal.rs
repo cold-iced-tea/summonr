@@ -650,6 +650,14 @@ pub fn authorize_operator(
                     "confirming ritual grants belongs to the owner of this core",
                 ));
             }
+            if matches!(
+                *method,
+                "possession_start" | "possession_end" | "possession_list" | "pool_kill"
+            ) {
+                return Err(AuthErr::denied(format!(
+                    "`{method}` belongs to the owner of this core"
+                )));
+            }
             if !eff.org_active
                 && matches!(
                     *method,
@@ -1109,5 +1117,443 @@ mod tests {
         assert!(!floor_lowered_or_opened(true, &g_always, prior));
         g_always.open_targets = true;
         assert!(floor_lowered_or_opened(true, &g_always, prior));
+    }
+
+    #[test]
+    fn whet_r10_kills_all_principal_authority_mutants() {
+        use crate::scope::{GrantPattern, LocalScope, Scope};
+        use std::path::Path;
+
+        fn mk_eff(
+            id: &str,
+            kind: &str,
+            template: Option<&str>,
+            scope: Scope,
+            local_scope: LocalScope,
+            is_chartered: bool,
+            org_active: bool,
+        ) -> EffectivePrincipal {
+            EffectivePrincipal {
+                row: PrincipalRow {
+                    id: id.into(),
+                    kind: kind.into(),
+                    parent: Some("owner".into()),
+                    key: None,
+                    key_id: None,
+                    template: template.map(String::from),
+                    scope: scope.clone(),
+                    local_scope: local_scope.clone(),
+                    charter_name: is_chartered.then(|| "c1".into()),
+                    custody: None,
+                    created: 0,
+                    revoked: None,
+                    expires: None,
+                },
+                scope,
+                local_scope,
+                chain: vec![(id.into(), Scope::all())],
+                earliest_expires: None,
+                is_chartered,
+                org_active,
+            }
+        }
+
+        // 1. foil-summonr-61e27348: effective_prior_for(&[]) == None, non-empty == Some(...)
+        assert_eq!(effective_prior_for(&[]), None);
+        let g = Grant {
+            reagent: "file".into(),
+            action: "read_text".into(),
+            ..Default::default()
+        };
+        assert!(effective_prior_for(&[&g]).is_some());
+
+        // 2. foil-summonr-013af951: op_allowed effect == "pure" bypasses local_scope; "read" does not.
+        let mut deny_ops_local = LocalScope::all();
+        deny_ops_local.op_effect = Some("none".into());
+        let eff_deny_ops = mk_eff(
+            "operator:op1",
+            "operator",
+            Some("summoner"),
+            Scope::all(),
+            deny_ops_local,
+            false,
+            false,
+        );
+        assert!(op_allowed(&eff_deny_ops, "r1", &g, "pure").is_ok());
+        assert!(op_allowed(&eff_deny_ops, "r1", &g, "read").is_err());
+
+        // 3. foil-summonr-7cb6c19f, 67a880c3, 5c86f848, 6e0e2635, 31987dc4, de1b0498:
+        //    op_allowed with ritual == "*" vs named ritual, and wildcard grant matching.
+        let s_wild_grant = Scope {
+            rituals: vec!["only-a".into()],
+            grants: vec![GrantPattern {
+                ritual: "*".into(),
+                reagent: "file".into(),
+                action: "read_text".into(),
+                on: Default::default(),
+                into: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let eff_wild = mk_eff(
+            "operator:op2",
+            "operator",
+            Some("summoner"),
+            s_wild_grant,
+            LocalScope::all(),
+            false,
+            false,
+        );
+        // Named forbidden ritual must be denied (kills 7cb6c19f).
+        assert!(op_allowed(&eff_wild, "forbidden", &g, "read").is_err());
+        // Wildcard ritual "*" succeeds via grants.iter().any(...) even when scope.rituals = ["only-a"]
+        // (kills 7cb6c19f, 67a880c3, 5c86f848).
+        assert!(op_allowed(&eff_wild, "*", &g, "read").is_ok());
+        // Wrong reagent must fail (kills 31987dc4).
+        let g_wrong_reagent = Grant {
+            reagent: "mail".into(),
+            action: "read_text".into(),
+            ..Default::default()
+        };
+        assert!(op_allowed(&eff_wild, "*", &g_wrong_reagent, "read").is_err());
+        // Wrong action must fail (kills de1b0498).
+        let g_wrong_action = Grant {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            ..Default::default()
+        };
+        assert!(op_allowed(&eff_wild, "*", &g_wrong_action, "read").is_err());
+        // Grant scoped only to "only-a" (not "*") must NOT satisfy ritual "*" (kills 6e0e2635).
+        let s_nonwild_grant = Scope {
+            rituals: vec!["only-a".into()],
+            grants: vec![GrantPattern {
+                ritual: "only-a".into(),
+                reagent: "file".into(),
+                action: "read_text".into(),
+                on: Default::default(),
+                into: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let eff_nonwild = mk_eff(
+            "operator:op3",
+            "operator",
+            Some("summoner"),
+            s_nonwild_grant,
+            LocalScope::all(),
+            false,
+            false,
+        );
+        assert!(op_allowed(&eff_nonwild, "*", &g, "read").is_err());
+        assert!(op_allowed(&eff_nonwild, "only-a", &g, "read").is_ok());
+
+        // 4. foil-summonr-b30284c1, 886bd337, 8bbe6667, 4e5bb60e, b5a5afec:
+        //    model_allowed with ritual == "*" vs named ritual, and wildcard model grant matching.
+        let s_model_wild = Scope {
+            rituals: vec!["only-a".into()],
+            grants: vec![GrantPattern {
+                ritual: "*".into(),
+                reagent: "model".into(),
+                action: "*".into(),
+                on: Default::default(),
+                into: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let eff_model_wild = mk_eff(
+            "operator:op4",
+            "operator",
+            Some("summoner"),
+            s_model_wild,
+            LocalScope::all(),
+            false,
+            false,
+        );
+        // Forbidden named ritual fails (kills b30284c1).
+        assert!(model_allowed(&eff_model_wild, "forbidden", "m1").is_err());
+        // Allowed named ritual succeeds (kills b30284c1).
+        assert!(model_allowed(&eff_model_wild, "only-a", "m1").is_ok());
+        // Wildcard ritual "*" succeeds via grants.iter().any (kills 886bd337).
+        assert!(model_allowed(&eff_model_wild, "*", "m1").is_ok());
+
+        // Non-wildcard grant ritual "only-a" must NOT satisfy ritual "*" (kills 8bbe6667).
+        let s_model_nonwild = Scope {
+            rituals: vec!["only-a".into()],
+            grants: vec![GrantPattern {
+                ritual: "only-a".into(),
+                reagent: "model".into(),
+                action: "*".into(),
+                on: Default::default(),
+                into: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let eff_model_nonwild = mk_eff(
+            "operator:op5",
+            "operator",
+            Some("summoner"),
+            s_model_nonwild,
+            LocalScope::all(),
+            false,
+            false,
+        );
+        assert!(model_allowed(&eff_model_nonwild, "*", "m1").is_err());
+
+        // Wrong reagent ("file") must NOT satisfy model_allowed (kills 4e5bb60e).
+        let s_model_bad_reagent = Scope {
+            rituals: vec!["only-a".into()],
+            grants: vec![GrantPattern {
+                ritual: "*".into(),
+                reagent: "file".into(),
+                action: "*".into(),
+                on: Default::default(),
+                into: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let eff_model_bad_reagent = mk_eff(
+            "operator:op6",
+            "operator",
+            Some("summoner"),
+            s_model_bad_reagent,
+            LocalScope::all(),
+            false,
+            false,
+        );
+        assert!(model_allowed(&eff_model_bad_reagent, "*", "m1").is_err());
+
+        // Wrong action ("other") must NOT satisfy model_allowed (kills b5a5afec).
+        let s_model_bad_action = Scope {
+            rituals: vec!["only-a".into()],
+            grants: vec![GrantPattern {
+                ritual: "*".into(),
+                reagent: "model".into(),
+                action: "other".into(),
+                on: Default::default(),
+                into: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let eff_model_bad_action = mk_eff(
+            "operator:op7",
+            "operator",
+            Some("summoner"),
+            s_model_bad_action,
+            LocalScope::all(),
+            false,
+            false,
+        );
+        assert!(model_allowed(&eff_model_bad_action, "*", "m1").is_err());
+
+        // 5. foil-summonr-3678c0df: chartered familiar with empty scope.rpc is allowed familiar RPCs.
+        let empty_rpc_scope = Scope {
+            rpc: vec![],
+            ..Default::default()
+        };
+        let eff_chartered_fam = mk_eff(
+            "familiar:cfam",
+            "familiar",
+            None,
+            empty_rpc_scope.clone(),
+            LocalScope::all(),
+            true,
+            true,
+        );
+        assert!(authorize_familiar("cfam", &eff_chartered_fam, &Act::Rpc { method: "rituals" }).is_ok());
+        let eff_unchartered_fam = mk_eff(
+            "familiar:ufam",
+            "familiar",
+            None,
+            empty_rpc_scope,
+            LocalScope::all(),
+            false,
+            false,
+        );
+        assert!(authorize_familiar("ufam", &eff_unchartered_fam, &Act::Rpc { method: "rituals" }).is_err());
+
+        // 6. foil-summonr-6260d126, 6e7c5747, 6ed6d92b: authorize_operator Act::WritePath
+        let mut no_paths_local = LocalScope::all();
+        no_paths_local.paths = vec![];
+        let non_wild_rpc = Scope {
+            rpc: vec!["audit_export".into()],
+            ..Default::default()
+        };
+
+        let eff_sec = mk_eff(
+            "operator:sec",
+            "operator",
+            Some("security_admin"),
+            non_wild_rpc.clone(),
+            no_paths_local.clone(),
+            false,
+            false,
+        );
+        let mut never_lowers = |_: &str, _: &Grant| Ok(false);
+        assert!(authorize_operator(
+            "sec",
+            &eff_sec,
+            &Act::WritePath { method: "audit_export", path: Path::new("/tmp/out.json") },
+            &mut never_lowers,
+        )
+        .is_ok());
+        assert!(authorize_operator(
+            "sec",
+            &eff_sec,
+            &Act::WritePath { method: "epitaph_export", path: Path::new("/tmp/out.json") },
+            &mut never_lowers,
+        )
+        .is_err());
+
+        let eff_rev = mk_eff(
+            "operator:rev",
+            "operator",
+            Some("reviewer"),
+            non_wild_rpc,
+            no_paths_local.clone(),
+            false,
+            false,
+        );
+        assert!(authorize_operator(
+            "rev",
+            &eff_rev,
+            &Act::WritePath { method: "audit_export", path: Path::new("/tmp/out.json") },
+            &mut never_lowers,
+        )
+        .is_err());
+
+        let wild_rpc = Scope {
+            rpc: vec!["*".into()],
+            ..Default::default()
+        };
+        let eff_admin = mk_eff(
+            "operator:adm",
+            "operator",
+            Some("admin"),
+            wild_rpc,
+            no_paths_local,
+            false,
+            false,
+        );
+        assert!(authorize_operator(
+            "adm",
+            &eff_admin,
+            &Act::WritePath { method: "epitaph_export", path: Path::new("/tmp/out.json") },
+            &mut never_lowers,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn whet_r29_floor_lowered_or_opened_always_floor_without_prior_not_lowered() {
+        // Kills foil-summonr-dacfaa48 (L252: `atom.hold < Floor::Always` -> `<=`).
+        let g_always = Grant {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            hold: Floor::Always,
+            open_targets: false,
+            ..Default::default()
+        };
+        assert!(!floor_lowered_or_opened(true, &g_always, None));
+
+        let mut g_never = g_always.clone();
+        g_never.hold = Floor::Never;
+        assert!(floor_lowered_or_opened(true, &g_never, None));
+    }
+
+    #[test]
+    fn whet_r32_authorize_operator_pact_requires_both_rpc_and_local_scope() {
+        // Kills foil-summonr-19dff9c0 (`allows_rpc("pact_call") && allows_pact` -> `||`).
+        let mut rows = HashMap::new();
+        rows.insert("owner".into(), owner_row());
+
+        let rpc_and_pact_scope = Scope {
+            rpc: vec!["pact_call".into()],
+            ..Default::default()
+        };
+        let pact_local = LocalScope {
+            pacts: vec!["deploy".into()],
+            ..Default::default()
+        };
+        rows.insert(
+            "operator:both".into(),
+            row("operator:both", "operator", Some("owner"), rpc_and_pact_scope.clone(), pact_local.clone()),
+        );
+        rows.insert(
+            "operator:rpc_only".into(),
+            row("operator:rpc_only", "operator", Some("owner"), rpc_and_pact_scope, LocalScope::default()),
+        );
+        rows.insert(
+            "operator:local_only".into(),
+            row("operator:local_only", "operator", Some("owner"), Scope::default(), pact_local),
+        );
+
+        let mut never_lowers = |_: &str, _: &Grant| Ok(false);
+        let eff_both = resolve_from(&rows, &PrincipalId::Operator("both".into()), 1_000, false).unwrap();
+        assert!(authorize_operator("both", &eff_both, &Act::Pact { name: "deploy" }, &mut never_lowers).is_ok());
+
+        let eff_rpc = resolve_from(&rows, &PrincipalId::Operator("rpc_only".into()), 1_000, false).unwrap();
+        assert!(authorize_operator("rpc_only", &eff_rpc, &Act::Pact { name: "deploy" }, &mut never_lowers).is_err());
+
+        let eff_local = resolve_from(&rows, &PrincipalId::Operator("local_only".into()), 1_000, false).unwrap();
+        assert!(authorize_operator("local_only", &eff_local, &Act::Pact { name: "deploy" }, &mut never_lowers).is_err());
+    }
+
+    #[test]
+    fn whet_r32_authorize_operator_attune_requires_both_rpc_and_local_scope() {
+        // Kills foil-summonr-1258b675 (`allows_rpc("attune.probe") && allows_provider` -> `||`).
+        let mut rows = HashMap::new();
+        rows.insert("owner".into(), owner_row());
+
+        let rpc_scope = Scope {
+            rpc: vec!["attune.probe".into()],
+            ..Default::default()
+        };
+        let provider_local = LocalScope {
+            providers: vec!["ollama".into()],
+            ..Default::default()
+        };
+        rows.insert(
+            "operator:both".into(),
+            row("operator:both", "operator", Some("owner"), rpc_scope.clone(), provider_local.clone()),
+        );
+        rows.insert(
+            "operator:rpc_only".into(),
+            row("operator:rpc_only", "operator", Some("owner"), rpc_scope, LocalScope::default()),
+        );
+        rows.insert(
+            "operator:local_only".into(),
+            row("operator:local_only", "operator", Some("owner"), Scope::default(), provider_local),
+        );
+
+        let mut never_lowers = |_: &str, _: &Grant| Ok(false);
+        let eff_both = resolve_from(&rows, &PrincipalId::Operator("both".into()), 1_000, false).unwrap();
+        assert!(authorize_operator("both", &eff_both, &Act::Attune { provider: "ollama" }, &mut never_lowers).is_ok());
+
+        let eff_rpc = resolve_from(&rows, &PrincipalId::Operator("rpc_only".into()), 1_000, false).unwrap();
+        assert!(authorize_operator("rpc_only", &eff_rpc, &Act::Attune { provider: "ollama" }, &mut never_lowers).is_err());
+
+        let eff_local = resolve_from(&rows, &PrincipalId::Operator("local_only".into()), 1_000, false).unwrap();
+        assert!(authorize_operator("local_only", &eff_local, &Act::Attune { provider: "ollama" }, &mut never_lowers).is_err());
+    }
+
+    #[test]
+    fn whet_r32_authorize_see_subset_requires_both_petition_and_all_petitions() {
+        // Kills foil-summonr-43a958e5 (`(petition && *all_petitions) || ...` -> `(petition || *all_petitions) || ...`).
+        let who = PrincipalId::Operator("lead".into());
+        let outsider = PrincipalId::Owner;
+        let principals = HashSet::from([who.clone()]);
+
+        let check_no_all = VisibilityCheck::Subset {
+            principals: principals.clone(),
+            all_petitions: false,
+        };
+        assert!(authorize_see(&who, &outsider, true, &check_no_all).is_err());
+
+        let check_all = VisibilityCheck::Subset {
+            principals,
+            all_petitions: true,
+        };
+        assert!(authorize_see(&who, &outsider, false, &check_all).is_err());
+        assert!(authorize_see(&who, &outsider, true, &check_all).is_ok());
     }
 }

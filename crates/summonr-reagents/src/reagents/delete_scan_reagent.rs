@@ -6,7 +6,7 @@
 //! never write, delete, or expand authority outside its granted root.
 
 use crate::reagent::{Authority, Fail, Reagent, ScopeKind, ToolSpec};
-use crate::ritual::{closed_obj, Ty};
+use summonr_ritual::ritual::{closed_obj, Ty};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};

@@ -15,11 +15,45 @@ pub const REPLY_DOMAIN: &[u8] = b"summonr-signed-response-v1\0";
 /// Signed familiar grant bytes are this prefix followed by the canonical grant payload.
 pub const FAMILIAR_GRANT_DOMAIN: &[u8] = b"summonr-familiar-grant-v1\0";
 
-/// Legacy v1 encrypted key file prefix.
+/// Legacy v1 encrypted key file prefix (rejected on decrypt).
 pub const ENC_PREFIX: &str = "summonr-enc-v1:";
 /// Current v2 (PBKDF2-HMAC-SHA256 + AES-256-GCM) encrypted key file prefix.
 pub const ENC_PREFIX_V2: &str = "summonr-enc-v2:";
 const PBKDF2_ITERS: u32 = 600_000;
+/// Maximum base64 length accepted by `decrypt_pem` before decoding (64 KiB).
+const MAX_ENCRYPTED_PEM_B64_LEN: usize = 64 * 1024;
+
+fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, mutable reference to a `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+struct ZeroizingArray<const N: usize>([u8; N]);
+
+impl<const N: usize> Drop for ZeroizingArray<N> {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
+struct ZeroizingVec(Vec<u8>);
+
+impl Drop for ZeroizingVec {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
+fn valid_familiar_grant_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ':' || c == '*')
+}
 
 /// A private signing key. It is never serialized anywhere but its key file.
 pub struct Keypair {
@@ -102,13 +136,20 @@ impl PublicKey {
             .trim()
             .strip_prefix("ed25519:")
             .ok_or_else(|| "a public key looks like ed25519:<base64url>".to_string())?;
+        if b64.len() != 43 {
+            return Err("an Ed25519 public key is 32 bytes".to_string());
+        }
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(b64)
             .map_err(|_| "the public key is not valid base64url".to_string())?;
         let raw: [u8; 32] = bytes
             .try_into()
             .map_err(|_| "an Ed25519 public key is 32 bytes".to_string())?;
-        VerifyingKey::from_bytes(&raw).map_err(|_| "not a valid Ed25519 public key".to_string())?;
+        let vk = VerifyingKey::from_bytes(&raw)
+            .map_err(|_| "not a valid Ed25519 public key".to_string())?;
+        if vk.is_weak() {
+            return Err("weak Ed25519 public key is not allowed".to_string());
+        }
         Ok(PublicKey(raw))
     }
 
@@ -117,6 +158,9 @@ impl PublicKey {
         let Ok(key) = VerifyingKey::from_bytes(&self.0) else {
             return false;
         };
+        if key.is_weak() {
+            return false;
+        }
         let Ok(sig) = Signature::from_slice(sig) else {
             return false;
         };
@@ -127,13 +171,16 @@ impl PublicKey {
     }
 }
 
-/// A key id in groups of four, for comparing by eye.
+/// A key id in groups of four Unicode scalar values, for comparing by eye.
 pub fn grouped(id: &str) -> String {
-    id.as_bytes()
-        .chunks(4)
-        .map(|c| String::from_utf8_lossy(c).into_owned())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(id.len() + id.len() / 4);
+    for (i, ch) in id.chars().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// A delegated familiar grant signed by an offline root key.
@@ -200,14 +247,20 @@ impl FamiliarGrant {
         if self.version != 1 {
             return Err(format!("unsupported familiar grant version: {}", self.version));
         }
+        if !valid_familiar_grant_name(&self.name) {
+            return Err("familiar grant name is invalid".into());
+        }
         if self.root_key_id != root_pub.id() {
             return Err("familiar grant root_key_id does not match root key".into());
+        }
+        if self.issued_at_ms < 0 {
+            return Err("familiar grant issued_at_ms must be non-negative".into());
         }
         if self.issued_at_ms > now_ms.saturating_add(120_000) {
             return Err("familiar grant issued_at_ms is in the future".into());
         }
         if let Some(exp) = self.expires_at_ms {
-            if exp < self.issued_at_ms {
+            if exp < 0 || exp < self.issued_at_ms {
                 return Err("familiar grant expires_at_ms precedes issued_at_ms".into());
             }
             if now_ms > exp {
@@ -215,9 +268,18 @@ impl FamiliarGrant {
             }
         }
         let familiar_pub = PublicKey::parse(&self.public_key)?;
+        if self.public_key != familiar_pub.text() {
+            return Err("familiar grant public_key must be canonical".into());
+        }
+        if self.signature.len() > 128 {
+            return Err("familiar grant signature is invalid".into());
+        }
         let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(&self.signature)
             .map_err(|_| "familiar grant signature is not valid base64url".to_string())?;
+        if sig.len() != 64 {
+            return Err("familiar grant signature is invalid".into());
+        }
         let payload = self.canonical_payload();
         if !root_pub.verify(FAMILIAR_GRANT_DOMAIN, payload.as_bytes(), &sig) {
             return Err("familiar grant signature is invalid".into());
@@ -226,57 +288,14 @@ impl FamiliarGrant {
     }
 }
 
-fn hmac_sha256_ring(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-    let tag = ring::hmac::sign(&k, data);
-    tag.as_ref().try_into().expect("HMAC-SHA256 is 32 bytes")
-}
-
-fn derive_v1_enc_mac(passphrase: &[u8], salt: &[u8; 16]) -> ([u8; 32], [u8; 32]) {
-    use sha2::{Digest, Sha256};
-    let mut state: [u8; 32] = {
-        let mut h = Sha256::new();
-        h.update(b"summonr-kdf-v1\0");
-        h.update(salt);
-        h.update(passphrase);
-        h.finalize().into()
-    };
-    for i in 0..10_000u32 {
-        let mut h = Sha256::new();
-        h.update(state);
-        h.update(i.to_le_bytes());
-        h.update(passphrase);
-        state = h.finalize().into();
-    }
-    let enc = hmac_sha256_ring(&state, b"enc");
-    let mac = hmac_sha256_ring(&state, b"mac");
-    (enc, mac)
-}
-
-fn xor_keystream_v1(enc_key: &[u8; 32], salt: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    let mut out = Vec::with_capacity(data.len());
-    for (block_idx, chunk) in data.chunks(32).enumerate() {
-        let mut h = Sha256::new();
-        h.update(enc_key);
-        h.update(salt);
-        h.update((block_idx as u64).to_le_bytes());
-        let pad: [u8; 32] = h.finalize().into();
-        for (b, p) in chunk.iter().zip(pad.iter()) {
-            out.push(b ^ p);
-        }
-    }
-    out
-}
-
-fn derive_v2_key(passphrase: &[u8], salt: &[u8; 16]) -> [u8; 32] {
-    let mut key = [0u8; 32];
+fn derive_v2_key(passphrase: &[u8], salt: &[u8; 16]) -> ZeroizingArray<32> {
+    let mut key = ZeroizingArray([0u8; 32]);
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA256,
         std::num::NonZeroU32::new(PBKDF2_ITERS).unwrap(),
         salt,
         passphrase,
-        &mut key,
+        &mut key.0,
     );
     key
 }
@@ -289,18 +308,18 @@ pub fn encrypt_pem(pem: &[u8], passphrase: &str) -> String {
     rand_core::OsRng.fill_bytes(&mut salt);
     rand_core::OsRng.fill_bytes(&mut nonce_bytes);
     let key_bytes = derive_v2_key(passphrase.as_bytes(), &salt);
-    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key_bytes).expect("32-byte key"));
-    let mut in_out = pem.to_vec();
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key_bytes.0).expect("32-byte key"));
+    let mut in_out = ZeroizingVec(pem.to_vec());
     key.seal_in_place_append_tag(
         Nonce::assume_unique_for_key(nonce_bytes),
         Aad::from(&salt),
-        &mut in_out,
+        &mut in_out.0,
     )
     .expect("AES-256-GCM seal");
-    let mut blob = Vec::with_capacity(16 + 12 + in_out.len());
+    let mut blob = Vec::with_capacity(16 + 12 + in_out.0.len());
     blob.extend_from_slice(&salt);
     blob.extend_from_slice(&nonce_bytes);
-    blob.extend_from_slice(&in_out);
+    blob.extend_from_slice(&in_out.0);
     format!(
         "{ENC_PREFIX_V2}{}",
         base64::engine::general_purpose::STANDARD.encode(blob)
@@ -309,51 +328,43 @@ pub fn encrypt_pem(pem: &[u8], passphrase: &str) -> String {
 
 pub fn decrypt_pem(text: &str, passphrase: &str) -> Result<String, String> {
     let trimmed = text.trim();
-    if let Some(b64) = trimmed.strip_prefix(ENC_PREFIX_V2) {
-        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-        let blob = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|_| "corrupted encrypted key encoding".to_string())?;
-        if blob.len() < 16 + 12 + 16 {
-            return Err("corrupted encrypted key payload".into());
-        }
-        let salt: [u8; 16] = blob[..16].try_into().unwrap();
-        let nonce_bytes: [u8; 12] = blob[16..28].try_into().unwrap();
-        let key_bytes = derive_v2_key(passphrase.as_bytes(), &salt);
-        let key =
-            LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key_bytes).expect("32-byte key"));
-        let mut buf = blob[28..].to_vec();
-        let pt = key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce_bytes),
-                Aad::from(&salt),
-                &mut buf,
-            )
-            .map_err(|_| "wrong passphrase or corrupted encrypted key file".to_string())?;
-        return String::from_utf8(pt.to_vec()).map_err(|_| "decrypted key is not UTF-8".into());
+    if trimmed.starts_with(ENC_PREFIX) {
+        return Err(
+            "legacy v1 encrypted key format is no longer supported; re-encrypt with v2".into(),
+        );
     }
     let b64 = trimmed
-        .strip_prefix(ENC_PREFIX)
+        .strip_prefix(ENC_PREFIX_V2)
         .ok_or_else(|| "not an encrypted key file".to_string())?;
+    if b64.len() > MAX_ENCRYPTED_PEM_B64_LEN {
+        return Err("encrypted key payload exceeds maximum size".into());
+    }
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
     let blob = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|_| "corrupted encrypted key encoding".to_string())?;
-    if blob.len() < 48 {
+    if blob.len() < 16 + 12 + 16 {
         return Err("corrupted encrypted key payload".into());
     }
     let salt: [u8; 16] = blob[..16].try_into().unwrap();
-    let mac: [u8; 32] = blob[16..48].try_into().unwrap();
-    let ct = &blob[48..];
-    let (enc_key, mac_key) = derive_v1_enc_mac(passphrase.as_bytes(), &salt);
-    let mut mac_input = Vec::with_capacity(16 + ct.len());
-    mac_input.extend_from_slice(&salt);
-    mac_input.extend_from_slice(ct);
-    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &mac_key);
-    if ring::hmac::verify(&k, &mac_input, &mac).is_err() {
-        return Err("wrong passphrase or corrupted encrypted key file".into());
-    }
-    let pt = xor_keystream_v1(&enc_key, &salt, ct);
-    String::from_utf8(pt).map_err(|_| "decrypted key is not UTF-8".into())
+    let nonce_bytes: [u8; 12] = blob[16..28].try_into().unwrap();
+    let key_bytes = derive_v2_key(passphrase.as_bytes(), &salt);
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key_bytes.0).expect("32-byte key"));
+    let mut buf = ZeroizingVec(blob[28..].to_vec());
+    let pt = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(&salt),
+            &mut buf.0,
+        )
+        .map_err(|_| "wrong passphrase or corrupted encrypted key file".to_string())?;
+    let pt_len = pt.len();
+    let mut owned = ZeroizingVec(buf.0[..pt_len].to_vec());
+    let s = std::str::from_utf8(&owned.0)
+        .map_err(|_| "decrypted key is not UTF-8".to_string())?
+        .to_owned();
+    zeroize_slice(&mut owned.0);
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -514,5 +525,302 @@ mod tests {
         assert!(grant.verify(&other_root.public(), 1_500).is_err());
         let err = grant.verify(&root.public(), 2_001).unwrap_err();
         assert!(err.contains("expired"), "{err}");
+    }
+
+    #[test]
+    fn whet_r10_decrypt_pem_rejects_short_v2_payload_at_43_bytes() {
+        // Kills foil-summonr-52d616e8 (16 + 12 + 16 = 44 minimum vs 16 + 2 + 16 = 34).
+        let short_43 = vec![0u8; 43];
+        let enc = format!(
+            "{ENC_PREFIX_V2}{}",
+            base64::engine::general_purpose::STANDARD.encode(&short_43)
+        );
+        let err = decrypt_pem(&enc, "pass").unwrap_err();
+        assert_eq!(err, "corrupted encrypted key payload");
+
+        // Round-trip sanity for encrypt_pem / decrypt_pem.
+        let ct = encrypt_pem(b"-----BEGIN KEY-----\nabc\n-----END KEY-----\n", "secret");
+        assert!(ct.starts_with(ENC_PREFIX_V2));
+        let pt = decrypt_pem(&ct, "secret").unwrap();
+        assert!(pt.contains("BEGIN KEY"));
+    }
+
+    #[test]
+    fn bb_r18_0002_decrypt_pem_rejects_v1_and_oversized_blobs() {
+        let v1_blob = format!(
+            "{ENC_PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode(vec![0u8; 64])
+        );
+        let err = decrypt_pem(&v1_blob, "pass").unwrap_err();
+        assert!(err.contains("v1"), "{err}");
+
+        let huge_v2 = format!("{ENC_PREFIX_V2}{}", "A".repeat(MAX_ENCRYPTED_PEM_B64_LEN + 1));
+        let err = decrypt_pem(&huge_v2, "pass").unwrap_err();
+        assert!(err.contains("maximum size"), "{err}");
+    }
+
+    #[test]
+    fn bb_r18_0002_familiar_grant_and_pubkey_and_grouped_hardening() {
+        let root = generate();
+        let fam = generate();
+
+        // Bad names: empty, control chars, whitespace, ':', '*'.
+        for bad_name in ["", "bad\nname", "bad\0name", "has space", "a:b", "wild*"] {
+            let g = FamiliarGrant::sign(
+                &root,
+                bad_name.into(),
+                &fam.public(),
+                vec![],
+                vec![],
+                1_000,
+                Some(2_000),
+            );
+            assert!(g.verify(&root.public(), 1_500).is_err(), "{bad_name:?}");
+        }
+
+        // Negative timestamp (i64::MIN / -1) must be rejected.
+        let neg = FamiliarGrant::sign(
+            &root,
+            "agent-neg".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            i64::MIN,
+            None,
+        );
+        assert!(neg.verify(&root.public(), 1_500).is_err());
+
+        // Whitespace-padded public_key must be rejected even if signed that way.
+        let mut padded = FamiliarGrant::sign(
+            &root,
+            "agent-pad".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            1_000,
+            None,
+        );
+        padded.public_key = format!(" {} ", fam.public().text());
+        let sig = root.sign(FAMILIAR_GRANT_DOMAIN, padded.canonical_payload().as_bytes());
+        padded.signature = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig);
+        assert!(padded.verify(&root.public(), 1_500).is_err());
+
+        // Weak / low-order Ed25519 point (all zeros is order-4/low-order or identity;
+        // [1, 0, ..., 0] is the identity point in compressed Edwards Y).
+        let identity = [
+            1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ];
+        let weak_text = format!(
+            "ed25519:{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(identity)
+        );
+        assert!(PublicKey::parse(&weak_text).is_err());
+
+        // grouped() must not split multi-byte UTF-8 characters.
+        assert_eq!(grouped("αβγδε"), "αβγδ ε");
+    }
+
+    #[test]
+    fn whet_r29_familiar_grant_and_decrypt_pem_exact_boundaries() {
+        let root = generate();
+        let fam = generate();
+
+        // Kills foil-summonr-3795b0c4 (`issued_at_ms > now_ms.saturating_add(120_000)` -> `>=`):
+        // Exact +120_000 ms clock skew is accepted; +120_001 ms is rejected.
+        let at_skew = FamiliarGrant::sign(
+            &root,
+            "agent-skew".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            121_000,
+            None,
+        );
+        assert!(at_skew.verify(&root.public(), 1_000).is_ok());
+        let past_skew = FamiliarGrant::sign(
+            &root,
+            "agent-skew".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            121_001,
+            None,
+        );
+        assert!(past_skew.verify(&root.public(), 1_000).is_err());
+
+        // Kills foil-summonr-888a7025 (`exp < self.issued_at_ms` -> `<=`):
+        // Exact exp == issued_at_ms == now_ms is accepted; exp < issued_at_ms is rejected.
+        let at_eq_exp = FamiliarGrant::sign(
+            &root,
+            "agent-eq-exp".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            1_000,
+            Some(1_000),
+        );
+        assert!(at_eq_exp.verify(&root.public(), 1_000).is_ok());
+        let before_issued = FamiliarGrant::sign(
+            &root,
+            "agent-before".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            1_000,
+            Some(999),
+        );
+        assert!(before_issued.verify(&root.public(), 999).is_err());
+
+        // Kills foil-summonr-4bc9680d (`blob.len() < 16 + 12 + 16` -> `<=`):
+        // Empty plaintext encrypts to exact 44-byte blob (16 salt + 12 nonce + 0 ct + 16 tag)
+        // and must decrypt back to "".
+        let empty_ct = encrypt_pem(b"", "secret");
+        let empty_pt = decrypt_pem(&empty_ct, "secret").expect("exact 44-byte v2 blob must decrypt");
+        assert_eq!(empty_pt, "");
+    }
+
+    #[test]
+    fn whet_r32_familiar_grant_name_exact_128_byte_boundary() {
+        // Kills foil-summonr-e750de29 (`name.len() <= 128` -> `name.len() < 128`).
+        let root = generate();
+        let fam = generate();
+
+        let exact_128 = FamiliarGrant::sign(
+            &root,
+            "a".repeat(128),
+            &fam.public(),
+            vec![],
+            vec![],
+            1_000,
+            None,
+        );
+        assert_eq!(exact_128.verify(&root.public(), 1_000).unwrap(), fam.public());
+
+        let over_128 = FamiliarGrant::sign(
+            &root,
+            "a".repeat(129),
+            &fam.public(),
+            vec![],
+            vec![],
+            1_000,
+            None,
+        );
+        assert_eq!(
+            over_128.verify(&root.public(), 1_000).unwrap_err(),
+            "familiar grant name is invalid"
+        );
+    }
+
+    #[test]
+    fn whet_r32_familiar_grant_zero_issued_at_boundary() {
+        // Kills foil-summonr-1653498f (`self.issued_at_ms < 0` -> `<= 0`).
+        let root = generate();
+        let fam = generate();
+
+        let at_zero = FamiliarGrant::sign(
+            &root,
+            "agent-epoch".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            0,
+            None,
+        );
+        assert_eq!(at_zero.verify(&root.public(), 0).unwrap(), fam.public());
+
+        let neg_one = FamiliarGrant::sign(
+            &root,
+            "agent-neg".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            -1,
+            None,
+        );
+        assert_eq!(
+            neg_one.verify(&root.public(), 0).unwrap_err(),
+            "familiar grant issued_at_ms must be non-negative"
+        );
+    }
+
+    #[test]
+    fn whet_r32_familiar_grant_zero_expires_at_boundary() {
+        // Kills foil-summonr-d717b64b (`exp < 0 || exp < self.issued_at_ms` -> `exp <= 0 || ...`).
+        let root = generate();
+        let fam = generate();
+
+        let at_zero = FamiliarGrant::sign(
+            &root,
+            "agent-exp-zero".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            0,
+            Some(0),
+        );
+        assert_eq!(at_zero.verify(&root.public(), 0).unwrap(), fam.public());
+
+        let neg_exp = FamiliarGrant::sign(
+            &root,
+            "agent-exp-neg".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            0,
+            Some(-1),
+        );
+        assert_eq!(
+            neg_exp.verify(&root.public(), 0).unwrap_err(),
+            "familiar grant expires_at_ms precedes issued_at_ms"
+        );
+    }
+
+    #[test]
+    fn whet_r32_familiar_grant_signature_len_128_boundary() {
+        // Kills foil-summonr-2422e2d9 (`self.signature.len() > 128` -> `>= 128`).
+        let root = generate();
+        let fam = generate();
+
+        let mut at_128 = FamiliarGrant::sign(
+            &root,
+            "agent-sig-128".into(),
+            &fam.public(),
+            vec![],
+            vec![],
+            1_000,
+            None,
+        );
+        at_128.signature = "!".repeat(128);
+        assert_eq!(
+            at_128.verify(&root.public(), 1_000).unwrap_err(),
+            "familiar grant signature is not valid base64url"
+        );
+
+        let mut at_129 = at_128;
+        at_129.signature = "!".repeat(129);
+        assert_eq!(
+            at_129.verify(&root.public(), 1_000).unwrap_err(),
+            "familiar grant signature is invalid"
+        );
+    }
+
+    #[test]
+    fn whet_r35_decrypt_pem_max_b64_len_boundary() {
+        // Kills foil-summonr-8e0ba8bd (`b64.len() > MAX_ENCRYPTED_PEM_B64_LEN` -> `>=`).
+        let at_limit = format!("{ENC_PREFIX_V2}{}", "!".repeat(MAX_ENCRYPTED_PEM_B64_LEN));
+        assert_eq!(
+            decrypt_pem(&at_limit, "passphrase").unwrap_err(),
+            "corrupted encrypted key encoding"
+        );
+
+        let over_limit = format!(
+            "{ENC_PREFIX_V2}{}",
+            "!".repeat(MAX_ENCRYPTED_PEM_B64_LEN + 1)
+        );
+        assert_eq!(
+            decrypt_pem(&over_limit, "passphrase").unwrap_err(),
+            "encrypted key payload exceeds maximum size"
+        );
     }
 }

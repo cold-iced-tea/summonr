@@ -10,9 +10,11 @@ impl Core {
     pub(super) fn drill(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         let p: requests::Drill = decode(p)?;
-        let (version, _, _) = self
+        self.authorize(&who, &principal::Act::Run { ritual: &p.ritual })?;
+        let (version, _, def) = self
             .load_ritual(&p.ritual, p.version)?
             .ok_or_else(|| self.no_ritual_err(&p.ritual, "; drills run against saved rituals"))?;
+        self.authorize_run_tree(&who, &def)?;
         let path = PathBuf::from(&p.cwd).join(&p.against);
         let text = self.read_host_file(&who, &path)?;
         let mut file =
@@ -25,7 +27,19 @@ impl Core {
             }
         }
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        self.run_drill_file(&p.ritual, version, &file, &path.display().to_string(), Some(&dir), None, None)
+        let spec_caller = match &who {
+            principal::PrincipalId::Owner => None,
+            other => Some(other.to_string()),
+        };
+        self.run_drill_file(
+            &p.ritual,
+            version,
+            &file,
+            &path.display().to_string(),
+            Some(&dir),
+            None,
+            spec_caller.as_deref(),
+        )
     }
 
     pub(super) fn drill_inline(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
@@ -40,6 +54,11 @@ impl Core {
         p: Value,
         who: Option<&str>,
     ) -> Result<Value, RpcErr> {
+        let principal = if who.is_none() {
+            Some(principal::require_principal()?)
+        } else {
+            principal::require_principal().ok()
+        };
         let p: requests::DrillInline = decode(p)?;
         let is_agent = who.is_some() || p.caller.as_deref().is_some_and(signed::is_agent);
         if is_agent && p.version.is_some() {
@@ -49,7 +68,12 @@ impl Core {
                 "the ritual version is chosen by the owner of this core, not by a calling agent",
             ));
         }
-        let (version, _, _) = self.load_ritual(&p.ritual, p.version)?.ok_or_else(|| {
+        if who.is_none() {
+            if let Some(ref princ) = principal {
+                self.authorize(princ, &principal::Act::Run { ritual: &p.ritual })?;
+            }
+        }
+        let (version, _, def) = self.load_ritual(&p.ritual, p.version)?.ok_or_else(|| {
             if is_agent {
                 RpcErr::not_found(format!(
                     "no ritual `{}` in the grimoire (saved rituals); drills run against saved rituals",
@@ -59,6 +83,9 @@ impl Core {
                 self.no_ritual_err(&p.ritual, "; drills run against saved rituals")
             }
         })?;
+        if let Some(ref princ) = principal {
+            self.authorize_run_tree(princ, &def)?;
+        }
         let file = match p.cases {
             Value::String(s) => drill::parse(&s).map_err(RpcErr::invalid)?,
             other => drill::parse_value(other).map_err(RpcErr::invalid)?,
@@ -69,6 +96,11 @@ impl Core {
                 c.id
             )));
         }
+        let fallback_caller = principal.as_ref().and_then(|princ| match princ {
+            principal::PrincipalId::Owner => None,
+            other => Some(other.to_string()),
+        });
+        let caller_override = p.caller.as_deref().or(fallback_caller.as_deref());
         self.run_drill_file(
             &p.ritual,
             version,
@@ -76,7 +108,7 @@ impl Core {
             "inline drill",
             None,
             who,
-            p.caller.as_deref(),
+            caller_override,
         )
     }
 
@@ -97,24 +129,27 @@ impl Core {
     ) -> Result<Value, RpcErr> {
         let p: requests::DrillDraft = decode(p)?;
         let all = self.resolver();
-        let principal_who = if who.is_some() {
-            Some(principal::require_principal()?)
-        } else {
-            None
-        };
-        // A familiar's draft may call only the rituals `Core::authorize` allows.
-        let resolver = |n: &str, v: Option<u32>| match principal_who.as_ref() {
-            Some(p_who)
-                if self
-                    .authorize(p_who, &principal::Act::Run { ritual: n })
-                    .is_err() =>
+        let principal_who = principal::require_principal()?;
+        // Non-owner drafts (agents, familiars, scoped operators) may call only
+        // the saved sub-rituals `Core::authorize` allows.
+        let resolver = |n: &str, v: Option<u32>| {
+            if matches!(principal_who, principal::PrincipalId::Owner)
+                || self
+                    .authorize(&principal_who, &principal::Act::Run { ritual: n })
+                    .is_ok()
             {
+                all(n, v)
+            } else {
                 None
             }
-            _ => all(n, v),
         };
         let def = ritual::parse_file(&p.definition).map_err(RpcErr::invalid)?;
         let InlineContract { def, .. } = self.prepare_inline(def, &resolver)?;
+        if !matches!(principal_who, principal::PrincipalId::Owner) {
+            for child in self.call_tree(&def)? {
+                self.authorize(&principal_who, &principal::Act::Run { ritual: &child })?;
+            }
+        }
         let file = match p.cases {
             Value::String(s) => drill::parse(&s).map_err(RpcErr::invalid)?,
             other => drill::parse_value(other).map_err(RpcErr::invalid)?,
@@ -336,18 +371,36 @@ impl Core {
             )));
         }
         let touchstone = match &file.touchstone {
-            Some(t)
-                if who.is_some()
-                    && (self
-                        .authorize(&principal::require_principal()?, &principal::Act::Run { ritual: t })
-                        .is_err()
-                        || matches!(self.load_ritual(t, None), Ok(None))) =>
-            {
-                // Not allowed and not saved answer alike.
-                let caller = who.unwrap_or_default();
-                return Err(super::familiars::not_for_familiar(caller, "touchstone", t));
+            Some(t) if who.is_some() => {
+                let principal = principal::require_principal()?;
+                let allowed = self
+                    .authorize(&principal, &principal::Act::Run { ritual: t })
+                    .is_ok()
+                    && match self.load_ritual(t, None) {
+                        Ok(Some((_, _, ts_def))) => {
+                            self.authorize_run_tree(&principal, &ts_def).is_ok()
+                        }
+                        _ => false,
+                    };
+                if !allowed {
+                    // Not allowed and not saved answer alike.
+                    let caller = who.unwrap_or_default();
+                    return Err(super::familiars::not_for_familiar(caller, "touchstone", t));
+                }
+                if let Some(c) = file.cases.iter().find(|c| c.expect.result.is_some()) {
+                    return Err(RpcErr::invalid(format!(
+                        "{label}: case `{}` has a hand-written expect.result, but the file names touchstone `{t}`; use one or the other",
+                        c.id
+                    )));
+                }
+                Some(self.pin_touchstone(t, name, version)?)
             }
             Some(t) => {
+                let principal = principal::require_principal()?;
+                self.authorize(&principal, &principal::Act::Run { ritual: t })?;
+                if let Some((_, _, ts_def)) = self.load_ritual(t, None)? {
+                    self.authorize_run_tree(&principal, &ts_def)?;
+                }
                 if let Some(c) = file.cases.iter().find(|c| c.expect.result.is_some()) {
                     return Err(RpcErr::invalid(format!(
                         "{label}: case `{}` has a hand-written expect.result, but the file names touchstone `{t}`; use one or the other",
@@ -399,11 +452,14 @@ impl Core {
             Self::check_authority(&r)?;
             let tools: Arc<dyn Io> = match (&case.cassette, dir) {
                 _ if draft.is_some() => Arc::new(Gated::sealed(Arc::new(Live))),
-                (Some(c), Some(d)) => Arc::new(Replay::load(&d.join(c)).map_err(|e| {
-                    let mut e = cassette_error(e);
-                    e.message = format!("case `{}`: {}", case.id, e.message);
-                    e
-                })?),
+                (Some(c), Some(d)) => {
+                    let caller_principal = principal::require_principal()?;
+                    let cpath = d.join(c);
+                    let text = self.read_host_file(&caller_principal, &cpath).map_err(in_case)?;
+                    Arc::new(
+                        Replay::parse(&cpath, &text).map_err(|e| in_case(cassette_error(e)))?,
+                    )
+                }
                 _ => Arc::new(Live),
             };
             prepared.push((case, r, tools));
@@ -525,10 +581,15 @@ impl Core {
         inputs: &Map<String, Value>,
         series: &str,
     ) -> Expected {
+        let spec_caller = match principal::require_principal() {
+            Ok(principal::PrincipalId::Owner) | Err(_) => String::new(),
+            Ok(other) => other.to_string(),
+        };
         let spec = Spec {
             target: t.name.clone(),
             version: Some(t.version),
             args: inputs.clone(),
+            caller: spec_caller,
             scripted: true,
             ..Default::default()
         };
@@ -561,5 +622,50 @@ impl Core {
                 fin.error.unwrap_or_default()
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod whet_r23_tests {
+    use super::*;
+
+    #[test]
+    fn whet_r23_drill_draft_exact_max_cases_allowed_and_plus_one_refused() {
+        // Kills foil-summonr-6da0055d (drills.rs:L157): file.cases.len() == MAX_DRAFT_DRILL_CASES.
+        let _owner = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+        let root = std::env::temp_dir().join(new_id("summonr-whet-r23-drills"));
+        let paths = Paths {
+            runtime: root.join("run"),
+            state: root.join("state"),
+            config: root.join("config"),
+        };
+        let core = Core::open(paths).unwrap();
+        let def = "ritual: exact-cases\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.merge\n    arguments: {left: {a: 1}, right: {b: 2}}\nreturn: {ok: true}\n";
+        let make_cases = |n: usize| -> Value {
+            let cases: Vec<Value> = (0..n)
+                .map(|i| json!({"id": format!("c{i}"), "inputs": {}, "expect": {"outcome": "returned"}}))
+                .collect();
+            json!({"drill": "exact-cases", "ritual": "exact-cases", "cases": cases})
+        };
+        let exact = core
+            .dispatch(
+                "drill_draft",
+                json!({"definition": def, "cases": make_cases(MAX_DRAFT_DRILL_CASES)}),
+            )
+            .unwrap();
+        assert_eq!(
+            exact["cases"].as_array().map(Vec::len),
+            Some(MAX_DRAFT_DRILL_CASES),
+            "{exact}"
+        );
+        let over = core
+            .dispatch(
+                "drill_draft",
+                json!({"definition": def, "cases": make_cases(MAX_DRAFT_DRILL_CASES + 1)}),
+            )
+            .unwrap_err();
+        assert_eq!(over.code, "invalid_input", "{over:?}");
+        drop(core);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

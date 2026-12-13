@@ -89,9 +89,10 @@ fn enroll_cmd(op: &Op, client: &mut Client) -> i32 {
             RpcErr::syntax("`presence enroll` needs a public key: `presence enroll --key PATH.pub`")
         })?;
         let pub_path = Path::new(pub_path_str);
-        let pub_line = std::fs::read_to_string(pub_path).map_err(|e| {
-            RpcErr::invalid(format!("cannot read public key `{}`: {e}", pub_path.display()))
-        })?;
+        let pub_line = super::output::read_regular_file_to_string(
+            pub_path_str,
+            super::output::MAX_CLI_FILE_BYTES,
+        )?;
         let pk = SkEd25519PublicKey::parse_openssh_line(&pub_line).map_err(RpcErr::invalid)?;
         let enrolled = EnrolledKey::from_pubkey(&pk, false, true, None);
 
@@ -256,8 +257,10 @@ fn write_policy_cmd(op: &Op) -> i32 {
             .name
             .as_deref()
             .ok_or_else(|| RpcErr::syntax("`presence write-policy` needs `--name CORE_ID`"))?;
-        let pub_line = std::fs::read_to_string(pub_path)
-            .map_err(|e| RpcErr::invalid(format!("cannot read `{pub_path}`: {e}")))?;
+        let pub_line = super::output::read_regular_file_to_string(
+            pub_path,
+            super::output::MAX_CLI_FILE_BYTES,
+        )?;
         let pk = SkEd25519PublicKey::parse_openssh_line(&pub_line).map_err(RpcErr::invalid)?;
         let enrolled = EnrolledKey::from_pubkey(&pk, false, true, None);
 

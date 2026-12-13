@@ -61,8 +61,26 @@ pub fn query(prog: &str, digest_hex: &str) -> Result<Vec<u8>, String> {
 
 /// POST a request to a timestamp authority; the raw response bytes.
 pub fn post(url: &str, request: &[u8]) -> Result<Vec<u8>, String> {
+    post_with_cfg(url, request, None)
+}
+
+/// POST a request to a timestamp authority with egress, proxy, redirect, and
+/// bounded-response guards.
+pub fn post_with_cfg(
+    url: &str,
+    request: &[u8],
+    cfg: Option<&crate::util::Config>,
+) -> Result<Vec<u8>, String> {
+    let parsed = url::Url::parse(url).map_err(|e| format!("invalid timestamp authority URL `{url}`: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("`{url}` is not an http:// or https:// URL"));
+    }
+    summonr_reagents::reagents::http_reagent::check_egress(cfg, &parsed)
+        .map_err(|e| format!("timestamp authority {url}: {}", e.message()))?;
     let resp = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(30))
+        .try_proxy_from_env(false)
+        .redirects(0)
         .build()
         .post(url)
         .set("Content-Type", "application/timestamp-query")
@@ -70,9 +88,14 @@ pub fn post(url: &str, request: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("timestamp authority {url}: {e}"))?;
     let mut body = Vec::new();
     resp.into_reader()
-        .take(MAX_RESPONSE)
+        .take(MAX_RESPONSE + 1)
         .read_to_end(&mut body)
         .map_err(|e| format!("timestamp authority {url}: {e}"))?;
+    if body.len() as u64 > MAX_RESPONSE {
+        return Err(format!(
+            "timestamp authority {url}: response exceeded maximum size ({MAX_RESPONSE} bytes)"
+        ));
+    }
     Ok(body)
 }
 
@@ -135,9 +158,13 @@ pub fn granted(prog: &str, response: &[u8], digest_hex: &str) -> Result<(), Stri
 /// Check a stored response for `digest_hex` against a CA certificate file.
 pub fn verify(prog: &str, digest_hex: &str, response: &[u8], ca_file: &Path) -> Result<String, String> {
     check_digest(digest_hex)?;
+    let ca_str = ca_file
+        .to_str()
+        .filter(|s| !s.is_empty() && !s.starts_with('-') && !s.contains('\0'))
+        .ok_or_else(|| "invalid tsa_ca path".to_string())?;
     in_temp(&[("r.tsr", response)], |dir| {
         let path = dir.join("r.tsr");
-        let out = run(prog, &["ts", "-verify", "-digest", digest_hex, "-in", path.to_str().unwrap_or(""), "-CAfile", ca_file.to_str().unwrap_or("")])?;
+        let out = run(prog, &["ts", "-verify", "-digest", digest_hex, "-in", path.to_str().unwrap_or(""), "-CAfile", ca_str])?;
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     })
 }

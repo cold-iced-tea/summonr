@@ -874,3 +874,91 @@ fn restricted_caller_suggestions_never_leak_foreign_summons_or_rituals() {
     assert_eq!(bad_ver.code, "not_found");
     assert_eq!(bad_ver.message, "ritual `total-receipt` has no version 99");
 }
+
+#[test]
+fn r25_0002_dispatch_as_rejects_unlisted_rpc_methods() {
+    let h = home();
+    let _a = agent(&h, "alpha", &["total-receipt"]);
+    for method in ["grant", "audit_list", "inscribe", "totally_unlisted_method"] {
+        let err = h
+            .core
+            .dispatch_as("familiar:alpha", method, json!({}))
+            .unwrap_err();
+        assert_eq!(err.code, "not_authorized", "method `{method}` must be refused: {err:?}");
+        assert!(
+            err.message.contains("not available to signed familiars"),
+            "unexpected error for `{method}`: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn r25_0002_nonce_seen_enforces_cap_and_saturating_expiry() {
+    let h = home();
+    let now = 1_000_000;
+    assert!(!h.core.nonce_seen_with_cap("k1", "n1", now, 2));
+    assert!(!h.core.nonce_seen_with_cap("k1", "n2", now, 2));
+    // At cap: distinct nonce must be rejected fail-closed.
+    assert!(h.core.nonce_seen_with_cap("k1", "n3", now, 2));
+    // Extreme timestamp must not overflow.
+    assert!(!h.core.nonce_seen_with_cap("k1", "n-max", i64::MAX, 10));
+}
+
+#[test]
+fn r25_0002_refused_rate_limits_audit_flood() {
+    let h = home();
+    let stranger = Agent { key: crate::keys::generate() };
+    let total = (crate::core::signed::REFUSAL_AUDIT_BURST as usize) + 25;
+    for _ in 0..total {
+        let _ = signed(&h, &stranger, "rituals", json!({}));
+    }
+    let rows = h
+        .call("audit_list", json!({"action": "auth.refused", "limit": 200}))
+        .unwrap();
+    let count = rows.as_array().unwrap().len();
+    assert_eq!(
+        count,
+        crate::core::signed::REFUSAL_AUDIT_BURST as usize,
+        "unauthenticated refusal audit rows must be rate-limited"
+    );
+}
+
+#[test]
+fn r25_0002_refused_sanitizes_ansi_and_bidi_in_claimed_key() {
+    let h = home();
+    let bad_frame = json!({
+        "signed": {
+            "v": 1,
+            "key": "\x1b[31m\u{202E}evilkey1234567890",
+            "aud": h.core.key.public().id(),
+            "nonce": "n1",
+            "ts": crate::util::now_ms(),
+            "method": "rituals",
+            "params": {},
+        },
+        "sig": "invalid"
+    });
+    let _ = h.core.handle_signed(&bad_frame);
+    let logged = h.core.last_refusal().unwrap();
+    assert!(!logged.contains('\x1b'), "ANSI ESC leaked: {logged:?}");
+    assert!(!logged.contains('\u{202E}'), "BiDi override leaked: {logged:?}");
+    assert!(logged.contains("evilkey123456789"), "printable key chars should remain: {logged:?}");
+}
+
+#[test]
+fn r25_0002_handle_signed_rejects_conflicting_key_roles() {
+    let h = home();
+    let a = agent(&h, "alpha", &["total-receipt"]);
+    // Also register the same key as a ward so it holds conflicting roles (familiar + ward).
+    h.core.db.lock().unwrap().execute(
+        "INSERT INTO wards (name, key, key_id, created) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params!["w-conflict", a.key.public().text(), a.key.public().id(), 1i64],
+    ).unwrap();
+    let res = signed(&h, &a, "rituals", json!({}));
+    assert!(res.is_err(), "conflicting key roles must be refused");
+    let logged = h.core.last_refusal().unwrap();
+    assert!(
+        logged.contains("conflicting key roles"),
+        "expected conflicting key roles refusal, got: {logged:?}"
+    );
+}

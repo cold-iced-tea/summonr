@@ -2,15 +2,65 @@
 //! JSON documents for Scry's 4D trace lens and Ashby Phase-Space floor.
 
 use crate::cli;
+use crate::cli::output::sanitize_terminal_strict;
 use crate::grammar::Op;
 use crate::rpc::{self, RpcErr};
 use crate::{finish, s};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path};
+
+fn validate_scry_clauses(op: &Op) -> Result<(), RpcErr> {
+    if op.positionals.len() > 1 {
+        return Err(RpcErr::syntax(
+            "scry takes at most one summon ID (or omit with --out DIR --limit N for an ensemble)",
+        ));
+    }
+    let allowed = Op {
+        verb: op.verb.clone(),
+        positionals: op.positionals.clone(),
+        json: op.json,
+        out: op.out.clone(),
+        limit: if op.positionals.is_empty() {
+            op.limit
+        } else {
+            None
+        },
+        ..Op::default()
+    };
+    if *op != allowed {
+        return Err(RpcErr::syntax(
+            "unknown or unsupported option for scry",
+        ));
+    }
+    Ok(())
+}
+
+fn format_ensemble_summary(d: &Value) -> String {
+    format!(
+        "Exported {} scry-trace/1 file(s) to {}",
+        d["count"].as_u64().unwrap_or(0),
+        sanitize_terminal_strict(s(d, "dir"))
+    )
+}
+
+fn format_single_summary(d: &Value) -> String {
+    format!(
+        "Wrote {} ({} nodes, {} outposts) -> {}",
+        sanitize_terminal_strict(s(d, "title")),
+        d["nodes"],
+        d["outposts"],
+        sanitize_terminal_strict(s(d, "path"))
+    )
+}
 
 pub(crate) fn scry_command(op: &Op, client: &mut rpc::Client) -> i32 {
     let json_out = op.json;
+    if let Err(err) = validate_scry_clauses(op) {
+        return finish(Err(err), json_out, |_| {});
+    }
     // Ensemble mode: no positional run ID and `--out DIR` (or `--limit N`).
     if op.positionals.is_empty() {
         let Some(out_dir) = op.out.as_deref() else {
@@ -22,11 +72,7 @@ pub(crate) fn scry_command(op: &Op, client: &mut rpc::Client) -> i32 {
         let limit = op.limit.unwrap_or(40).clamp(1, 1000);
         let res = export_ensemble(client, Path::new(out_dir), limit);
         return finish(res, json_out, |d| {
-            println!(
-                "Exported {} scry-trace/1 file(s) to {}",
-                d["count"].as_u64().unwrap_or(0),
-                s(d, "dir")
-            );
+            println!("{}", format_ensemble_summary(d));
         });
     }
 
@@ -46,13 +92,7 @@ pub(crate) fn scry_command(op: &Op, client: &mut rpc::Client) -> i32 {
                 })
             });
             finish(write_res, json_out, |d| {
-                println!(
-                    "Wrote {} ({} nodes, {} outposts) -> {}",
-                    s(d, "title"),
-                    d["nodes"],
-                    d["outposts"],
-                    s(d, "path")
-                );
+                println!("{}", format_single_summary(d));
             })
         }
         (None, Ok(trace)) => {
@@ -68,6 +108,31 @@ pub(crate) fn scry_command(op: &Op, client: &mut rpc::Client) -> i32 {
     }
 }
 
+fn validate_safe_trace_id(id: &str) -> Result<(), RpcErr> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains('\0')
+        || id.contains("..")
+        || id.chars().any(char::is_control)
+    {
+        return Err(RpcErr::invalid(format!(
+            "unsafe run id for trace filename: `{}`",
+            sanitize_terminal_strict(id)
+        )));
+    }
+    let mut comps = Path::new(id).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(RpcErr::invalid(format!(
+            "unsafe run id for trace filename: `{}`",
+            sanitize_terminal_strict(id)
+        ))),
+    }
+}
+
 fn export_ensemble(client: &mut rpc::Client, dir: &Path, limit: u32) -> Result<Value, RpcErr> {
     std::fs::create_dir_all(dir)
         .map_err(|e| RpcErr::new("io_error", 1, format!("create {}: {e}", dir.display())))?;
@@ -79,6 +144,7 @@ fn export_ensemble(client: &mut rpc::Client, dir: &Path, limit: u32) -> Result<V
         if id.is_empty() {
             continue;
         }
+        validate_safe_trace_id(id)?;
         let trace = fetch_and_build_trace(client, id)?;
         let file = dir.join(format!("{id}.scry-trace.json"));
         write_trace_file(&file, &trace)?;
@@ -93,14 +159,80 @@ fn export_ensemble(client: &mut rpc::Client, dir: &Path, limit: u32) -> Result<V
 }
 
 fn write_trace_file(path: &Path, trace: &Value) -> Result<(), RpcErr> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| RpcErr::new("io_error", 1, format!("create {}: {e}", parent.display())))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RpcErr::invalid(format!(
+                    "refusing to write trace through symlink: {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                return Err(RpcErr::invalid(format!(
+                    "refusing to write trace over directory: {}",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(RpcErr::new(
+                "io_error",
+                1,
+                format!("stat {}: {e}", path.display()),
+            ));
+        }
     }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p).map_err(|e| {
+                RpcErr::new("io_error", 1, format!("create {}: {e}", p.display()))
+            })?;
+            p
+        }
+        _ => Path::new("."),
+    };
     let text = serde_json::to_string_pretty(trace)
         .map_err(|e| RpcErr::new("encode_error", 1, e.to_string()))?;
-    std::fs::write(path, format!("{text}\n"))
-        .map_err(|e| RpcErr::new("io_error", 1, format!("write {}: {e}", path.display())))
+    let tmp_name = format!(".{}.tmp", crate::util::new_id("scry-trace"));
+    let tmp_path = parent.join(tmp_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp_path)
+        .map_err(|e| RpcErr::new("io_error", 1, format!("create {}: {e}", tmp_path.display())))?;
+    let write_res = file
+        .write_all(format!("{text}\n").as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RpcErr::new(
+            "io_error",
+            1,
+            format!("write {}: {e}", path.display()),
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(RpcErr::invalid(format!(
+                "refusing to write trace through symlink: {}",
+                path.display()
+            )));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RpcErr::new(
+            "io_error",
+            1,
+            format!("rename {}: {e}", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn fetch_and_build_trace(client: &mut rpc::Client, id_arg: &str) -> Result<Value, RpcErr> {
@@ -149,7 +281,7 @@ pub(crate) fn build_scry_trace(
     let status = match outcome {
         "returned" if !has_pending_petition => "proved",
         "held" => "held",
-        "returned" if has_pending_petition => "held",
+        _ if has_pending_petition => "held",
         "abstained" => "abstained",
         other if !other.is_empty() => other,
         _ => "running",
@@ -184,6 +316,9 @@ pub(crate) fn build_scry_trace(
     // An eligibility failure is permanent within the exported run. Collect
     // it before emitting any attack, including intended attacks seen earlier.
     let mut note = |arg: &str, info: &Value| {
+        if arg.is_empty() {
+            return;
+        }
         if pruned(info) {
             excluded.insert(arg.to_owned());
         }
@@ -657,4 +792,105 @@ fn anchor_loss_reinstates_only_eligible_arguments() {
             .count(),
         1
     );
+}
+
+#[test]
+fn r23_0001_scry_trace_id_traversal_and_symlink_write_refused() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    assert!(validate_safe_trace_id("sm_123456").is_ok());
+    for bad in ["../escape", "a/b", "a\\b", ".", "..", "", "id\0evil", "id\x1b[31m"] {
+        assert!(
+            validate_safe_trace_id(bad).is_err(),
+            "expected unsafe trace id `{bad:?}` to be rejected"
+        );
+    }
+
+    let dir = std::env::temp_dir().join(crate::util::new_id("summonr-scry-r23"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, "original").unwrap();
+    let link = dir.join("trace.scry-trace.json");
+    symlink(&victim, &link).unwrap();
+
+    let err = write_trace_file(&link, &json!({"format": "scry-trace/1"})).unwrap_err();
+    assert!(err.message.contains("symlink"), "unexpected err: {err:?}");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+
+    let regular = dir.join("clean.scry-trace.json");
+    write_trace_file(&regular, &json!({"format": "scry-trace/1"})).unwrap();
+    let mode = std::fs::metadata(&regular).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r23_0001_scry_clauses_terminal_sanitization_and_trace_edge_cases() {
+    let mut extra_pos = Op {
+        verb: "scry".into(),
+        positionals: vec!["sm_1".into(), "sm_2".into()],
+        ..Op::default()
+    };
+    assert!(validate_scry_clauses(&extra_pos).is_err());
+
+    extra_pos.positionals.truncate(1);
+    extra_pos.limit = Some(5);
+    assert!(validate_scry_clauses(&extra_pos).is_err());
+
+    let stray = Op {
+        verb: "scry".into(),
+        out: Some("out".into()),
+        wait: true,
+        ..Op::default()
+    };
+    assert!(validate_scry_clauses(&stray).is_err());
+
+    let valid_ensemble = Op {
+        verb: "scry".into(),
+        out: Some("out".into()),
+        limit: Some(10),
+        json: true,
+        ..Op::default()
+    };
+    assert!(validate_scry_clauses(&valid_ensemble).is_ok());
+
+    let ens = format_ensemble_summary(&json!({"count": 2, "dir": "dir\x1b[31mevil"}));
+    assert!(!ens.contains('\x1b'));
+    let single = format_single_summary(&json!({
+        "title": "t\x1b[2J",
+        "nodes": 1,
+        "outposts": 0,
+        "path": "/work/a\x1b]52;c;xx\x07"
+    }));
+    assert!(!single.contains('\x1b'));
+    assert!(!single.contains('\x07'));
+
+    // Non-'returned' outcome with pending petition must report status "held".
+    let trace_held = build_scry_trace(
+        &json!({"id": "sm_1", "ritual": "r", "outcome": "running"}),
+        &[],
+        &[],
+        &[json!({"id": "p1", "operation": "file.write", "status": "pending"})],
+    );
+    assert_eq!(trace_held["status"], "held");
+
+    // Stepless abstained event must not pollute excluded with empty string "".
+    let events = [
+        json!({"kind": "abstain", "data": {}}),
+        json!({
+            "kind": "op",
+            "data": {
+                "step": "judge",
+                "operation": "data.arg_grounded",
+                "output": {"labels": {"": "in", "a": "in"}}
+            }
+        }),
+    ];
+    let trace_stepless = build_scry_trace(&json!({"id": "sm_2", "ritual": "r"}), &events, &[], &[]);
+    assert!(trace_stepless["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["meta"]["argument"] == ""));
 }

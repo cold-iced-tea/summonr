@@ -89,6 +89,7 @@ fn combined_allow_list(scope: &Scope, local: &LocalScope) -> Vec<String> {
 
 impl Core {
     pub(super) fn familiar_new(&self, request: Value) -> Result<Value, RpcErr> {
+        let caller = principal::require_principal().unwrap_or(PrincipalId::Owner);
         let requests::Named { name } = requests::decode_raw(request)?;
         valid_name(&name)?;
         let familiar_dir = self.paths.config.join("familiars");
@@ -99,7 +100,7 @@ impl Core {
                 kind: "familiar",
                 name: &name,
                 key_dir: familiar_dir,
-                parent: "owner".into(),
+                parent: caller.to_string(),
                 scope,
                 local_scope,
                 template: None,
@@ -124,6 +125,7 @@ impl Core {
     }
 
     pub(super) fn familiar_add(&self, p: Value) -> Result<Value, RpcErr> {
+        let caller = principal::require_principal().unwrap_or(PrincipalId::Owner);
         let AddKey { name, key } = requests::decode_raw(p)?;
         valid_name(&name)?;
         let key = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
@@ -143,7 +145,7 @@ impl Core {
                 &PrincipalRow {
                     id,
                     kind: "familiar".into(),
-                    parent: Some("owner".into()),
+                    parent: Some(caller.to_string()),
                     key: Some(key.text()),
                     key_id: Some(key.id()),
                     scope,
@@ -171,12 +173,14 @@ impl Core {
     pub fn familiar_register_grant(&self, params: Value) -> Result<Value, RpcErr> {
         let RegisterGrant { grant, root_key } = requests::decode_raw(params)?;
         let pinned_path = self.paths.config.join("root.pub");
-        let pinned_pub = if pinned_path.exists() {
-            let text = std::fs::read_to_string(&pinned_path)
-                .map_err(|e| RpcErr::invalid(format!("cannot read root.pub: {e}")))?;
-            Some(PublicKey::parse(&text).map_err(RpcErr::invalid)?)
-        } else {
-            None
+        let pinned_pub = match crate::util::read_bounded_regular_string(
+            &pinned_path,
+            crate::util::MAX_CONFIG_BYTES,
+        )
+        .map_err(|e| RpcErr::invalid(format!("cannot read root.pub: {e}")))?
+        {
+            Some(text) => Some(PublicKey::parse(&text).map_err(RpcErr::invalid)?),
+            None => None,
         };
         let root_pub = match (pinned_pub, root_key) {
             (Some(pinned), Some(supplied)) => {
@@ -244,6 +248,24 @@ impl Core {
         rituals.sort();
         pacts.sort();
         let (scope, local_scope) = familiar_scope(rituals, pacts, Vec::new());
+        let caller = principal::require_principal().unwrap_or(PrincipalId::Owner);
+        if !matches!(caller, PrincipalId::Owner) {
+            let caller_eff = self.effective_principal(&caller)?;
+            caller_eff.scope.contains(&scope).map_err(|e| {
+                RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("grant scope wider than caller `{caller}`: {e}"),
+                )
+            })?;
+            caller_eff.local_scope.contains(&local_scope).map_err(|e| {
+                RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("grant local scope wider than caller `{caller}`: {e}"),
+                )
+            })?;
+        }
         let allowed_view = combined_allow_list(&scope, &local_scope);
         self.db.tx(|tx| {
             if principal_exists(tx, &id)? {
@@ -260,7 +282,7 @@ impl Core {
                 &PrincipalRow {
                     id,
                     kind: "familiar".into(),
-                    parent: Some("owner".into()),
+                    parent: Some(caller.to_string()),
                     key: Some(familiar_pub.text()),
                     key_id: Some(familiar_pub.id()),
                     scope,
@@ -298,33 +320,50 @@ impl Core {
     }
 
     pub(super) fn familiar_list(&self) -> Result<Value, RpcErr> {
-        let db = self.db.lock().unwrap();
-        let mut q = db.prepare(
-            "SELECT id, custody, key, key_id, created, revoked, scope_json, local_scope_json, parent
-             FROM principals WHERE kind='familiar' ORDER BY created, id",
-        )?;
-        let rows = q.query_map([], |r| {
-            let id: String = r.get(0)?;
-            let name = id.strip_prefix("familiar:").unwrap_or(&id).to_string();
-            let custody: String = r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "local".into());
-            let scope: Scope = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
-            let local: LocalScope =
-                serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default();
-            let allowed_view = combined_allow_list(&scope, &local);
-            Ok(json!({
-                "name": name,
-                "kind": custody,
-                "parent": r.get::<_, Option<String>>(8)?,
-                "key": r.get::<_, Option<String>>(2)?,
-                "id": r.get::<_, Option<String>>(3)?,
-                "created": r.get::<_, i64>(4)?,
-                "revoked": r.get::<_, Option<i64>>(5)?,
-                "allowed": allowed_view,
-                "scope": scope,
-                "local_scope": local,
-            }))
-        })?;
-        Ok(Value::Array(rows.collect::<Result<Vec<_>, _>>()?))
+        let who = principal::require_principal()?;
+        let see_all = self.can_see_all(&who);
+        let rows: Vec<(String, Value)> = {
+            let db = self.db.lock().unwrap();
+            let mut q = db.prepare(
+                "SELECT id, custody, key, key_id, created, revoked, scope_json, local_scope_json, parent
+                 FROM principals WHERE kind='familiar' ORDER BY created, id",
+            )?;
+            let mapped = q.query_map([], |r| {
+                let id: String = r.get(0)?;
+                let name = id.strip_prefix("familiar:").unwrap_or(&id).to_string();
+                let custody: String = r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "local".into());
+                let scope: Scope = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
+                let local: LocalScope =
+                    serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default();
+                let allowed_view = combined_allow_list(&scope, &local);
+                Ok((
+                    id,
+                    json!({
+                        "name": name,
+                        "kind": custody,
+                        "parent": r.get::<_, Option<String>>(8)?,
+                        "key": r.get::<_, Option<String>>(2)?,
+                        "id": r.get::<_, Option<String>>(3)?,
+                        "created": r.get::<_, i64>(4)?,
+                        "revoked": r.get::<_, Option<i64>>(5)?,
+                        "allowed": allowed_view,
+                        "scope": scope,
+                        "local_scope": local,
+                    }),
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let filtered: Vec<Value> = rows
+            .into_iter()
+            .filter(|(id, _)| {
+                see_all
+                    || PrincipalId::parse(id)
+                        .is_some_and(|pid| self.visible_to(&who, &pid))
+            })
+            .map(|(_, row)| row)
+            .collect();
+        Ok(Value::Array(filtered))
     }
 
     fn no_familiar_err_in(db: &Connection, name: &str) -> RpcErr {
@@ -437,7 +476,7 @@ impl Core {
         new_local.providers.sort();
         new_local.providers.dedup();
 
-        // Check containment against parent's current effective scope on allow.
+        // Check containment against parent's and caller's current effective scope on allow.
         if allow {
             let parent_id = existing
                 .parent
@@ -453,6 +492,27 @@ impl Core {
             parent_eff.local_scope.contains(&new_local).map_err(|e| {
                 RpcErr::invalid(format!("local scope wider than parent `{parent_id}`: {e}"))
             })?;
+            if let Some(ref c) = caller {
+                if !matches!(c, PrincipalId::Owner) {
+                    let caller_eff = self.effective_principal(c)?;
+                    if existing.charter_name.is_none() {
+                        caller_eff.scope.contains(&new_scope).map_err(|e| {
+                            RpcErr::new(
+                                "not_authorized",
+                                4,
+                                format!("scope wider than caller `{c}`: {e}"),
+                            )
+                        })?;
+                    }
+                    caller_eff.local_scope.contains(&new_local).map_err(|e| {
+                        RpcErr::new(
+                            "not_authorized",
+                            4,
+                            format!("local scope wider than caller `{c}`: {e}"),
+                        )
+                    })?;
+                }
+            }
         }
 
         let allowed_view = combined_allow_list(&new_scope, &new_local);
@@ -510,6 +570,18 @@ impl Core {
     }
 
     pub(super) fn peer_list(&self) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        if matches!(
+            who,
+            PrincipalId::Agent | PrincipalId::Familiar(_) | PrincipalId::Pact(_)
+        ) || !self.can_see_all(&who)
+        {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "peer_list requires owner or audit visibility",
+            ));
+        }
         let db = self.db.lock().unwrap();
         let mut q = db.prepare("SELECT name, url, key, key_id, created FROM peers ORDER BY name")?;
         let rows = q.query_map([], |r| {

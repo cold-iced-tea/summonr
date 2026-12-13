@@ -52,7 +52,14 @@ pub(super) fn insert(tx: &rusqlite::Transaction, id: &str, e: &Entry, s: &Signed
 pub(super) fn append_own(tx: &rusqlite::Transaction, core: &crate::keys::Keypair, id: &str, kind: Kind, call: Option<i64>, data: Value) -> Result<Signed, RpcErr> {
     let terms = terms_of(tx, id)?;
     let thread: Vec<Entry> = thread_of(tx, id)?.into_iter().map(|(e, _)| e).collect();
-    let (n, prev) = thread.last().map(|h| (h.n + 1, h.hash.clone())).unwrap_or((1, epitaph::ZEROS.to_string()));
+    let (n, prev) = match thread.last() {
+        Some(h) => (
+            h.n.checked_add(1)
+                .ok_or_else(|| RpcErr::conflict("pact entry sequence number overflow"))?,
+            h.hash.clone(),
+        ),
+        None => (1, epitaph::ZEROS.to_string()),
+    };
     let s = pact::seal_entry(core, id, n, &prev, kind, call, now_ms(), data);
     let mut e = pact::open_entry(&s, &core.public()).map_err(RpcErr::invalid)?;
     e.hash = s.hash.clone();
@@ -95,31 +102,44 @@ pub(super) fn store_received(tx: &rusqlite::Transaction, id: &str, s: &Signed, b
     if e.pact != id {
         return Err(RpcErr::conflict("entry belongs to a different pact"));
     }
+    if state == "frozen" {
+        return Err(RpcErr::conflict("the pact is frozen after a fork; nothing more is accepted"));
+    }
     let stored = thread_of(tx, id)?;
     if stored.iter().any(|(_, x)| x.hash == s.hash) {
         return Ok(StoreOutcome::Duplicate);
     }
-    if state == "frozen" {
-        return Err(RpcErr::conflict("the pact is frozen after a fork; nothing more is accepted"));
-    }
     if let Some((_, twin)) = stored.iter().find(|(x, _)| x.by == e.by && x.prev == e.prev) {
+        let twin_json = serde_json::to_string(twin)
+            .map_err(|err| RpcErr::storage(format!("failed to serialize fork evidence: {err}")))?;
+        let entry_json = serde_json::to_string(s)
+            .map_err(|err| RpcErr::storage(format!("failed to serialize fork evidence: {err}")))?;
         tx.execute(
             "INSERT INTO pact_forks (pact, a, b, seen) VALUES (?1, ?2, ?3, ?4)",
-            params![id, serde_json::to_string(twin).unwrap_or_default(), serde_json::to_string(s).unwrap_or_default(), now_ms()],
+            params![id, twin_json, entry_json, now_ms()],
         )?;
         tx.execute("UPDATE pacts SET state='frozen' WHERE id=?1", params![id])?;
         return Err(RpcErr::conflict("this entry forks the pact's thread: the same core signed two different entries on the same previous entry; both are kept as evidence and the pact is frozen"));
     }
     let thread: Vec<Entry> = stored.into_iter().map(|(e, _)| e).collect();
     if let Some(head) = thread.last() {
-        if e.n != head.n + 1 || e.prev != head.hash {
+        let expected_n = head
+            .n
+            .checked_add(1)
+            .ok_or_else(|| RpcErr::conflict("pact entry sequence number overflow"))?;
+        if e.n != expected_n || e.prev != head.hash {
             return Ok(StoreOutcome::Stale { head: head.n });
         }
     }
     pact::check_next(&thread, &e, &terms).map_err(RpcErr::conflict)?;
     // Enforce the delivery-epitaph check on every ingestion path (both pushed
-    // deliveries and polled syncs), freezing the pact on mismatch.
-    if e.kind == Kind::Deliver && (!e.data["epitaph"].is_null() || !e.data["run"].is_null() || e.data["outcome"] == "returned") {
+    // deliveries and polled syncs), freezing the pact on mismatch. Only an
+    // unstarted `outcome == "refused"` delivery with neither epitaph nor run
+    // may omit an epitaph; every other Kind::Deliver requires a valid epitaph.
+    let requires_epitaph = !e.data["epitaph"].is_null()
+        || !e.data["run"].is_null()
+        || e.data["outcome"].as_str() != Some("refused");
+    if e.kind == Kind::Deliver && requires_epitaph {
         let callee_k = crate::keys::PublicKey::parse(&terms.callee).map_err(RpcErr::invalid)?;
         if let Err(why) = pact::check_delivery_epitaph(&e.data, &callee_k, &terms.ritual.hash) {
             let problem = format!("entry {}: {why}; the pact is frozen", e.n);

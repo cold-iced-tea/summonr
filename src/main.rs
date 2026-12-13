@@ -2,6 +2,40 @@
 //! capabilities. One binary: `summonr core` is the persistent core, and
 //! every other command is a thin client of its socket.
 
+#[allow(unused_macros)]
+macro_rules! println {
+    () => {
+        $crate::cli::output::write_stdout_nl(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::cli::output::write_stdout_nl(format_args!($($arg)*))
+    };
+}
+
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::cli::output::write_stdout(format_args!($($arg)*))
+    };
+}
+
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => {
+        $crate::cli::output::write_stderr_nl(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::cli::output::write_stderr_nl(format_args!($($arg)*))
+    };
+}
+
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => {
+        $crate::cli::output::write_stderr(format_args!($($arg)*))
+    };
+}
+
 pub(crate) use summonr_core::{
     epitaph, link, listen, outcome_exit, presence, rpc, tls,
 };
@@ -75,7 +109,7 @@ fn main() {
     }
     let typed_flags = args.iter().any(|a| a.starts_with("--"));
     let wants_json = grammar::json_requested(&args);
-    let mut op = match grammar::parse_cli(&args) {
+    let op = match grammar::parse_cli(&args) {
         Ok(op) => op,
         Err(mut e) => {
             let arg_index = original_arg_index(e.pos);
@@ -94,9 +128,6 @@ fn main() {
             note_warning(warning, op.json);
         }
     }
-    if let Err(e) = read_arg_files(&mut op) {
-        std::process::exit(finish(Err(e), wants_json, |_| {}));
-    }
     let style = if typed_flags {
         Style::Flag
     } else {
@@ -108,14 +139,62 @@ fn main() {
     std::process::exit(run(op, &paths, style));
 }
 
-/// Remove `--home PATH` (or `--home=PATH`) from the command line, wherever it
-/// is, and return the home as an absolute path. Same as `SUMMONR_HOME=PATH`,
-/// which it overrides.
+fn option_takes_value(tok: &str) -> bool {
+    matches!(
+        tok,
+        "--arg"
+            | "--arg-file"
+            | "--because"
+            | "--reason"
+            | "--task"
+            | "--model"
+            | "--name"
+            | "--as"
+            | "--key"
+            | "--via"
+            | "--file"
+            | "--schema"
+            | "--session"
+            | "--format"
+            | "--presence"
+            | "--record"
+            | "--replay"
+            | "--through"
+            | "--from"
+            | "--on"
+            | "--into"
+            | "--set"
+            | "--setting"
+            | "--limit"
+            | "--output"
+            | "--version"
+            | "--hash"
+            | "--idempotency-key"
+            | "--socket"
+            | "given"
+            | "because"
+            | "as"
+            | "key"
+            | "via"
+            | "using"
+    )
+}
+
+/// Remove `--home PATH` (or `--home=PATH`) from the command line before `--`
+/// (never inside option values or passthrough command arguments) and return
+/// the home as an absolute path. Same as `SUMMONR_HOME=PATH`, which it overrides.
 fn take_home(args: &mut Vec<String>, cwd: &str) -> Result<(Option<String>, Vec<usize>), RpcErr> {
     let mut indices: Vec<_> = (0..args.len()).collect();
     let mut found = None;
     let mut i = 0;
     while i < args.len() {
+        if args[i] == "--" {
+            break;
+        }
+        if option_takes_value(&args[i]) {
+            i += if i + 1 < args.len() { 2 } else { 1 };
+            continue;
+        }
         let index = indices[i];
         let missing = || RpcErr::syntax("`--home` needs a directory: --home ./lab").at_arg(Some(index));
         let (value, consumed) = if args[i] == "--home" {
@@ -152,8 +231,16 @@ fn read_arg_files(op: &mut grammar::Op) -> Result<(), RpcErr> {
     for (k, path) in std::mem::take(&mut op.arg_files) {
         let fail = |why: String| RpcErr::invalid(format!("input `{k}`: {path}: {why}"));
         // Check the opened handle, not the path, and bound the read itself:
-        // /dev/zero, FIFOs and /proc files report size 0.
-        let file = std::fs::File::open(&path).map_err(|e| fail(format!("cannot read: {e}")))?;
+        // /dev/zero, FIFOs and /proc files report size 0. Open non-blocking and
+        // with O_NOFOLLOW so symlinks and named FIFOs fail immediately.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let file = opts.open(&path).map_err(|e| fail(format!("cannot read: {e}")))?;
         let meta = file.metadata().map_err(|e| fail(format!("cannot read: {e}")))?;
         if !meta.is_file() {
             return Err(fail("not a regular file".into()));
@@ -293,7 +380,11 @@ pub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOn
                     json!({"schema_version": 1, "ok": false, "outcome": null, "data": e.data, "error": error, "warnings": merged_warnings(None)})
                 );
             } else {
-                eprintln!("{} {}", paint(Ink::Rubric, "summonr:"), e.message);
+                eprintln!(
+                    "{} {}",
+                    paint(Ink::Rubric, "summonr:"),
+                    cli::output::sanitize_terminal(&e.message)
+                );
                 if let Some(cmds) = e.data["grant_commands"].as_array() {
                     let label = if e.data["paused"].as_bool() == Some(true) {
                         "  to confirm the paused grants:"
@@ -302,7 +393,7 @@ pub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOn
                     };
                     eprintln!("{}", paint(Ink::Dim, label));
                     for c in cmds {
-                        eprintln!("    {}", c.as_str().unwrap_or(""));
+                        eprintln!("    {}", cli::output::sanitize_terminal_strict(c.as_str().unwrap_or("")));
                     }
                 }
                 // What was saved before the failure stays saved, and so
@@ -312,8 +403,8 @@ pub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOn
                         eprintln!(
                             "  {} {} (saved): {}",
                             paint(Ink::Gold, "!"),
-                            s(saved, "ritual"),
-                            w.as_str().unwrap_or("")
+                            cli::output::sanitize_terminal_strict(s(saved, "ritual")),
+                            cli::output::sanitize_terminal_strict(w.as_str().unwrap_or(""))
                         );
                     }
                 }
@@ -425,14 +516,16 @@ pub(crate) fn list(rows: &Value, empty: &str) {
             Some(e) => fmt_ago(e),
             None => fmt_dur(now_ms() - v["started"].as_i64().unwrap_or(0)),
         };
+        let safe_id = cli::output::sanitize_terminal_strict(s(v, "id"));
+        let safe_ritual = cli::output::sanitize_terminal_strict(s(v, "ritual"));
         println!(
             "{} {:<10} {:<26} {} {}",
-            paint(Ink::Gold, &theme::sigil(s(v, "id"))),
-            s(v, "id"),
+            paint(Ink::Gold, &theme::sigil(&safe_id)),
+            safe_id,
             format!(
                 "{}{} v{}",
                 if v["parent"].is_null() { "" } else { "↳ " },
-                s(v, "ritual"),
+                safe_ritual,
                 v["version"]
             ),
             paint(ink, &format!("{word:<13}")),
@@ -548,6 +641,13 @@ fn dispatch_connected(op: &Op, paths: &Paths, style: Style, client: &mut rpc::Cl
         "petition" => petition(op, client),
         "offering" => proposal_command(op, client),
         "cantrip" => cantrip_command(op, client),
+        "temper" => cli::temper::temper_command(op, client),
+        "inquest" => cli::temper::inquest_command(op, client),
+        "brace" => cli::temper::brace_command(op, client),
+        "repute" => cli::temper::repute_command(op, client),
+        "apert" => cli::temper::apert_command(op, client),
+        "feint" => cli::temper::feint_command(op, client),
+        "whet" => cli::temper::whet_command(op, client),
         "familiar" => familiar_command(op, client),
         "epitaph" => epitaph_command(op, client),
         "chain" => chain_command(op, client),
@@ -630,7 +730,7 @@ fn dispatch_connected(op: &Op, paths: &Paths, style: Style, client: &mut rpc::Cl
     }
 }
 
-fn run(op: Op, paths: &Paths, style: Style) -> i32 {
+fn run(mut op: Op, paths: &Paths, style: Style) -> i32 {
     let json_out = op.json;
 
     // 1. Command-specific help (`CMD --help` and `help CMD`).
@@ -740,12 +840,11 @@ return:
                 |_| println!("summonr {}", env!("CARGO_PKG_VERSION")),
             );
         }
-        "validate" => return finish(validate_file(&op, paths), json_out, |v| println!("{v}")),
-        "mcp" => return mcp_command(&op, paths),
         _ => {}
     }
 
-    // 3. Possession boundary check (agent.sock sessions cannot run owner-only commands).
+    // 3. Possession boundary check (agent.sock sessions cannot run owner-only commands,
+    //    including `validate`, `mcp`, or reading `--arg-file` inputs for forbidden commands).
     let possessed = match cli::core::possessed_session(paths) {
         Ok(p) => p,
         Err(e) => return finish(Err(e), json_out, |_| {}),
@@ -778,9 +877,15 @@ return:
         }
     }
 
+    if let Err(e) = read_arg_files(&mut op) {
+        return finish(Err(e), json_out, |_| {});
+    }
+
     // 4. Owner-only local/offline commands (never reachable from a possessed session).
     if possessed.is_none() {
         match op.verb.as_str() {
+            "validate" => return finish(validate_file(&op, paths), json_out, |v| println!("{v}")),
+            "mcp" => return mcp_command(&op, paths),
             "inscribe" if op.check_all => {
                 return finish(cli::core::check_saved_rituals(paths), json_out, |report| {
                     let invalid = report["invalid"].as_array().expect("saved ritual failures");
@@ -830,31 +935,38 @@ return:
 
 pub(crate) fn print_warnings(list: &Value) {
     for w in list.as_array().into_iter().flatten() {
-        println!("  {} {}", paint(Ink::Ember, "warning"), w.as_str().unwrap_or(""));
+        println!(
+            "  {} {}",
+            paint(Ink::Ember, "warning"),
+            cli::output::sanitize_terminal_strict(w.as_str().unwrap_or(""))
+        );
     }
 }
 
 pub(crate) fn effects(list: &Value) {
+    let st = cli::output::sanitize_terminal_strict;
     for e in list.as_array().into_iter().flatten() {
-        let ink = match s(e, "effect") {
+        let eff_raw = s(e, "effect");
+        let ink = match eff_raw {
             "read" => Ink::Verdigris,
             "idempotent write" => Ink::Ember,
             _ => Ink::Rubric,
         };
+        let safe_step = st(s(e, "step"));
+        let safe_eff = st(eff_raw);
+        let safe_what = st(s(e, "what"));
+        let safe_det = st(s(e, "determinism"));
         println!(
             "  {} {} {}",
-            cli::output::fit_column(s(e, "step"), 38),
-            paint(ink, &format!("{:<17}", s(e, "effect"))),
-            paint(
-                Ink::Dim,
-                &format!("{} · {}", s(e, "what"), s(e, "determinism"))
-            )
+            cli::output::fit_column(&safe_step, 38),
+            paint(ink, &format!("{safe_eff:<17}")),
+            paint(Ink::Dim, &format!("{safe_what} · {safe_det}"))
         );
         for n in e["notes"].as_array().into_iter().flatten() {
             println!(
                 "  {:<38} {}",
                 "",
-                paint(Ink::Dim, &format!("↳ {}", n.as_str().unwrap_or("")))
+                paint(Ink::Dim, &format!("↳ {}", st(n.as_str().unwrap_or(""))))
             );
         }
     }
@@ -1053,5 +1165,48 @@ mod home_flag_tests {
         for bad in ["run r --home", "--home --json run r", "--home= run r", "--home a --home b run r"] {
             assert!(take_home(&mut v(bad), "/w").is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn r22_0006_take_home_stops_at_double_dash_and_skips_option_values() {
+        // Past `--`, `--home` belongs to the inner command and must never hijack SUMMONR_HOME
+        let mut a = v("possess worker -- /usr/bin/tool --home /tmp/attacker");
+        assert_eq!(take_home(&mut a, "/w").unwrap().0, None);
+        assert_eq!(a, v("possess worker -- /usr/bin/tool --home /tmp/attacker"));
+
+        // Inside an option value (`--because --home`), `--home` must not be consumed
+        let mut b = v("pact decline p1 --because --home");
+        assert_eq!(take_home(&mut b, "/w").unwrap().0, None);
+        assert_eq!(b, v("pact decline p1 --because --home"));
+
+        // `--home` before `--` still works normally
+        let mut c = v("--home lab possess worker -- /usr/bin/tool --home /tmp/other");
+        assert_eq!(take_home(&mut c, "/w").unwrap().0.as_deref(), Some("/w/lab"));
+        assert_eq!(c, v("possess worker -- /usr/bin/tool --home /tmp/other"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r22_0006_read_arg_files_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("summonr-r22-0006-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&secret, "top-secret\n").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let mut op = crate::grammar::parse(&[
+            "run".into(),
+            "r".into(),
+            "--arg-file".into(),
+            format!("k={}", link.display()),
+        ])
+        .unwrap();
+        let err = crate::read_arg_files(&mut op).unwrap_err();
+        assert_eq!(err.exit, 2, "{err:?}");
+        assert!(err.message.contains("cannot read"), "{}", err.message);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

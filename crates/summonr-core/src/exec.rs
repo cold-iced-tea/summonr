@@ -438,16 +438,36 @@ impl Scope {
         }
     }
 
-    pub(crate) fn value_is_abstain_marked(&self, raw: &Value) -> bool {
+    /// Walk a JSON value up to `MAX_TAINT_JSON_DEPTH` checking template references
+    /// against `pred`. Fails CLOSED (`true`) on template parse errors or excessive
+    /// JSON nesting depth so malformed templates or deep payloads cannot bypass IFC.
+    fn value_matches_template_ref(
+        &self,
+        raw: &Value,
+        depth: usize,
+        pred: &impl Fn(&[String]) -> bool,
+    ) -> bool {
+        const MAX_TAINT_JSON_DEPTH: usize = 64;
+        if depth > MAX_TAINT_JSON_DEPTH {
+            return true;
+        }
         match raw {
-            Value::String(s) => ritual::template_refs(s)
-                .unwrap_or_default()
+            Value::String(s) => match ritual::template_refs(s) {
+                Ok(refs) => refs.iter().any(|p| pred(p)),
+                Err(_) => true,
+            },
+            Value::Array(a) => a
                 .iter()
-                .any(|p| self.path_is_abstain_marked(p)),
-            Value::Array(a) => a.iter().any(|v| self.value_is_abstain_marked(v)),
-            Value::Object(m) => m.values().any(|v| self.value_is_abstain_marked(v)),
+                .any(|v| self.value_matches_template_ref(v, depth + 1, pred)),
+            Value::Object(m) => m
+                .values()
+                .any(|v| self.value_matches_template_ref(v, depth + 1, pred)),
             _ => false,
         }
+    }
+
+    pub(crate) fn value_is_abstain_marked(&self, raw: &Value) -> bool {
+        self.value_matches_template_ref(raw, 0, &|p| self.path_is_abstain_marked(p))
     }
 
     pub(crate) fn expr_is_abstain_marked(&self, expr: &ritual::Expr) -> bool {
@@ -496,15 +516,7 @@ impl Scope {
     }
 
     pub(crate) fn value_is_model_tainted(&self, raw: &Value) -> bool {
-        match raw {
-            Value::String(s) => ritual::template_refs(s)
-                .unwrap_or_default()
-                .iter()
-                .any(|p| self.path_is_model_tainted(p)),
-            Value::Array(a) => a.iter().any(|v| self.value_is_model_tainted(v)),
-            Value::Object(m) => m.values().any(|v| self.value_is_model_tainted(v)),
-            _ => false,
-        }
+        self.value_matches_template_ref(raw, 0, &|p| self.path_is_model_tainted(p))
     }
 
     pub(crate) fn expr_is_model_tainted(&self, expr: &ritual::Expr) -> bool {
@@ -554,15 +566,7 @@ impl Scope {
     }
 
     pub(crate) fn value_is_partial_failure(&self, raw: &Value) -> bool {
-        match raw {
-            Value::String(s) => ritual::template_refs(s)
-                .unwrap_or_default()
-                .iter()
-                .any(|p| self.path_is_partial_failure(p)),
-            Value::Array(a) => a.iter().any(|v| self.value_is_partial_failure(v)),
-            Value::Object(m) => m.values().any(|v| self.value_is_partial_failure(v)),
-            _ => false,
-        }
+        self.value_matches_template_ref(raw, 0, &|p| self.path_is_partial_failure(p))
     }
 
     pub(crate) fn expr_is_partial_failure(&self, expr: &ritual::Expr) -> bool {
@@ -1527,6 +1531,11 @@ impl Run {
                     .frames
                     .iter()
                     .any(|f| !f.secret_tainted_steps.is_empty()));
+        let mut fin = fin;
+        if self.def.forbid_hearsay && !fin.result.is_null() {
+            let res = std::mem::take(&mut fin.result);
+            fin.result = self.apply_forbid_hearsay("return", res);
+        }
         if self.def.finally.is_empty() {
             return fin;
         }
@@ -1570,6 +1579,35 @@ impl Run {
                 }
             })
             .collect()
+    }
+
+    /// Enforce `forbid_hearsay: true` mechanically at 0 mana on a step,
+    /// child ritual, fallback, or return output, emitting an explicit
+    /// `hearsay.excluded` event with `E_HEARSAY_EXCLUDED` whenever unpinned
+    /// prose claims or forged tallies are excluded/downgraded.
+    fn apply_forbid_hearsay(&self, site: &str, out: Value) -> Value {
+        let mut wanted_ids = std::collections::HashSet::new();
+        crate::chancery::collect_tally_ids_from_value(&out, 0, &mut wanted_ids);
+        let receipts = self.core.collect_ledger_receipts_for_ids(&wanted_ids);
+        let report = crate::chancery::enforce_forbid_hearsay(&out, &receipts);
+        if report.excluded_count > 0 || !report.forged_tallies.is_empty() {
+            self.emit(
+                "hearsay.excluded",
+                format!(
+                    "{site}: excluded {} unpinned hearsay claim(s) ({})",
+                    report.excluded_count,
+                    crate::chancery::E_HEARSAY_EXCLUDED
+                ),
+                json!({
+                    "step": site,
+                    "marker": crate::chancery::E_HEARSAY_EXCLUDED,
+                    "excluded_count": report.excluded_count,
+                    "forged_tallies": report.forged_tallies,
+                    "mana_spent": 0,
+                }),
+            );
+        }
+        report.value
     }
 
     fn finish_main(&self, ran: Result<(), Fail>, scope: &Scope) -> Finished {
@@ -2119,6 +2157,11 @@ impl Run {
                     }
                     frame.abstain_sticky |= step_abstain || fallback_abstain;
                     frame.partial_failure_sticky |= step_partial_failure || fallback_pf || learnt_pf;
+                    let out = if !abstained && (self.def.forbid_hearsay || s.forbid_hearsay) {
+                        self.apply_forbid_hearsay(&id, out)
+                    } else {
+                        out
+                    };
                     let mut rec = if abstained {
                         // Its output came from a fallback that abstained.
                         StepRecord::new(StepStatus::Abstained, kind, Value::Null)
@@ -2181,6 +2224,11 @@ impl Run {
                     }
                     frame.abstain_sticky |= step_abstain || fallback_abstain;
                     frame.partial_failure_sticky |= step_partial_failure || fallback_pf;
+                    let out = if !abstained && (self.def.forbid_hearsay || s.forbid_hearsay) {
+                        self.apply_forbid_hearsay(&id, out)
+                    } else {
+                        out
+                    };
                     frame.steps.insert(id, abstainable_record(abstained, StepKind::Model, out));
                 }
                 Step::Ritual(s) => {
@@ -2213,6 +2261,11 @@ impl Run {
                     if (child_secret || ctrl_secret) && !id.is_empty() {
                         frame.secret_tainted_steps.insert(id.clone());
                     }
+                    let out = if !abstained && (self.def.forbid_hearsay || s.forbid_hearsay) {
+                        self.apply_forbid_hearsay(&id, out)
+                    } else {
+                        out
+                    };
                     frame.steps.insert(id, abstainable_record(abstained, StepKind::Ritual, out));
                 }
                 Step::Each(s) => self.each(s, step_idx, scope)?,
@@ -2803,6 +2856,21 @@ impl Run {
             }
         }
         let simulated_io = self.io.simulates(op, Some(&self.core.cfg));
+        // Pitch #7 Simulation-Isolation Firewall: reject any live write carrying
+        // `@foil`, `sim=true`, or `foil_id` fail-closed before hold or dispatch.
+        if is_write
+            && !simulated_io
+            && crate::inoculation::detect_foil_marker_value(&args, 0)
+                .or_else(|| crate::inoculation::detect_foil_marker_str(&self.id))
+                .or_else(|| crate::inoculation::detect_foil_marker_str(&self.root_ritual))
+                .or_else(|| crate::inoculation::detect_foil_marker_str(op))
+                .is_some()
+        {
+            return Err(Fail::Denied(format!(
+                "{}: simulation foil marker refused in live write `{op}`",
+                crate::inoculation::E_FOIL_IN_LIVE_PATH
+            )));
+        }
         let (floor_seen, floor_denied_in_sim) = if is_write {
             let probe_auth = self.authority(&grants);
             match reagent::floor_for(self.core.cfg.mail_root.as_deref(), op, &args, &probe_auth) {
@@ -2848,6 +2916,15 @@ impl Run {
         } else {
             (false, false)
         };
+        // Pitch #6: Any inward write targeting a protected `cloister` path outside
+        // an open, non-expired `apert` window escalates deterministically to
+        // `Outcome::Held` (`held_by: "cloister_apert"`) and queues a batched `offering`.
+        let cloister_crossing = if is_write && !floor_denied_in_sim {
+            self.core.check_cloister_apert_hold(op, &args)
+        } else {
+            None
+        };
+        let cloister_apert_hold = cloister_crossing.is_some();
         let mut held_by: Vec<&'static str> = Vec::new();
         if floor_hold {
             held_by.push("floor");
@@ -2864,6 +2941,9 @@ impl Run {
         if blast_radius_ward_hold {
             held_by.push("blast_radius_ward");
         }
+        if cloister_apert_hold {
+            held_by.push("cloister_apert");
+        }
         if step_hold {
             held_by.push("step");
         }
@@ -2875,7 +2955,8 @@ impl Run {
             || unknown_hold
             || partial_failure_hold
             || taint_ward_hold
-            || blast_radius_ward_hold;
+            || blast_radius_ward_hold
+            || cloister_apert_hold;
         let tag = pact
             .filter(|_| callee_hold || caller_hold)
             .map(|(tag, _)| (tag, callee_hold, caller_hold));
@@ -2884,24 +2965,29 @@ impl Run {
         // authorized and recorded as simulated, with `would_hold`.
         let would_hold = hold && simulated_io;
         if hold && !would_hold {
-            return self
-                .hold_operation(
-                    s,
-                    sid,
-                    op,
-                    effect,
-                    &args,
-                    &preview_args,
-                    any_redacted,
-                    check.as_ref(),
-                    preview_check.as_ref(),
-                    verify_redacted,
-                    &grants,
-                    tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
-                    &held_by,
-                    scope,
-                )
-                .map(|v| (v, op_secret));
+            let held_res = self.hold_operation(
+                s,
+                sid,
+                op,
+                effect,
+                &args,
+                &preview_args,
+                any_redacted,
+                check.as_ref(),
+                preview_check.as_ref(),
+                verify_redacted,
+                &grants,
+                tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
+                &held_by,
+                scope,
+            )?;
+            if let Some((cloisters, target_paths)) = cloister_crossing {
+                if let Some(pid) = held_res["petition"].as_str() {
+                    self.core
+                        .queue_cloister_offering(pid, op, cloisters, target_paths);
+                }
+            }
+            return Ok((held_res, op_secret));
         }
 
         // Mana prices inference and contact with the world: a pure
@@ -3071,7 +3157,8 @@ impl Run {
             || held_by.contains(&"unknown")
             || held_by.contains(&"partial_failure")
             || held_by.contains(&"taint_ward")
-            || held_by.contains(&"blast_radius_ward");
+            || held_by.contains(&"blast_radius_ward")
+            || held_by.contains(&"cloister_apert");
         if unbound && !s.unbound && !floor_held {
             return Err(Fail::Invalid(format!(
                 "step {sid} hold: `{op}` has no target binding. Explicitly set `unbound: true` to allow an unbound petition."
@@ -3079,26 +3166,25 @@ impl Run {
         }
         self.check_live()?;
         let secret_ctrl = scope.is_secret_control();
-        let frame = scope.frames.last().unwrap();
-        let because: Map<String, Value> = frame
-            .steps
-            .iter()
-            .filter(|(_, v)| v.kind.produces_result())
-            .map(|(k, v)| {
-                let val = if secret_ctrl || frame.secret_tainted_steps.contains(k) {
-                    Value::String(REDACTED_SENTINEL.into())
-                } else {
-                    v.output.clone()
-                };
-                (k.clone(), val)
-            })
-            .collect();
+        let mut because = Map::new();
+        for frame in &scope.frames {
+            for (k, v) in &frame.steps {
+                if v.kind.produces_result() {
+                    let val = if secret_ctrl || frame.secret_tainted_steps.contains(k) {
+                        Value::String(REDACTED_SENTINEL.into())
+                    } else {
+                        v.output.clone()
+                    };
+                    because.insert(k.clone(), val);
+                }
+            }
+        }
         let selection: Vec<String> = self.selected.lock().unwrap().iter().cloned().collect();
         let (evidence_pins, pin_fds) = self.read_evidence.lock().unwrap().snapshot_with_fds(
             &self.flow,
-            held_by
-                .iter()
-                .any(|cause| matches!(*cause, "unknown" | "partial_failure")),
+            held_by.iter().any(|cause| {
+                matches!(*cause, "unknown" | "partial_failure" | "cloister_apert")
+            }),
         );
         let encoded_sealed =
             serde_json::to_string(&evidence_pins).map_err(|e| Fail::Failed(e.to_string()))?;

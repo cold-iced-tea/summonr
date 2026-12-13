@@ -267,6 +267,20 @@ fn collect_endorsed_schema_paths(
     }
 }
 
+fn steps_may_abort(steps: &[Step]) -> bool {
+    steps.iter().any(|s| {
+        s.operation.as_deref() == Some("data.assert")
+            || s.then.as_deref().is_some_and(steps_may_abort)
+            || s.otherwise.as_deref().is_some_and(steps_may_abort)
+            || s.unknown.as_deref().is_some_and(steps_may_abort)
+            || s.cases
+                .as_ref()
+                .is_some_and(|cases| cases.values().any(|b| steps_may_abort(b)))
+            || s.steps.as_deref().is_some_and(steps_may_abort)
+            || s.fallback.as_deref().is_some_and(steps_may_abort)
+    })
+}
+
 fn value_has_template_ref(value: &Value) -> bool {
     match value {
         Value::String(s) => scan_template(s)
@@ -963,17 +977,18 @@ impl V<'_, '_> {
         }
     }
 
-    fn steps(&mut self, steps: &[Step], prefix: &str) {
+    fn steps(&mut self, steps: &[Step], prefix: &str) -> Option<Source> {
         if steps.is_empty() {
-            return;
+            return None;
         }
         if self.nesting >= MAX_STEP_NESTING {
             self.errors.push(format!(
                 "step {prefix}: step nesting exceeds {MAX_STEP_NESTING} levels"
             ));
-            return;
+            return None;
         }
         self.nesting += 1;
+        let mut block_source: Option<Source> = None;
         for (i, s) in steps.iter().enumerate() {
             let label = s.id.clone().unwrap_or_else(|| format!("#{}", i + 1));
             let at = if prefix.is_empty() {
@@ -1093,8 +1108,14 @@ impl V<'_, '_> {
                     let (ty, source) = self.each(s, &at);
                     (ty, Sources { whole: source, ..Sources::default() })
                 }
-                Kind::If => (self.branch(s, &at), Sources::default()),
-                Kind::Match => (self.match_branch(s, &at), Sources::default()),
+                Kind::If => {
+                    let (ty, source) = self.branch(s, &at);
+                    (ty, Sources { whole: source, ..Sources::default() })
+                }
+                Kind::Match => {
+                    let (ty, source) = self.match_branch(s, &at);
+                    (ty, Sources { whole: source, ..Sources::default() })
+                }
             };
             if kind != Kind::Operation {
                 sources.whole = Source::combine(sources.whole, self.branch_source);
@@ -1125,7 +1146,7 @@ impl V<'_, '_> {
                     ));
                 } else {
                     self.ids.push(BTreeMap::new());
-                    self.steps(fb, &format!("{at}/fallback"));
+                    let fb_all_source = self.steps(fb, &format!("{at}/fallback"));
                     let fb_ids = self.ids.pop().unwrap();
                     let last = fb
                         .last()
@@ -1135,6 +1156,10 @@ impl V<'_, '_> {
                         out_ty = Ty::Any;
                     }
                     let fb_sources = last.map(|(_, origins)| origins);
+                    let fb_any = Source::combine(
+                        fb_sources.and_then(Sources::any),
+                        fb_all_source,
+                    );
                     if kind == Kind::Model {
                         // A model step with fallback keeps endorsement ONLY where the
                         // fallback produces the exact same enforced enum; otherwise Raw.
@@ -1144,8 +1169,7 @@ impl V<'_, '_> {
                                     && fb_s.whole_enum == sources.whole_enum
                             });
                         if !keep_whole {
-                            let fb_dep = fb_sources.and_then(Sources::any);
-                            let id = Source::combine(sources.whole, fb_dep)
+                            let id = Source::combine(sources.whole, fb_any)
                                 .map(|s| s.id)
                                 .unwrap_or_else(|| self.context.dependency(label(), None));
                             sources.whole = Some(Source::raw(id));
@@ -1170,13 +1194,11 @@ impl V<'_, '_> {
                         sources.fields = kept_fields;
                         sources.field_enums = kept_enums;
                     } else {
-                        sources.whole = Source::combine(
-                            sources.whole,
-                            fb_sources.and_then(Sources::any),
-                        );
+                        sources.whole = Source::combine(sources.whole, fb_any);
                     }
                 }
             }
+            block_source = Source::combine(block_source, sources.any());
             if let Some(id) = &s.id {
                 if kind != Kind::Model {
                     if let Some(whole) = sources.whole {
@@ -1196,36 +1218,46 @@ impl V<'_, '_> {
             }
         }
         self.nesting -= 1;
+        block_source
     }
 
-    fn branch(&mut self, s: &Step, at: &str) -> Ty {
+    fn branch(&mut self, s: &Step, at: &str) -> (Ty, Option<Source>) {
         let source = self.check_cond(
             s.cond.as_deref().unwrap_or(""),
             &format!("step {at}"),
             None,
         );
         let outer_source = self.branch_source;
-        self.branch_source = Source::combine(source, outer_source);
+        let combined = Source::combine(source, outer_source);
         if s.then.is_none() {
             self.errors.push(format!("step {at}: `if` needs `then`"));
         }
         let existing: BTreeSet<_> = self.ids.last().unwrap().keys().cloned().collect();
+        let mut branch_taint = source;
+        let mut post_source = outer_source;
         for branch in [&s.then, &s.otherwise, &s.unknown].into_iter().flatten() {
             // A branch's ids are visible afterwards; a branch not
             // taken leaves them skipped with a null output.
-            self.steps(branch, at);
+            self.branch_source = combined;
+            let step_taint = self.steps(branch, at);
+            branch_taint = Source::combine(branch_taint, step_taint);
+            // What an aborting branch (`assert` / `fail`) conditioned on stays
+            // a premise of whatever follows in the enclosing block.
+            if steps_may_abort(branch) {
+                post_source = Source::combine(post_source, self.branch_source);
+            }
         }
-        self.branch_source = outer_source;
+        self.branch_source = post_source;
         let frame = self.ids.last_mut().unwrap();
         for (k, (ty, _)) in frame.iter_mut() {
             if !existing.contains(k) {
                 *ty = nullable(ty.clone());
             }
         }
-        Ty::Null
+        (Ty::Null, branch_taint)
     }
 
-    fn match_branch(&mut self, s: &Step, at: &str) -> Ty {
+    fn match_branch(&mut self, s: &Step, at: &str) -> (Ty, Option<Source>) {
         let src_expr = s.match_expr.as_deref().unwrap_or("");
         let scrutinee_source = match parse_expr(src_expr) {
             Ok(e) => {
@@ -1248,7 +1280,7 @@ impl V<'_, '_> {
         };
         let Some(cases) = &s.cases else {
             self.errors.push(format!("step {at}: `match` needs `cases`"));
-            return Ty::Null;
+            return (Ty::Null, scrutinee_source);
         };
         if cases.is_empty() {
             self.errors
@@ -1262,22 +1294,26 @@ impl V<'_, '_> {
             }
         }
         let outer_source = self.branch_source;
-        self.branch_source = Source::combine(scrutinee_source, outer_source);
+        let combined = Source::combine(scrutinee_source, outer_source);
         let existing: BTreeSet<_> = self.ids.last().unwrap().keys().cloned().collect();
-        for branch in cases.values() {
-            self.steps(branch, at);
+        let mut branch_taint = scrutinee_source;
+        let mut post_source = outer_source;
+        for branch in cases.values().chain(s.otherwise.iter()) {
+            self.branch_source = combined;
+            let step_taint = self.steps(branch, at);
+            branch_taint = Source::combine(branch_taint, step_taint);
+            if steps_may_abort(branch) {
+                post_source = Source::combine(post_source, self.branch_source);
+            }
         }
-        if let Some(otherwise) = &s.otherwise {
-            self.steps(otherwise, at);
-        }
-        self.branch_source = outer_source;
+        self.branch_source = post_source;
         let frame = self.ids.last_mut().unwrap();
         for (k, (ty, _)) in frame.iter_mut() {
             if !existing.contains(k) {
                 *ty = nullable(ty.clone());
             }
         }
-        Ty::Null
+        (Ty::Null, branch_taint)
     }
 
     fn check_get_path(&mut self, path: Option<&Value>, at: &str) {
@@ -2179,7 +2215,7 @@ impl V<'_, '_> {
         });
         self.vars.push((var, item_ty, item_source));
         let body_from = self.effects.len();
-        self.steps(body, at);
+        let body_source = self.steps(body, at);
         self.vars.pop();
         // Decided from the body, children included: an iteration spends an
         // item only when the body can do something that is not pure.
@@ -2202,7 +2238,7 @@ impl V<'_, '_> {
         });
         let body_all = self.ids.pop().unwrap_or_default();
         let loop_source = Source::combine(
-            source_dependency,
+            Source::combine(source_dependency, body_source),
             body_all.values().fold(None, |acc, (_, sources)| Source::combine(acc, sources.any())),
         );
         let steps_status = body_all
@@ -2432,12 +2468,13 @@ fn validate_inner(
     for (k, val) in &def.ret {
         let t = v.check_values(val, &format!("return `{k}`"));
         ret_fields.insert(k.clone(), t);
-        if let Some(source) = v.value_source(val) {
+        if let Some(source) = Source::combine(v.value_source(val), v.branch_source) {
             return_sources.insert(vec![k.clone()], source);
         }
     }
     // Checked after `return`, so neither the return value nor a main step
     // can name a cleanup step, and cleanup sees every main step.
+    v.branch_source = None;
     v.steps(&def.finally, "finally");
     v.check_zero_request_budget();
     let inferred_ret = Ty::Obj {
@@ -2847,4 +2884,271 @@ pub fn model_sites(def: &Ritual, resolve: Resolver, invocation: Option<&str>) ->
     collect(&def.steps, def, resolve, invocation, 0, &mut out);
     collect(&def.finally, def, resolve, invocation, 0, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ritual::parse_file;
+    use summonr_proto::tool::{ToolMeta, ToolSpec};
+
+    const DATA_ASSERT: ToolSpec = ToolSpec::pure("data", "assert", "assert condition");
+    const DATA_VALUE: ToolSpec = ToolSpec::pure("data", "value", "literal value");
+    const FILE_READ: ToolSpec = ToolSpec::read("file", "read_text", "read text");
+    const FILE_WRITE: ToolSpec = ToolSpec {
+        reagent: "file",
+        name: "write_text",
+        effect: "write",
+        determinism: "nondeterministic",
+        description: "write text",
+        targets: &["root", "path"],
+        segment_targets: &["path"],
+        bindable: true,
+    };
+
+    struct IfcTestCatalog;
+    impl ToolCatalog for IfcTestCatalog {
+        fn tool_meta(&self, reagent: &str, tool: &str) -> Option<ToolMeta> {
+            match (reagent, tool) {
+                ("data", "assert") => Some(ToolMeta::from(&DATA_ASSERT)),
+                ("data", "value") => Some(ToolMeta::from(&DATA_VALUE)),
+                ("file", "read_text") => Some(ToolMeta::from(&FILE_READ)),
+                ("file", "write_text") => Some(ToolMeta::from(&FILE_WRITE)),
+                _ => None,
+            }
+        }
+
+        fn output_type(
+            &self,
+            op: &str,
+            _args: Option<&BTreeMap<String, Value>>,
+            _arg_types: &BTreeMap<String, Ty>,
+        ) -> Option<Ty> {
+            match op {
+                "data.assert" => Some(Ty::Null),
+                "data.value" | "file.read_text" => Some(Ty::Str),
+                "file.write_text" => Some(Ty::Obj {
+                    fields: BTreeMap::new(),
+                    closed: false,
+                }),
+                _ => None,
+            }
+        }
+
+        fn can_bind(&self, op: &str, _args: &Value) -> bool {
+            op == "file.write_text"
+        }
+    }
+
+    #[test]
+    fn assert_propagates_model_control_flow_taint_to_write_target() {
+        let yaml = r#"
+ritual: assert-ifc-test
+description: assert control-flow taint regression
+model: mock/keyword
+reagents:
+  file:
+    select: [read_text, write_text]
+requires:
+  - reagent: file
+    action: read_text
+  - reagent: file
+    action: write_text
+steps:
+  - id: m
+    model:
+      prompt: "say go"
+  - assert: "steps.m.output == 'go'"
+  - id: target
+    operation: data.value
+    arguments:
+      value: "out.txt"
+  - id: w
+    operation: file.write_text
+    arguments:
+      root: "/work/alice"
+      path: "${steps.target.output}"
+      content: "hello"
+return:
+  ok: true
+"#;
+        let def = parse_file(yaml).expect("parse ritual");
+        let errs = validate_with_catalog(&def, &|_, _| None, &IfcTestCatalog, 8)
+            .expect_err("assert after model must taint subsequent write target");
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("the write target depends on model output")),
+            "expected IFC write-target rejection, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_non_last_model_step_propagates_taint_to_write_target() {
+        let yaml = r#"
+ritual: fallback-non-last-ifc-test
+description: fallback non-last model taint regression
+model: mock/keyword
+reagents:
+  file:
+    select: [read_text, write_text]
+requires:
+  - reagent: file
+    action: read_text
+  - reagent: file
+    action: write_text
+steps:
+  - id: p
+    operation: file.read_text
+    arguments:
+      root: "/work/alice"
+      path: "seed.txt"
+    fallback:
+      - id: m
+        model:
+          prompt: "decide"
+      - assert: "steps.m.output == 'go'"
+      - id: chosen
+        operation: data.value
+        arguments:
+          value: "out.txt"
+  - id: w
+    operation: file.write_text
+    arguments:
+      root: "/work/alice"
+      path: "${steps.p.output}"
+      content: "hello"
+return:
+  ok: true
+"#;
+        let def = parse_file(yaml).expect("parse ritual");
+        let errs = validate_with_catalog(&def, &|_, _| None, &IfcTestCatalog, 8)
+            .expect_err("fallback with model + assert + data.value must taint write target");
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("the write target depends on model output")),
+            "expected IFC write-target rejection, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_anonymous_if_last_step_propagates_taint_to_write_target() {
+        let yaml = r#"
+ritual: fallback-anon-if-ifc-test
+description: fallback anonymous if last step taint regression
+model: mock/keyword
+reagents:
+  file:
+    select: [read_text, write_text]
+requires:
+  - reagent: file
+    action: read_text
+  - reagent: file
+    action: write_text
+steps:
+  - id: p
+    operation: file.read_text
+    arguments:
+      root: "/work/alice"
+      path: "seed.txt"
+    fallback:
+      - id: m
+        model:
+          prompt: "decide"
+      - if: "steps.m.output == 'go'"
+        then:
+          - id: branch_val
+            operation: data.value
+            arguments:
+              value: "out.txt"
+  - id: w
+    operation: file.write_text
+    arguments:
+      root: "/work/alice"
+      path: "${steps.p.output}"
+      content: "hello"
+return:
+  ok: true
+"#;
+        let def = parse_file(yaml).expect("parse ritual");
+        let errs = validate_with_catalog(&def, &|_, _| None, &IfcTestCatalog, 8)
+            .expect_err("fallback ending in anonymous if after model must taint write target");
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("the write target depends on model output")),
+            "expected IFC write-target rejection, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn non_aborting_if_does_not_falsely_taint_following_literal_write_target() {
+        let yaml = r#"
+ritual: non-aborting-if-clean-test
+description: non-aborting if must not taint unrelated subsequent step
+model: mock/keyword
+reagents:
+  file:
+    select: [read_text, write_text]
+requires:
+  - reagent: file
+    action: read_text
+  - reagent: file
+    action: write_text
+steps:
+  - id: m
+    model:
+      prompt: "decide"
+  - if: "steps.m.output == 'go'"
+    then:
+      - id: note
+        operation: data.value
+        arguments:
+          value: "went"
+  - id: target
+    operation: data.value
+    arguments:
+      value: "safe.txt"
+  - id: w
+    operation: file.write_text
+    arguments:
+      root: "/work/alice"
+      path: "${steps.target.output}"
+      content: "hello"
+return:
+  ok: true
+"#;
+        let def = parse_file(yaml).expect("parse ritual");
+        validate_with_catalog(&def, &|_, _| None, &IfcTestCatalog, 8)
+            .expect("non-aborting if should not taint unrelated following write target");
+    }
+
+    #[test]
+    fn whet_r29_suggest_tool_switch_and_arg_grounded_aliases() {
+        // Kills foil-summonr-99d7ec90 (L29: `k.as_str() == "switch"` -> `!=`):
+        let known_switch: Vec<String> = vec!["trim".into(), "switch".into()];
+        assert_eq!(suggest_tool("match", &known_switch), Some("switch"));
+        let without_switch: Vec<String> = vec!["trim".into()];
+        assert_eq!(suggest_tool("cond", &without_switch), None);
+
+        // Kills foil-summonr-57e5300f (L34: `k.as_str() == "arg_grounded"` -> `!=`):
+        let known_arg: Vec<String> = vec!["trim".into(), "arg_grounded".into()];
+        assert_eq!(suggest_tool("dung", &known_arg), Some("arg_grounded"));
+        let without_arg: Vec<String> = vec!["trim".into()];
+        assert_eq!(suggest_tool("tribunal", &without_arg), None);
+    }
+
+    #[test]
+    fn whet_r35_suggest_tool_json_alias_and_max_edit_distance_boundary() {
+        // Kills foil-summonr-0ae2bf74 (L39: `k.as_str() == "canonical_json"` -> `!=`):
+        let known_json: Vec<String> = vec!["trim".into(), "canonical_json".into()];
+        assert_eq!(suggest_tool("to_json", &known_json), Some("canonical_json"));
+        let without_json: Vec<String> = vec!["trim".into()];
+        assert_eq!(suggest_tool("to_json", &without_json), None);
+
+        // Kills foil-summonr-bcb92373 (L47: `if d <= max_d` -> `if d < max_d`):
+        // edit_distance("abcd", "abxy") == 2 == max_d ((4.max(4) / 2).max(2)).
+        let exact_max_d: Vec<String> = vec!["abxy".into()];
+        assert_eq!(suggest_tool("abcd", &exact_max_d), Some("abxy"));
+        let over_max_d: Vec<String> = vec!["wxyz".into()];
+        assert_eq!(suggest_tool("abcd", &over_max_d), None);
+    }
 }

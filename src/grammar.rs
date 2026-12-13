@@ -125,6 +125,12 @@ pub struct Op {
     pub seq: Option<u64>,
     /// With `scope show` (`charter show`): show effective chain-met scope.
     pub effective: bool,
+    /// Maximum tool-call budget for `inquest` (`tribunal`).
+    pub budget: Option<String>,
+    /// Target cloister name for `apert open` (`window open`).
+    pub cloister: Option<String>,
+    /// Duration for `apert open` (`window open`), e.g. `30m`, `1h`.
+    pub apert_for: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -325,6 +331,13 @@ pub const VERBS: &[VerbDef] = &[
     VerbDef::new("petition", "approval", HelpGroup::Permissions, TargetKind::None, Arity::Contextual, "Review held actions and requests for standing permission. Permit or deny by ID or all; emend (correct) to deny with the right answer"),
     VerbDef::new("offering", "proposal", HelpGroup::Permissions, TargetKind::None, Arity::Max(2, "commands act on one ID or FILE at a time"), "Submit and review proposed rituals: submit FILE [--revises VERSION], list, show ID, accept ID [--confirm], reject ID"),
     VerbDef::new("cantrip", "helper", HelpGroup::Permissions, TargetKind::None, Arity::Max(2, "cantrip takes at most 2 positional words"), "Pure zero-grant helpers: learn FILE, list, cast NAME, forget NAME"),
+    VerbDef::new("temper", "select", HelpGroup::Permissions, TargetKind::Required("a candidate JSON file"), Arity::Max(1, "takes one candidate JSON file"), "Thymic selection gate: test a cantrip (zero-mana guard) candidate against banes (antigenic failure signatures), clean epitaphs, and scry pierce (proof | gilt); supports wane (auto-demotion to advisory)"),
+    VerbDef::new("inquest", "tribunal", HelpGroup::Permissions, TargetKind::Required("a petition ID"), Arity::Max(1, "takes one petition ID"), "Bounded zero-mana tool-backed verification tribunal: surfaces writs (indexed prior owner rulings), gathers hash-pinned tallies, and strikes unpinned hearsay claims"),
+    VerbDef::new("brace", "harden", HelpGroup::Permissions, TargetKind::Required("a fault JSON file"), Arity::Max(1, "takes one fault JSON file"), "Preemptive owner-approved hardening proposal for a rising-strain fault (precursor stress from 0-mana FOQA tremors / rolling strain): synthesizes an unactivated offering candidate routed through temper (proof | gilt)"),
+    VerbDef::new("repute", "calibration", HelpGroup::Records, TargetKind::Required("a subject name"), Arity::Max(1, "takes one subject name"), "Inspect actuarial repute (signed-epitaph calibration score), earned stipend (<= owner hard ceiling), reliability bins, and forfeit / ward snap-back state (UNKNOWN / abstain carries zero wager)"),
+    VerbDef::new("apert", "window", HelpGroup::Permissions, TargetKind::None, Arity::Max(1, "takes `open`, `close`, or `status`"), "Owner-opened change window for slow-clock inner cloisters (stability-tier code boundaries in .scry-wards.toml): open --cloister NAME [--for DUR], close (verifies every vow via scry pierce), status"),
+    VerbDef::new("feint", "inoculate", HelpGroup::Testing, TargetKind::Optional, Arity::Max(1, "takes at most one foil JSON file"), "Bounded --simulate inoculation run executing AST-forged foil mutants (@foil sim=true) ahead of apert with zero live side effects; records missed blind spots as lapses"),
+    VerbDef::new("whet", "sharpen", HelpGroup::Permissions, TargetKind::Required("a lapse ID"), Arity::Max(1, "takes one lapse ID"), "Inoculation sharpening pipeline: feeds a caught lapse into a synthetic bane routed through temper (proof | gilt) without auto-activating"),
     VerbDef::new("glean", "sample", HelpGroup::Testing, TargetKind::Required("a ritual name"), Arity::Max(2, "takes a ritual name and an optional count"), "Sample real runs of a ritual as unlabeled assay cases"),
     VerbDef::new("mcp", "", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Contextual, "Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR`"),
     VerbDef::new("core", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(1, "takes at most one action: status, stop, or restart"), "Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it").no_clauses(),
@@ -671,7 +684,7 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::bool_flag("r-core", Some("r-core"), "r-core", ClauseScope::Verb("exhume"), |op| op.r_core, |op| &mut op.r_core, "r-core", "r-core", "--r-core", "Export only verify-clean, leyline_claims == TRUE, S7-scrubbed R_core trajectories"),
     ClauseDef::bool_flag("explaining", Some("explaining"), "explain", ClauseScope::Verb("petition"), |op| op.explain, |op| &mut op.explain, "explaining", "explaining", "--explain", "Include an advisory-only petition-brief/1 explanation"),
     ClauseDef::bool_flag("yes", Some("yes"), "yes", ClauseScope::Verb("demo"), |op| op.yes, |op| &mut op.yes, "yes", "yes", "--yes", "Approve the held demo write without prompting"),
-    ClauseDef::value("repo", "repo", "repo", ClauseScope::Verb("demo"), |op| &op.demo_repo, |op| &mut op.demo_repo, "repo PATH", "the demo repository", "repo PATH", "--repo PATH", "Read history from this Git checkout"),
+    ClauseDef::value("repo", "repo", "repo", ClauseScope::Verbs(&["demo", "temper", "inquest", "brace", "apert", "whet"]), |op| &op.demo_repo, |op| &mut op.demo_repo, "repo PATH", "the repository path", "repo PATH", "--repo PATH", "Repository path for demo, temper, inquest, brace, apert, or whet"),
     ClauseDef::bool_flag("boundaries", Some("boundaries"), "boundaries", ClauseScope::Verb("demo"), |op| op.boundaries, |op| &mut op.boundaries, "boundaries", "boundaries", "--boundaries", "Run the prompt injection and budget demo"),
     ClauseDef::bool_flag("benchmark", Some("benchmark"), "benchmark", ClauseScope::Verb("demo"), |op| op.benchmark, |op| &mut op.benchmark, "benchmark", "benchmark", "--benchmark", "Run the 5-question TAT-QA arithmetic benchmark live with your model"),
     ClauseDef::bool_flag("unbound", Some("unbound"), "unbound", ClauseScope::VerbSub("petition", &["permit"]), |op| op.unbound, |op| &mut op.unbound, "unbound", "unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
@@ -716,6 +729,9 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::value("expires", "expires", "expires", ClauseScope::VerbSub("org", &["charter"]), |op| &op.expires, |op| &mut op.expires, "expires 30d", "the expiry duration", "expires DUR", "--expires DUR", "With org charter: charter lifetime duration (e.g. 30d)"),
     ClauseDef::custom("seq", Some("seq"), "seq", ClauseScope::VerbSub("org", &["charter"]), true, "seq N", "--seq N", "With org charter: charter sequence number (default 1)"),
     ClauseDef::bool_flag("effective", Some("effective"), "effective", ClauseScope::VerbSub("charter", &["show"]), |op| op.effective, |op| &mut op.effective, "effective", "effective", "--effective", "With scope show (charter show): show effective chain-met scope"),
+    ClauseDef::value("budget", "budget", "budget", ClauseScope::Verb("inquest"), |op| &op.budget, |op| &mut op.budget, "budget 4", "the tool-call budget", "budget N", "--budget N", "With inquest (bounded zero-mana verification tribunal): max read-only tool calls (1..=8)"),
+    ClauseDef::value("cloister", "cloister", "cloister", ClauseScope::VerbSub("apert", &["open"]), |op| &op.cloister, |op| &mut op.cloister, "cloister inner-authority", "the cloister name", "cloister NAME", "--cloister NAME", "With apert open: stability-tier cloister boundary to open"),
+    ClauseDef::value("for", "for", "for", ClauseScope::VerbSub("apert", &["open"]), |op| &op.apert_for, |op| &mut op.apert_for, "for 30m", "the window duration", "for DUR", "--for DUR", "With apert open: duration before the apert window expires fail-closed (default 1h)"),
     ClauseDef::bool_flag("help", None, "help", ClauseScope::Global, |op| op.help, |op| &mut op.help, "help", "", "", ""),
 ];
 
@@ -1239,7 +1255,10 @@ fn validate_command_constraints(
             }
         }
     }
-    if op.timeout.is_some() && !op.wait && !matches!(op.verb.as_str(), "await" | "petition") {
+    if op.timeout.is_some()
+        && !op.wait
+        && !matches!(op.verb.as_str(), "await" | "petition" | "inquest" | "feint")
+    {
         return Err(cur.err(
             cur.clause_index("within"),
             "a wait timeout needs a waiting command; add `--wait` or `then return`",
@@ -1485,7 +1504,7 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
     for (clause, allowed, message) in [
         ("recording", verb == "invoke", "recording is valid only with invoke"),
         ("replaying", verb == "invoke", "replaying is valid only with invoke"),
-        ("simulating", verb == "invoke", "simulating is valid only with invoke"),
+        ("simulating", matches!(verb, "invoke" | "feint"), "simulating is valid only with invoke or feint"),
         ("tsa-ca", verb == "verify", "tsa-ca is valid only with verify"),
         ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary" | "org" | "presence" | "owner"),
             "key is valid only with familiar, peer, verify, witness, pact, audit, operator, reliquary, org, presence, or owner"),
@@ -1561,6 +1580,12 @@ fn parse_clauses(
 
     while let Some(tok) = cur.next() {
         let pos = cur.i - 1;
+        if tok == "--" {
+            while let Some(rest) = cur.next() {
+                op.positionals.push(rest.to_string());
+            }
+            break;
+        }
         let (name, attached, is_flag) = if let Some(rest) = tok.strip_prefix("--") {
             match rest.split_once('=') {
                 Some((n, v)) => (n, Some(v), true),
@@ -3003,5 +3028,142 @@ mod tests {
         let fl_rc = p("dataset export ./out.jsonl --r-core").unwrap();
         assert_eq!(kw_rc, fl_rc);
         assert!(kw_rc.r_core);
+    }
+
+    #[test]
+    fn temper_and_inquest_have_paired_keyword_and_flag_spellings() {
+        let t_kw = p("temper ./cand.json repo ./my-repo").unwrap();
+        let t_fl = p("temper ./cand.json --repo ./my-repo").unwrap();
+        let t_pl = p("select ./cand.json --repo ./my-repo").unwrap();
+        assert_eq!(t_kw, t_fl);
+        assert_eq!(t_kw, t_pl);
+        assert_eq!(t_kw.verb, "temper");
+        assert_eq!(t_kw.positionals, ["./cand.json"]);
+        assert_eq!(t_kw.demo_repo.as_deref(), Some("./my-repo"));
+
+        let i_kw = p("inquest p-1234 repo ./my-repo budget 4 within 5s").unwrap();
+        let i_fl = p("inquest p-1234 --repo ./my-repo --budget 4 --timeout 5s").unwrap();
+        let i_pl = p("tribunal p-1234 --repo ./my-repo --budget 4 --timeout 5s").unwrap();
+        assert_eq!(i_kw, i_fl);
+        assert_eq!(i_kw, i_pl);
+        assert_eq!(i_kw.verb, "inquest");
+        assert_eq!(i_kw.positionals, ["p-1234"]);
+        assert_eq!(i_kw.demo_repo.as_deref(), Some("./my-repo"));
+        assert_eq!(i_kw.budget.as_deref(), Some("4"));
+        assert_eq!(i_kw.timeout.as_deref(), Some("5s"));
+
+        // Round-trip render in both Keyword and Flag styles.
+        for cmd in [
+            "temper ./cand.json repo ./my-repo",
+            "inquest p-1234 repo ./my-repo budget 4 within 5s",
+        ] {
+            let op = p(cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            for style in [Style::Keyword, Style::Flag] {
+                let rendered = render(&op, style);
+                let again = parse(&rendered)
+                    .unwrap_or_else(|e| panic!("{cmd} rendered as {style:?} ({rendered:?}): {e}"));
+                assert_eq!(op, again, "{cmd} as {style:?} ({rendered:?})");
+            }
+        }
+
+        // `budget` is rejected on `temper`.
+        assert!(p("temper ./cand.json --budget 4").is_err());
+
+        // Pitch #4: `brace` / `harden` paired keyword + flag + round-trip.
+        let b_kw = p("brace ./fault.json repo ./my-repo").unwrap();
+        let b_fl = p("brace ./fault.json --repo ./my-repo").unwrap();
+        let b_pl = p("harden ./fault.json --repo ./my-repo").unwrap();
+        assert_eq!(b_kw, b_fl);
+        assert_eq!(b_kw, b_pl);
+        assert_eq!(b_kw.verb, "brace");
+        assert_eq!(b_kw.positionals, ["./fault.json"]);
+        assert_eq!(b_kw.demo_repo.as_deref(), Some("./my-repo"));
+        for style in [Style::Keyword, Style::Flag] {
+            let rendered = render(&b_kw, style);
+            let again = parse(&rendered).unwrap();
+            assert_eq!(b_kw, again);
+        }
+        assert!(p("brace ./fault.json --budget 4").is_err());
+
+        // Pitch #5: `repute` / `calibration` paired spellings.
+        let p_kw = p("repute familiar-bot").unwrap();
+        let p_pl = p("calibration familiar-bot").unwrap();
+        assert_eq!(p_kw, p_pl);
+        assert_eq!(p_kw.verb, "repute");
+        assert_eq!(p_kw.positionals, ["familiar-bot"]);
+
+        // Pitch #6: `apert` / `window` paired keyword + flag + round-trip.
+        let a_kw = p("apert open cloister inner-authority for 30m repo ./my-repo").unwrap();
+        let a_fl = p("apert open --cloister inner-authority --for 30m --repo ./my-repo").unwrap();
+        let a_pl = p("window open --cloister inner-authority --for 30m --repo ./my-repo").unwrap();
+        assert_eq!(a_kw, a_fl);
+        assert_eq!(a_kw, a_pl);
+        assert_eq!(a_kw.verb, "apert");
+        assert_eq!(a_kw.positionals, ["open"]);
+        assert_eq!(a_kw.cloister.as_deref(), Some("inner-authority"));
+        assert_eq!(a_kw.apert_for.as_deref(), Some("30m"));
+        assert_eq!(a_kw.demo_repo.as_deref(), Some("./my-repo"));
+        let ac_kw = p("apert close repo ./my-repo").unwrap();
+        let ac_fl = p("window close --repo ./my-repo").unwrap();
+        assert_eq!(ac_kw, ac_fl);
+        assert_eq!(ac_kw.verb, "apert");
+        assert_eq!(ac_kw.positionals, ["close"]);
+        for cmd in [
+            "apert open cloister inner-authority for 30m repo ./my-repo",
+            "apert close repo ./my-repo",
+            "apert status",
+        ] {
+            let op = p(cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            for style in [Style::Keyword, Style::Flag] {
+                let rendered = render(&op, style);
+                let again = parse(&rendered).unwrap();
+                assert_eq!(op, again, "{cmd} as {style:?} ({rendered:?})");
+            }
+        }
+        assert!(p("apert close --cloister inner-authority").is_err());
+
+        // Pitch #7: `feint` / `inoculate` and `whet` / `sharpen` paired keyword + flag + round-trip.
+        let f_kw = p("feint ./foil.json simulating within 5s").unwrap();
+        let f_fl = p("feint ./foil.json --simulate --timeout 5s").unwrap();
+        let f_pl = p("inoculate ./foil.json --simulate --timeout 5s").unwrap();
+        assert_eq!(f_kw, f_fl);
+        assert_eq!(f_kw, f_pl);
+        assert_eq!(f_kw.verb, "feint");
+        assert_eq!(f_kw.positionals, ["./foil.json"]);
+        assert!(f_kw.simulate);
+        assert_eq!(f_kw.timeout.as_deref(), Some("5s"));
+
+        let w_kw = p("whet lapse-1 repo ./my-repo").unwrap();
+        let w_fl = p("whet lapse-1 --repo ./my-repo").unwrap();
+        let w_pl = p("sharpen lapse-1 --repo ./my-repo").unwrap();
+        assert_eq!(w_kw, w_fl);
+        assert_eq!(w_kw, w_pl);
+        assert_eq!(w_kw.verb, "whet");
+        assert_eq!(w_kw.positionals, ["lapse-1"]);
+        assert_eq!(w_kw.demo_repo.as_deref(), Some("./my-repo"));
+        for cmd in [
+            "feint ./foil.json simulating within 5s",
+            "whet lapse-1 repo ./my-repo",
+        ] {
+            let op = p(cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            for style in [Style::Keyword, Style::Flag] {
+                let rendered = render(&op, style);
+                let again = parse(&rendered).unwrap();
+                assert_eq!(op, again, "{cmd} as {style:?} ({rendered:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn r24_0002_double_dash_stops_flag_parsing_for_petition_and_proposal() {
+        let pet = p("petition permit --json -- --all").unwrap();
+        assert!(pet.json);
+        assert!(!pet.all, "--all after `--` must not set op.all");
+        assert_eq!(pet.positionals, ["permit", "--all"]);
+
+        let prop = p("proposal accept --confirm --json -- prop-123").unwrap();
+        assert!(prop.json);
+        assert!(prop.confirm);
+        assert_eq!(prop.positionals, ["accept", "prop-123"]);
     }
 }

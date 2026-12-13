@@ -442,6 +442,19 @@ fn n2_familiar_single_identity_across_signed_agent_sock_and_apply() {
 fn n3_pact_callee_runs_in_rbac_and_org_mode() {
     for mode in [BaselineMode::Rbac, BaselineMode::Org] {
         let h = setup_mode_home(mode);
+        let p_ok_key = {
+            let db = h.core.db.lock().unwrap();
+            let id: String = db
+                .query_row(
+                    "SELECT id FROM pacts WHERE name='p-ok' AND side='callee'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let terms = super::pacts::terms_of(&db, &id).unwrap();
+            crate::keys::PublicKey::parse(&terms.caller).unwrap()
+        };
+        let _ck = super::principal::CounterpartyKeyGuard::enter(p_ok_key);
         let pact = PrincipalId::Pact("p-ok".into());
         let need = file_read_grant("/work");
         h.core
@@ -1764,6 +1777,21 @@ fn evaluate_baseline_row(
 ) -> bool {
     let h = &homes.iter().find(|(m, _)| *m == mode).unwrap().1;
     let who = principal_for_baseline(mode, principal);
+    let _ck = if matches!(principal, BaselinePrincipal::PactPinned) {
+        let db = h.core.db.lock().unwrap();
+        let id: String = db
+            .query_row(
+                "SELECT id FROM pacts WHERE name='p-ok' AND side='callee'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let terms = super::pacts::terms_of(&db, &id).unwrap();
+        let key = crate::keys::PublicKey::parse(&terms.caller).unwrap();
+        Some(super::principal::CounterpartyKeyGuard::enter(key))
+    } else {
+        None
+    };
     let read_need = file_read_grant("/work");
     let write_need = crate::reagent::need("file", "write_text", &[("root", "/work")], &[]);
     let pure_need = data_pure_grant();
@@ -4032,4 +4060,759 @@ fn a_stage_whose_inputs_cannot_be_rendered_fails_the_rite() {
     };
     assert!(err.message.contains("refer to a large value once"), "{}", err.message);
     assert_eq!(status(), "failed");
+}
+
+/// Bandit Bob R10 #1 (`summonr-wave3-bb-r10-0001`):
+/// `Core::attune_probe` must enforce `Act::Attune { provider }` for scoped
+/// operators and unsigned `PrincipalId::Agent`, refusing disallowed providers
+/// before any probe executes.
+#[test]
+fn bb_r10_0001_attune_probe_enforces_act_attune_for_operators_and_agent() {
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    let op_scope = scope(&["*"], &["attune.probe"], vec![]);
+    let op_key = keys::generate();
+    let c = make_charter(
+        &org.root,
+        &org.root,
+        "scoped-op",
+        CharterKind::Summoner,
+        &op_key,
+        Custody::Device,
+        "root",
+        None,
+        op_scope,
+        1,
+    );
+    org.admit_charter(c);
+    org.activate();
+
+    // Narrow operator local_scope.providers to `ollama` only.
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "operator:scoped-op",
+            "local_scope": {"providers": ["ollama"]},
+        }),
+    )
+    .unwrap();
+
+    // Operator probing disallowed `openai/gpt-4o` must fail with not_authorized (exit 4).
+    let op_err = h
+        .core
+        .dispatch_operator(
+            "scoped-op",
+            None,
+            "attune.probe",
+            json!({"model": "openai/gpt-4o"}),
+        )
+        .unwrap_err();
+    assert_eq!(op_err.code, "not_authorized", "{op_err:?}");
+    assert_eq!(op_err.exit, 4, "{op_err:?}");
+
+    // Narrow Agent's local_scope.providers to `ollama` only; probing `openai/gpt-4o`
+    // must fail with not_authorized (exit 4).
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "agent",
+            "local_scope": {"providers": ["ollama"]},
+        }),
+    )
+    .unwrap();
+    let _guard = principal::PrincipalGuard::enter(PrincipalId::Agent);
+    let agent_err = h
+        .core
+        .dispatch("attune.probe", json!({"model": "openai/gpt-4o"}))
+        .unwrap_err();
+    assert_eq!(agent_err.code, "not_authorized", "{agent_err:?}");
+    assert_eq!(agent_err.exit, 4, "{agent_err:?}");
+}
+
+/// Bandit Bob R10 #2 (`summonr-wave3-bb-r10-0002`):
+/// `compile_as` and `propose_ritual_as` must enforce child-ritual `Act::Run`
+/// for ALL non-owner principals (including scoped operators and `PrincipalId::Agent`),
+/// not just `familiar.is_some()`.
+#[test]
+fn bb_r10_0002_compile_and_propose_enforce_child_act_run_for_operators_and_agent() {
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_def(
+        json!({
+            "ritual": "secret-child",
+            "inputs": {},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "s", "operation": "data.get", "arguments": {"value": {"ok": true}, "path": "/ok"}}],
+            "return": {"ok": "${steps.s}"}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "public-child",
+            "inputs": {},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "s", "operation": "data.get", "arguments": {"value": {"ok": true}, "path": "/ok"}}],
+            "return": {"ok": "${steps.s}"}
+        }),
+        false,
+    );
+
+    let op_scope = scope(&["public-*"], &["compile", "propose_ritual"], vec![]);
+    let op_key = keys::generate();
+    let c = make_charter(
+        &org.root,
+        &org.root,
+        "pub-op",
+        CharterKind::Summoner,
+        &op_key,
+        Custody::Device,
+        "root",
+        None,
+        op_scope,
+        1,
+    );
+    org.admit_charter(c);
+    org.activate();
+
+    let caller_secret = serde_yaml::to_string(&json!({
+        "ritual": "public-wrapper",
+        "inputs": {},
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{"id": "c", "ritual": "secret-child"}],
+        "return": {"ok": "${steps.c.ok}"}
+    }))
+    .unwrap();
+    let caller_public = serde_yaml::to_string(&json!({
+        "ritual": "public-wrapper",
+        "inputs": {},
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{"id": "c", "ritual": "public-child"}],
+        "return": {"ok": "${steps.c.ok}"}
+    }))
+    .unwrap();
+
+    // Scoped operator: `secret-child` must NOT resolve in compile or propose_ritual.
+    let op_compile_err = h
+        .core
+        .dispatch_operator("pub-op", None, "compile", json!({"definition": caller_secret}))
+        .unwrap_err();
+    assert!(
+        op_compile_err.message.contains("secret-child")
+            || op_compile_err.code == "invalid_definition"
+            || op_compile_err.code == "not_found",
+        "expected out-of-scope child to fail resolution: {op_compile_err:?}"
+    );
+    let op_propose_err = h
+        .core
+        .dispatch_operator("pub-op", None, "propose_ritual", json!({"definition": caller_secret}))
+        .unwrap_err();
+    assert!(
+        op_propose_err.message.contains("secret-child")
+            || op_propose_err.code == "invalid_definition"
+            || op_propose_err.code == "not_found",
+        "expected out-of-scope child to fail propose_ritual: {op_propose_err:?}"
+    );
+
+    // Scoped operator: `public-child` IS in scope and compiles cleanly.
+    let op_ok = h
+        .core
+        .dispatch_operator("pub-op", None, "compile", json!({"definition": caller_public}))
+        .unwrap();
+    assert_eq!(op_ok["valid"], json!(true));
+
+    // Unsigned Agent with narrowed ritual scope: `secret-child` must NOT resolve in compile or propose_ritual.
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "agent",
+            "scope": {"rituals": ["public-*"], "rpc": ["compile", "propose_ritual"]},
+        }),
+    )
+    .unwrap();
+    let _guard = principal::PrincipalGuard::enter(PrincipalId::Agent);
+    let agent_compile_err = h
+        .core
+        .dispatch("compile", json!({"definition": caller_secret}))
+        .unwrap_err();
+    assert!(
+        agent_compile_err.message.contains("secret-child")
+            || agent_compile_err.code == "invalid_definition"
+            || agent_compile_err.code == "not_found",
+        "expected Agent out-of-scope child to fail compile: {agent_compile_err:?}"
+    );
+    let agent_propose_err = h
+        .core
+        .dispatch("propose_ritual", json!({"definition": caller_secret}))
+        .unwrap_err();
+    assert!(
+        agent_propose_err.message.contains("secret-child")
+            || agent_propose_err.code == "invalid_definition"
+            || agent_propose_err.code == "not_found",
+        "expected Agent out-of-scope child to fail propose_ritual: {agent_propose_err:?}"
+    );
+}
+
+// ===========================================================================
+// Bandit Bob Round 12 regression tests (bb_r12_0001 .. bb_r12_0006)
+// ===========================================================================
+
+#[test]
+fn bb_r12_0001_contract_enforces_principal_and_ritual_scope_including_children() {
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_def(pure_ritual("team-a-ok"), false);
+    h.inscribe_def(pure_ritual("team-b-secret"), false);
+    h.inscribe_def(
+        json!({
+            "ritual": "team-a-calls-secret",
+            "inputs": {},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "c", "ritual": "team-b-secret"}],
+            "return": {"ok": "${steps.c.ok}"}
+        }),
+        false,
+    );
+
+    // Owner can inspect all three contracts.
+    assert_eq!(h.call("contract", json!({"name": "team-b-secret"})).unwrap()["ritual"], "team-b-secret");
+    assert_eq!(
+        h.call("contract", json!({"name": "team-a-calls-secret"})).unwrap()["ritual"],
+        "team-a-calls-secret"
+    );
+
+    // Org-mode scoped operator restricted to `team-a-*`.
+    let op_kp = keys::generate();
+    let op_charter = make_charter(
+        &org.root,
+        &org.root,
+        "team-a-op",
+        CharterKind::Summoner,
+        &op_kp,
+        Custody::Device,
+        "root",
+        None,
+        scope(&["team-a-*"], &["contract", "invoke"], vec![]),
+        1,
+    );
+    org.admit_charter(op_charter);
+    org.activate();
+
+    assert_eq!(
+        h.core
+            .dispatch_operator("team-a-op", None, "contract", json!({"name": "team-a-ok"}))
+            .unwrap()["ritual"],
+        "team-a-ok"
+    );
+    let op_secret_err = h
+        .core
+        .dispatch_operator("team-a-op", None, "contract", json!({"name": "team-b-secret"}))
+        .unwrap_err();
+    assert_eq!(op_secret_err.code, "not_authorized", "{op_secret_err:?}");
+    assert_eq!(op_secret_err.exit, 4);
+
+    let op_child_err = h
+        .core
+        .dispatch_operator("team-a-op", None, "contract", json!({"name": "team-a-calls-secret"}))
+        .unwrap_err();
+    assert_eq!(op_child_err.code, "not_authorized", "{op_child_err:?}");
+    assert_eq!(op_child_err.exit, 4);
+
+    // Scoped Agent restricted to `team-a-*`.
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "agent",
+            "scope": {"rituals": ["team-a-*"], "rpc": ["contract"]},
+        }),
+    )
+    .unwrap();
+    let _guard = PrincipalGuard::enter(PrincipalId::Agent);
+    assert_eq!(
+        h.core.dispatch("contract", json!({"name": "team-a-ok"})).unwrap()["ritual"],
+        "team-a-ok"
+    );
+    let ag_secret_err = h
+        .core
+        .dispatch("contract", json!({"name": "team-b-secret"}))
+        .unwrap_err();
+    assert_eq!(ag_secret_err.code, "not_authorized", "{ag_secret_err:?}");
+    let ag_child_err = h
+        .core
+        .dispatch("contract", json!({"name": "team-a-calls-secret"}))
+        .unwrap_err();
+    assert_eq!(ag_child_err.code, "not_authorized", "{ag_child_err:?}");
+}
+
+#[test]
+fn bb_r12_0002_proposals_enforce_ritual_scope_on_list_show_and_reject() {
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    let prop_a = h
+        .call(
+            "propose_ritual",
+            json!({"definition": serde_yaml::to_string(&pure_ritual("team-a-ritual")).unwrap()}),
+        )
+        .unwrap();
+    let prop_b = h
+        .call(
+            "propose_ritual",
+            json!({"definition": serde_yaml::to_string(&pure_ritual("team-b-ritual")).unwrap()}),
+        )
+        .unwrap();
+    let id_a = prop_a["id"].as_str().unwrap().to_string();
+    let id_b = prop_b["id"].as_str().unwrap().to_string();
+
+    let op_kp = keys::generate();
+    let op_charter = make_charter(
+        &org.root,
+        &org.root,
+        "team-a-reviewer",
+        CharterKind::Summoner,
+        &op_kp,
+        Custody::Device,
+        "root",
+        None,
+        scope(
+            &["team-a-*"],
+            &["proposal_list", "proposal_show", "proposal_reject", "proposal_accept"],
+            vec![],
+        ),
+        1,
+    );
+    org.admit_charter(op_charter);
+    org.activate();
+
+    // proposal_list returns only in-scope proposals.
+    let listed = h
+        .core
+        .dispatch_operator("team-a-reviewer", None, "proposal_list", json!({}))
+        .unwrap();
+    let arr = listed.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "expected only team-a proposal: {listed}");
+    assert_eq!(arr[0]["id"], id_a);
+
+    // proposal_show allows in-scope and denies out-of-scope.
+    let shown_a = h
+        .core
+        .dispatch_operator("team-a-reviewer", None, "proposal_show", json!({"id": id_a}))
+        .unwrap();
+    assert_eq!(shown_a["name"], "team-a-ritual");
+
+    let show_b_err = h
+        .core
+        .dispatch_operator("team-a-reviewer", None, "proposal_show", json!({"id": id_b}))
+        .unwrap_err();
+    assert_eq!(show_b_err.code, "not_authorized", "{show_b_err:?}");
+    assert_eq!(show_b_err.exit, 4);
+
+    // proposal_reject denies out-of-scope and leaves proposal pending.
+    let rej_b_err = h
+        .core
+        .dispatch_operator("team-a-reviewer", None, "proposal_reject", json!({"id": id_b}))
+        .unwrap_err();
+    assert_eq!(rej_b_err.code, "not_authorized", "{rej_b_err:?}");
+    assert_eq!(rej_b_err.exit, 4);
+    assert_eq!(
+        h.call("proposal_show", json!({"id": id_b})).unwrap()["status"],
+        "pending"
+    );
+
+    // proposal_reject succeeds for in-scope proposal.
+    let rej_a = h
+        .core
+        .dispatch_operator("team-a-reviewer", None, "proposal_reject", json!({"id": id_a}))
+        .unwrap();
+    assert_eq!(rej_a["status"], "rejected");
+}
+
+#[test]
+fn bb_r12_0003_drill_draft_enforces_principal_and_act_run_for_agent_and_operator() {
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_def(pure_ritual("public-child"), false);
+    h.inscribe_def(pure_ritual("secret-child"), false);
+
+    let op_kp = keys::generate();
+    let op_charter = make_charter(
+        &org.root,
+        &org.root,
+        "pub-drill-op",
+        CharterKind::Summoner,
+        &op_kp,
+        Custody::Device,
+        "root",
+        None,
+        scope(&["public-*"], &["drill_draft", "invoke"], vec![]),
+        1,
+    );
+    org.admit_charter(op_charter);
+    org.activate();
+
+    let draft_calling = |child: &str| {
+        serde_yaml::to_string(&json!({
+            "ritual": "draft-wrapper",
+            "inputs": {},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "c", "ritual": child}],
+            "return": {"ok": "${steps.c.ok}"}
+        }))
+        .unwrap()
+    };
+    let cases = json!({
+        "drill": "draft-drill",
+        "ritual": "draft-wrapper",
+        "cases": [{"id": "c1", "inputs": {}, "expect": {"result": {"ok": true}}}]
+    });
+
+    // Scoped operator: out-of-scope child fails, in-scope child succeeds.
+    let op_err = h
+        .core
+        .dispatch_operator(
+            "pub-drill-op",
+            None,
+            "drill_draft",
+            json!({"definition": draft_calling("secret-child"), "cases": cases}),
+        )
+        .unwrap_err();
+    assert!(
+        op_err.message.contains("secret-child")
+            || op_err.code == "invalid_definition"
+            || op_err.code == "not_authorized",
+        "expected out-of-scope child to fail drill_draft: {op_err:?}"
+    );
+    let op_ok = h
+        .core
+        .dispatch_operator(
+            "pub-drill-op",
+            None,
+            "drill_draft",
+            json!({"definition": draft_calling("public-child"), "cases": cases}),
+        )
+        .unwrap();
+    assert_eq!(op_ok["passed"], json!(1), "{op_ok}");
+
+    // Scoped unsigned Agent: out-of-scope child fails, in-scope child succeeds.
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "agent",
+            "scope": {"rituals": ["public-*"], "rpc": ["drill_draft"]},
+        }),
+    )
+    .unwrap();
+    let _guard = PrincipalGuard::enter(PrincipalId::Agent);
+    let ag_err = h
+        .core
+        .dispatch(
+            "drill_draft",
+            json!({"definition": draft_calling("secret-child"), "cases": cases}),
+        )
+        .unwrap_err();
+    assert!(
+        ag_err.message.contains("secret-child")
+            || ag_err.code == "invalid_definition"
+            || ag_err.code == "not_authorized",
+        "expected Agent out-of-scope child to fail drill_draft: {ag_err:?}"
+    );
+    let ag_ok = h
+        .core
+        .dispatch(
+            "drill_draft",
+            json!({"definition": draft_calling("public-child"), "cases": cases}),
+        )
+        .unwrap();
+    assert_eq!(ag_ok["passed"], json!(1), "{ag_ok}");
+}
+
+#[test]
+fn bb_r12_0004_presence_challenge_enforces_visibility_and_caps_pending_map() {
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_def(pure_ritual("team-a-ok"), false);
+    h.inscribe_def(pure_ritual("team-b-secret"), false);
+
+    // Insert an Owner-owned pending petition with secret arguments.
+    let pet_id = h
+        .core
+        .propose(
+            "",
+            "team-b-secret",
+            "s1",
+            "file.write",
+            "write",
+            &json!({"path": "/work/secret.txt", "secret_token": "top-secret-arg"}),
+            None,
+            &[],
+            &json!("test"),
+            &[],
+            Some("deadbeef"),
+            false,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+
+    let op_kp = keys::generate();
+    let op_charter = make_charter(
+        &org.root,
+        &org.root,
+        "team-a-op",
+        CharterKind::Summoner,
+        &op_kp,
+        Custody::Device,
+        "root",
+        None,
+        scope(&["team-a-*"], &["presence_challenge"], vec![]),
+        1,
+    );
+    org.admit_charter(op_charter);
+    org.activate();
+
+    // Scoped operator cannot extract out-of-scope petition args/digest via presence_challenge.
+    let pet_err = h
+        .core
+        .dispatch_operator(
+            "team-a-op",
+            None,
+            "presence_challenge",
+            json!({"method": "petition_decide", "params": {"ids": [pet_id], "permit": true}}),
+        )
+        .unwrap_err();
+    assert_eq!(pet_err.code, "not_authorized", "{pet_err:?}");
+    assert!(!pet_err.message.contains("top-secret-arg"));
+
+    // Scoped operator cannot probe out-of-scope ritual hash via grant presence_challenge.
+    let grant_err = h
+        .core
+        .dispatch_operator(
+            "team-a-op",
+            None,
+            "presence_challenge",
+            json!({"method": "grant", "params": {"ritual": "team-b-secret", "scopes": []}}),
+        )
+        .unwrap_err();
+    assert_eq!(grant_err.code, "not_authorized", "{grant_err:?}");
+
+    // Hard cap on pending challenges prevents unbounded memory growth.
+    let cap = super::presence::MAX_PENDING_CHALLENGES;
+    for _ in 0..cap {
+        h.call(
+            "presence_challenge",
+            json!({"method": "grant", "params": {"ritual": "team-a-ok", "scopes": []}}),
+        )
+        .unwrap();
+    }
+    let cap_err = h
+        .call(
+            "presence_challenge",
+            json!({"method": "grant", "params": {"ritual": "team-a-ok", "scopes": []}}),
+        )
+        .unwrap_err();
+    assert_eq!(cap_err.code, "state_conflict", "{cap_err:?}");
+    assert_eq!(cap_err.exit, 5);
+    assert_eq!(h.core.presence_challenges.lock().unwrap().len(), cap);
+
+    // Once existing challenges expire, opportunistic pruning frees capacity.
+    {
+        let mut map = h.core.presence_challenges.lock().unwrap();
+        for c in map.values_mut() {
+            c.expires_at = 0;
+        }
+    }
+    h.call(
+        "presence_challenge",
+        json!({"method": "grant", "params": {"ritual": "team-a-ok", "scopes": []}}),
+    )
+    .unwrap();
+    assert_eq!(h.core.presence_challenges.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn bb_r12_0005_witness_compare_enforces_audit_visibility_and_egress_policy() {
+    let mut h = Home::new("");
+    let sum_kp = keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "sum-op", "key": sum_kp.public().text(), "template": "summoner"}),
+    )
+    .unwrap();
+    let aud_kp = keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "aud-op", "key": aud_kp.public().text(), "template": "auditor"}),
+    )
+    .unwrap();
+
+    // Non-auditor operator (`summoner`, inherits READ_ONLY_RPCS) is refused.
+    let op_off_err = h
+        .core
+        .dispatch_operator("sum-op", None, "witness_compare", json!({}))
+        .unwrap_err();
+    assert_eq!(op_off_err.code, "not_authorized", "{op_off_err:?}");
+    let op_live_err = h
+        .core
+        .dispatch_operator("sum-op", None, "witness_compare", json!({"live": true}))
+        .unwrap_err();
+    assert_eq!(op_live_err.code, "not_authorized", "{op_live_err:?}");
+
+    // Agent is refused even if called directly.
+    {
+        let _guard = PrincipalGuard::enter(PrincipalId::Agent);
+        let ag_err = h.core.witness_compare(json!({})).unwrap_err();
+        assert_eq!(ag_err.code, "not_authorized", "{ag_err:?}");
+    }
+
+    // Auditor operator IS allowed offline witness_compare.
+    let aud_ok = h
+        .core
+        .dispatch_operator("aud-op", None, "witness_compare", json!({}))
+        .unwrap();
+    assert_eq!(aud_ok["witnesses"], json!(0), "{aud_ok}");
+
+    // Egress policy blocks private-IP SSRF on `live: true` peer calls.
+    let peer_kp = keys::generate();
+    h.call(
+        "peer_add",
+        json!({"name": "loopback-peer", "url": "http://127.0.0.1:9", "key": peer_kp.public().text()}),
+    )
+    .unwrap();
+    Arc::get_mut(&mut h.core)
+        .expect("unique core")
+        .cfg
+        .egress
+        .block_private_ips = true;
+    let egress_err = h
+        .call("witness_compare", json!({"peers": ["loopback-peer"], "live": true}))
+        .unwrap_err();
+    assert_eq!(egress_err.code, "not_authorized", "{egress_err:?}");
+    assert!(
+        egress_err.message.contains("egress"),
+        "expected egress denial, got: {egress_err:?}"
+    );
+}
+
+#[test]
+fn bb_r12_0006_glean_ritual_scope_and_assay_compare_visibility_and_arithmetic() {
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_def(pure_ritual("team-a-ok"), false);
+    h.inscribe_def(pure_ritual("team-b-secret"), false);
+
+    let op_kp = keys::generate();
+    let op_charter = make_charter(
+        &org.root,
+        &org.root,
+        "team-a-op",
+        CharterKind::Summoner,
+        &op_kp,
+        Custody::Device,
+        "root",
+        None,
+        scope(&["team-a-*"], &["glean", "assay_compare", "invoke"], vec![]),
+        1,
+    );
+    org.admit_charter(op_charter);
+    org.activate();
+
+    // glean refuses out-of-scope ritual before load_ritual (both existing and non-existing).
+    for target in ["team-b-secret", "team-b-nonexistent"] {
+        let err = h
+            .core
+            .dispatch_operator("team-a-op", None, "glean", json!({"ritual": target}))
+            .unwrap_err();
+        assert_eq!(err.code, "not_authorized", "{target}: {err:?}");
+        assert_eq!(err.exit, 4);
+    }
+
+    // Seed a mixed-visibility assay series: 1 summon owned by team-a-op, 1 owned by Owner.
+    let series_id = "mixed-series-r12";
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, status, outcome, started, inputs, series, principal_id)
+             VALUES (?1, 'team-a-ok', 1, 'h1', 'ended', 'returned', 1, '{}', ?2, 'operator:team-a-op')",
+            params!["sum-op-1", series_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, status, outcome, started, inputs, series, principal_id)
+             VALUES (?1, 'team-a-ok', 1, 'h1', 'ended', 'returned', 2, '{}', ?2, 'owner')",
+            params!["sum-owner-2", series_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO assay_trials (series, ritual, trials, created) VALUES (?1, 'team-a-ok', ?2, 1)",
+            params![
+                series_id,
+                json!([
+                    {"case": "c1", "correct": true, "ms": 10.0, "tokens": 5},
+                    {"case": "c2", "correct": false, "ms": 12.0, "tokens": 7}
+                ])
+                .to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    // Mixed series must NOT unlock for team-a-op even though 1 row is visible.
+    let vis_err = h
+        .core
+        .dispatch_operator(
+            "team-a-op",
+            None,
+            "assay_compare",
+            json!({"a": series_id, "b": [{"case": "c1", "correct": true}]}),
+        )
+        .unwrap_err();
+    assert_eq!(vis_err.code, "not_found", "{vis_err:?}");
+
+    // Inline token overflow must return invalid_input instead of panicking/wrapping.
+    let overflow_err = h
+        .call(
+            "assay_compare",
+            json!({
+                "a": [
+                    {"case": "c1", "correct": true, "tokens": i64::MAX},
+                    {"case": "c2", "correct": true, "tokens": 1}
+                ],
+                "b": [
+                    {"case": "c1", "correct": true, "tokens": 1},
+                    {"case": "c2", "correct": true, "tokens": 1}
+                ]
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(overflow_err.code, "invalid_input", "{overflow_err:?}");
+    assert_eq!(overflow_err.exit, 2);
+
+    // Negative and overflowing `ms` values must be rejected.
+    let neg_ms_err = h
+        .call(
+            "assay_compare",
+            json!({
+                "a": [{"case": "c1", "correct": true, "ms": -1.0}],
+                "b": [{"case": "c1", "correct": true, "ms": 1.0}]
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(neg_ms_err.code, "invalid_input", "{neg_ms_err:?}");
+
+    let inf_ms_err = h
+        .call(
+            "assay_compare",
+            json!({
+                "a": [
+                    {"case": "c1", "correct": true, "ms": 1.0e308},
+                    {"case": "c2", "correct": true, "ms": 1.0e308}
+                ],
+                "b": [
+                    {"case": "c1", "correct": true, "ms": 1.0},
+                    {"case": "c2", "correct": true, "ms": 1.0}
+                ]
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(inf_ms_err.code, "invalid_input", "{inf_ms_err:?}");
 }

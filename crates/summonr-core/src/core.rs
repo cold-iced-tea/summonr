@@ -2,12 +2,18 @@
 //! thin clients of its socket. Closing a client never stops work.
 
 pub mod agent_socket;
+mod actuarial;
+mod apert;
 mod assays;
 mod attune;
 pub mod audit;
 mod cantrips;
+mod chancery;
 mod drills;
 mod dataset;
+mod foqa;
+mod immunity;
+mod inoculation;
 mod sandbox;
 mod experiments;
 mod job_service;
@@ -661,6 +667,8 @@ pub struct Core {
     pub(crate) key: crate::keys::Keypair,
     /// Why the last signed request was refused (the caller sees a generic error).
     pub(crate) last_refusal: Mutex<Option<String>>,
+    /// Rate limiter for unauthenticated signed-request refusal audit/stderr logs.
+    pub(crate) refusal_limiter: Mutex<signed::RefusalLimiter>,
     #[cfg(test)]
     pub(super) dispatch_principals: Mutex<Vec<(String, Option<principal::PrincipalId>)>>,
     /// One witness submission at a time from this core, so two never race.
@@ -921,7 +929,7 @@ impl Core {
             );
         }
         migrate_principal_key_folders(&paths).map_err(startup_recovery)?;
-        jobs::recover(&db).map_err(|e| e.message)?;
+        jobs::recover(&mut db).map_err(|e| e.message)?;
         // Work that was running when a previous core died cannot be shown as
         // done; its completion is unknown.
         let lost: Vec<String> = {
@@ -963,6 +971,7 @@ impl Core {
         let core = Arc::new(Core {
             key,
             last_refusal: Mutex::new(None),
+            refusal_limiter: Mutex::new(signed::RefusalLimiter::new()),
             #[cfg(test)]
             dispatch_principals: Mutex::new(Vec::new()),
             witnessing: Mutex::new(()),
@@ -1139,15 +1148,129 @@ impl Core {
         }
     }
 
-    /// Authorize `Act::ReadPath` and read a host file to string.
+    /// Authorize `Act::ReadPath` (both lexically and after canonicalization),
+    /// reject symlinks and non-regular files (such as FIFOs), and read a host
+    /// file up to a bounded byte cap.
     pub(super) fn read_host_file(
         &self,
         who: &principal::PrincipalId,
         path: &Path,
     ) -> Result<String, RpcErr> {
+        use std::io::Read;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const MAX_HOST_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+        // Authorize the raw lexical path first so unauthorized callers cannot
+        // probe filesystem existence or metadata.
         self.authorize(who, &principal::Act::ReadPath { path })?;
-        std::fs::read_to_string(path)
-            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))
+
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                self.authorize(who, &principal::Act::ReadPath { path: &canon })?;
+            }
+            return Err(RpcErr::invalid(format!(
+                "refusing to read symlink: {}",
+                path.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(RpcErr::invalid(format!(
+                "refusing to read non-regular file: {}",
+                path.display()
+            )));
+        }
+
+        let canon = std::fs::canonicalize(path)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        self.authorize(who, &principal::Act::ReadPath { path: &canon })?;
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = opts
+            .open(&canon)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        if !fd_meta.is_file() {
+            return Err(RpcErr::invalid(format!(
+                "refusing to read non-regular file: {}",
+                path.display()
+            )));
+        }
+
+        let mut buf = Vec::new();
+        file.take(MAX_HOST_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        if buf.len() as u64 > MAX_HOST_FILE_BYTES {
+            return Err(RpcErr::invalid(format!(
+                "{} exceeds maximum host file size ({MAX_HOST_FILE_BYTES} bytes)",
+                path.display()
+            )));
+        }
+        String::from_utf8(buf)
+            .map_err(|e| RpcErr::invalid(format!("{} is not valid UTF-8: {e}", path.display())))
+    }
+
+    /// Read a bounded regular host file without following symlinks or blocking on
+    /// FIFOs/devices (used by offline verification paths without a `Core` instance).
+    pub(crate) fn read_bounded_regular_file(
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<String, RpcErr> {
+        use std::io::Read;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(RpcErr::invalid(format!(
+                "refusing to read symlink: {}",
+                path.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(RpcErr::invalid(format!(
+                "refusing to read non-regular file: {}",
+                path.display()
+            )));
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = opts
+            .open(path)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        if !fd_meta.is_file() {
+            return Err(RpcErr::invalid(format!(
+                "refusing to read non-regular file: {}",
+                path.display()
+            )));
+        }
+        let mut buf = Vec::new();
+        file.take(max_bytes + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        if buf.len() as u64 > max_bytes {
+            return Err(RpcErr::invalid(format!(
+                "{} exceeds maximum file size ({max_bytes} bytes)",
+                path.display()
+            )));
+        }
+        String::from_utf8(buf)
+            .map_err(|e| RpcErr::invalid(format!("{} is not valid UTF-8: {e}", path.display())))
     }
 
     /// Shared setup for `revive` and `recast`: load and validate the prior root
@@ -1261,9 +1384,12 @@ impl Core {
         let core = self.clone();
         let spawn_actor = audit::current_actor();
         let spawn_principal = principal::current_principal();
+        let spawn_counterparty_key = principal::current_counterparty_key();
         std::thread::spawn(move || {
             let _actor = audit::ActorGuard::enter(spawn_actor);
             let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
+            let _counterparty_key =
+                spawn_counterparty_key.map(principal::CounterpartyKeyGuard::enter);
             core.complete_with_replay(run, false, replay, strict);
         });
     }
@@ -1374,6 +1500,52 @@ impl Core {
         self.invoke_spec(spec, None, None)
     }
 
+    /// Authorize `Act::WritePath` (both lexically and after canonicalizing the
+    /// parent directory) and reject symlinks or non-regular target files before
+    /// recording a cassette to a host path.
+    fn authorize_cassette_write_path(
+        &self,
+        who: &principal::PrincipalId,
+        path: &Path,
+    ) -> Result<PathBuf, RpcErr> {
+        self.authorize(
+            who,
+            &principal::Act::WritePath {
+                method: "invoke",
+                path,
+            },
+        )?;
+        let file_name = path.file_name().ok_or_else(|| {
+            RpcErr::invalid(format!(
+                "cannot record to {}: missing file name",
+                path.display()
+            ))
+        })?;
+        let raw_parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canon_parent = std::fs::canonicalize(raw_parent)
+            .map_err(|e| RpcErr::invalid(format!("cannot record to {}: {e}", path.display())))?;
+        let canon_target = canon_parent.join(file_name);
+        self.authorize(
+            who,
+            &principal::Act::WritePath {
+                method: "invoke",
+                path: &canon_target,
+            },
+        )?;
+        if let Ok(meta) = std::fs::symlink_metadata(&canon_target) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(RpcErr::invalid(format!(
+                    "refusing to record over symlink or non-regular file: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(canon_target)
+    }
+
     /// An embedded definition is passed only by the core's pact acceptance
     /// path. RPC callers resolve a target and can never supply this value.
     fn invoke_spec(
@@ -1382,6 +1554,7 @@ impl Core {
         embedded: Option<Ritual>,
         on_behalf: Option<principal::PrincipalId>,
     ) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         if signed::is_agent(&spec.caller) && (spec.record.is_some() || spec.replay.is_some())
         {
             return Err(RpcErr::new(
@@ -1389,6 +1562,23 @@ impl Core {
                 4,
                 "arbitrary host cassette paths belong to the user; use named cassettes or simulate",
             ));
+        }
+        if let Some(path) = spec.record.as_deref() {
+            self.authorize(
+                &who,
+                &principal::Act::WritePath {
+                    method: "invoke",
+                    path: Path::new(path),
+                },
+            )?;
+        }
+        if let Some(path) = spec.replay.as_deref() {
+            self.authorize(
+                &who,
+                &principal::Act::ReadPath {
+                    path: Path::new(path),
+                },
+            )?;
         }
         let _admission = self.admission.lock().unwrap();
         self.storage_health()?;
@@ -1461,7 +1651,7 @@ impl Core {
         self.check_pools_admissible(&r.def.ritual, &r.caller, crate::util::PoolKind::Production)?;
         self.storage_health()?;
         let rec_path = if let Some(path) = &spec.record {
-            Some(PathBuf::from(path))
+            Some(self.authorize_cassette_write_path(&who, Path::new(path))?)
         } else if let Some(name) = &spec.cassette_record {
             let dir = self.cassette_dir(&spec.caller);
             std::fs::create_dir_all(&dir)
@@ -1470,20 +1660,22 @@ impl Core {
         } else {
             None
         };
-        let rep_path = spec
-            .replay
-            .as_deref()
-            .map(PathBuf::from)
-            .or_else(|| {
-                spec.cassette_replay
-                    .as_deref()
-                    .map(|name| self.cassette_dir(&spec.caller).join(format!("{name}.json")))
-            });
-        if spec.strict && rep_path.is_none() {
+        enum ReplaySource {
+            Host(PathBuf),
+            Named(PathBuf),
+        }
+        let rep_source = if let Some(path) = spec.replay.as_deref() {
+            Some(ReplaySource::Host(PathBuf::from(path)))
+        } else {
+            spec.cassette_replay.as_deref().map(|name| {
+                ReplaySource::Named(self.cassette_dir(&spec.caller).join(format!("{name}.json")))
+            })
+        };
+        if spec.strict && rep_source.is_none() {
             return Err(RpcErr::invalid("strict is valid only with replay"));
         }
         let mut replay_handle: Option<Arc<crate::io::Replay>> = None;
-        let base: Option<Arc<dyn crate::io::Io>> = match (rec_path, rep_path.as_ref()) {
+        let base: Option<Arc<dyn crate::io::Io>> = match (rec_path, rep_source.as_ref()) {
             (Some(_), Some(_)) => {
                 return Err(RpcErr::invalid(
                     "replaying cannot be combined with recording",
@@ -1493,7 +1685,15 @@ impl Core {
                 crate::io::Recording::new(Arc::new(crate::io::Live), path)
                     .map_err(RpcErr::invalid)?,
             )),
-            (None, Some(path)) => {
+            (None, Some(ReplaySource::Host(path))) => {
+                let text = self.read_host_file(&who, path)?;
+                let rep = Arc::new(
+                    crate::io::Replay::parse(path, &text).map_err(cassette_error)?,
+                );
+                replay_handle = Some(rep.clone());
+                Some(rep)
+            }
+            (None, Some(ReplaySource::Named(path))) => {
                 let rep = Arc::new(crate::io::Replay::load(path).map_err(cassette_error)?);
                 replay_handle = Some(rep.clone());
                 Some(rep)
@@ -1502,7 +1702,7 @@ impl Core {
         };
         // A replay always simulates writes: a recorded write is never looked
         // up, performed, observed or held as a petition.
-        let io: Option<Arc<dyn crate::io::Io>> = if spec.simulate || rep_path.is_some() {
+        let io: Option<Arc<dyn crate::io::Io>> = if spec.simulate || rep_source.is_some() {
             Some(Arc::new(crate::io::Gated::simulate(
                 base.unwrap_or_else(|| Arc::new(crate::io::Live)),
             )))
@@ -1854,7 +2054,7 @@ impl Core {
         let presence_skipped = self.require_presence(method, &p, presence_proof)?;
         let result = match method {
             "job_create" => self.job_create(p),
-            "job_work" => self.job_work(p),
+            "job_work" => self.job_work(&who, p),
             "job_status" => self.job_status(&who, p),
             "job_item" => self.job_item(&who, p),
             "job_retry" => self.job_retry(&who, p),
@@ -2130,6 +2330,30 @@ impl Core {
             "cantrip_forget" => self.cantrip_forget_as(p, None),
             "cantrip_stage_cutover" => self.cantrip_stage_cutover(p, None),
             "familiar_arbitrate" => self.familiar_arbitrate(p),
+            "bane_record" => self.bane_record(p),
+            "bane_list" => self.bane_list(p),
+            "temper_candidate" => self.temper_candidate(p),
+            "cantrip_activate" => self.cantrip_activate(p),
+            "cantrip_emend" => self.cantrip_emend(p),
+            "cantrip_match" => self.cantrip_match(p),
+            "cantrip_guard_list" => self.cantrip_guard_list(p),
+            "writ_record" => self.writ_record(p),
+            "writ_match" => self.writ_match(p),
+            "writ_list" => self.writ_list(p),
+            "inquest_petition" => self.inquest_petition(p),
+            "hearsay_check" => self.hearsay_check(p),
+            "tremor_detect" => self.tremor_detect(p),
+            "tremor_list" => self.tremor_list(p),
+            "brace_fault" => self.brace_fault(p),
+            "actuarial_observe" => self.actuarial_observe(p),
+            "actuarial_snapshot" => self.actuarial_snapshot(p),
+            "actuarial_review_reset" => self.actuarial_review_reset(p),
+            "apert_open" => self.apert_open(p),
+            "apert_close" => self.apert_close(p),
+            "apert_status" => self.apert_status(p),
+            "feint_run" => self.feint_run(p),
+            "lapse_list" => self.lapse_list(p),
+            "whet_lapse" => self.whet_lapse(p),
             "drill" => self.drill(p),
             "drill_inline" => self.drill_inline(p),
             "drill_draft" => self.drill_draft(p),
@@ -3838,6 +4062,8 @@ mod epitaph_tests;
 mod sight_tests;
 #[cfg(test)]
 mod witness_tests;
+#[cfg(test)]
+mod wave3_tests;
 #[cfg(test)]
 mod pact_tests;
 #[cfg(test)]

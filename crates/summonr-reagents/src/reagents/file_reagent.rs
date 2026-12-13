@@ -231,7 +231,7 @@ pub(crate) fn sha256_stream<R: Read>(
     }
     Ok((crate::util::hex(hasher.finalize().as_slice()), total))
 }
-fn stat_leaf(parent: &File, leaf: &str) -> Result<Option<(String, u64)>, Fail> {
+fn stat_leaf_raw(parent: &File, leaf: &str) -> Result<Option<libc::stat>, Fail> {
     let cname = CString::new(leaf).map_err(|_| Fail::Invalid("NUL in path".into()))?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe {
@@ -249,8 +249,18 @@ fn stat_leaf(parent: &File, leaf: &str) -> Result<Option<(String, u64)>, Fail> {
         }
         return Err(Fail::Failed(format!("cannot stat `{leaf}`: {err}")));
     }
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(Fail::Denied(
+            "cannot access symlink (symlinks forbidden)".into(),
+        ));
+    }
+    Ok(Some(st))
+}
+fn stat_leaf(parent: &File, leaf: &str) -> Result<Option<(String, u64)>, Fail> {
+    let Some(st) = stat_leaf_raw(parent, leaf)? else {
+        return Ok(None);
+    };
     let kind = match st.st_mode & libc::S_IFMT {
-        libc::S_IFLNK => return Err(Fail::Denied("cannot access symlink (symlinks forbidden)".into())),
         libc::S_IFREG => "file",
         libc::S_IFDIR => "directory",
         _ => "other",
@@ -523,7 +533,33 @@ pub(crate) fn fstat_fd(f: &File, leaf: &str) -> Result<libc::stat, Fail> {
     Ok(st)
 }
 
-fn check_regular_single_link(f: &File, leaf: &str) -> Result<(), Fail> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InodePin {
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+    size: libc::off_t,
+    mtime_sec: libc::time_t,
+    mtime_nsec: libc::c_long,
+}
+
+impl InodePin {
+    fn from_stat(st: &libc::stat) -> Self {
+        Self {
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size,
+            mtime_sec: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec,
+        }
+    }
+}
+
+enum VerifiedTarget {
+    Missing,
+    Existing { file: File, pin: InodePin },
+}
+
+fn check_regular_single_link(f: &File, leaf: &str) -> Result<libc::stat, Fail> {
     let st = fstat_fd(f, leaf)?;
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(Fail::Denied(format!(
@@ -535,7 +571,7 @@ fn check_regular_single_link(f: &File, leaf: &str) -> Result<(), Fail> {
             "cannot write to `{leaf}`: hard links are forbidden"
         )));
     }
-    Ok(())
+    Ok(st)
 }
 
 fn digest_of_open_parent(parent: &File, leaf: &str) -> Result<String, Fail> {
@@ -558,23 +594,108 @@ fn verify_expected_digest_in(
     leaf: &str,
     path: &str,
     expected: Option<&str>,
-) -> Result<(), Fail> {
-    if let Some(exp) = expected {
-        reagent::verify_digest(exp, digest_of_open_parent(parent, leaf).map(Some),
-            format!("file `{path}` changed since held"))?;
-    } else if let Some((kind, _)) = stat_leaf(parent, leaf)? {
-        if kind != "file" {
-            return Err(Fail::Denied(format!(
-                "cannot write to `{leaf}`: target is a {kind}"
-            )));
+) -> Result<VerifiedTarget, Fail> {
+    match stat_leaf_raw(parent, leaf)? {
+        None => {
+            if let Some(exp) = expected {
+                reagent::verify_digest(
+                    exp,
+                    Ok(Some("missing".into())),
+                    format!("file `{path}` changed since held"),
+                )?;
+            }
+            Ok(VerifiedTarget::Missing)
         }
-        let f = open_at(parent, leaf, false)?;
-        check_regular_single_link(&f, leaf)?;
+        Some(st) => {
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                let kind = if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                    "directory"
+                } else {
+                    "other"
+                };
+                return Err(Fail::Denied(format!(
+                    "cannot write to `{leaf}`: target is a {kind}"
+                )));
+            }
+            let mut f = open_at(parent, leaf, false)?;
+            let before = check_regular_single_link(&f, leaf)?;
+            let pin = InodePin::from_stat(&before);
+            if let Some(exp) = expected {
+                let (hex, _) = sha256_stream(&mut f, None, "file")?;
+                let after = check_regular_single_link(&f, leaf)?;
+                if InodePin::from_stat(&after) != pin {
+                    return Err(Fail::Stale {
+                        current: None,
+                        message: format!("file `{path}` changed during digest check"),
+                    });
+                }
+                reagent::verify_digest(
+                    exp,
+                    Ok(Some(format!("sha256:{hex}"))),
+                    format!("file `{path}` changed since held"),
+                )?;
+            }
+            Ok(VerifiedTarget::Existing { file: f, pin })
+        }
     }
-    Ok(())
 }
 
-fn open_write_leaf(parent: &File, leaf: &str, append: bool) -> Result<File, Fail> {
+fn verify_pinned_target(
+    parent: &File,
+    leaf: &str,
+    path: &str,
+    target: &VerifiedTarget,
+) -> Result<(), Fail> {
+    match target {
+        VerifiedTarget::Missing => {
+            if stat_leaf_raw(parent, leaf)?.is_some() {
+                return Err(Fail::Stale {
+                    current: None,
+                    message: format!("file `{path}` was created concurrently"),
+                });
+            }
+            Ok(())
+        }
+        VerifiedTarget::Existing { file, pin } => {
+            let cur_leaf = stat_leaf_raw(parent, leaf)?.ok_or_else(|| Fail::Stale {
+                current: None,
+                message: format!("file `{path}` was removed concurrently"),
+            })?;
+            if (cur_leaf.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(Fail::Denied(format!(
+                    "cannot write to `{leaf}`: target is not a regular file"
+                )));
+            }
+            if cur_leaf.st_nlink > 1 {
+                return Err(Fail::Denied(format!(
+                    "cannot write to `{leaf}`: hard links are forbidden"
+                )));
+            }
+            if InodePin::from_stat(&cur_leaf) != *pin {
+                return Err(Fail::Stale {
+                    current: None,
+                    message: format!("file `{path}` changed concurrently"),
+                });
+            }
+            let cur_fd = check_regular_single_link(file, leaf)?;
+            if InodePin::from_stat(&cur_fd) != *pin {
+                return Err(Fail::Stale {
+                    current: None,
+                    message: format!("file `{path}` changed concurrently"),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn open_write_leaf(
+    parent: &File,
+    leaf: &str,
+    path: &str,
+    append: bool,
+    target: Option<&VerifiedTarget>,
+) -> Result<File, Fail> {
     if let Some((kind, _)) = stat_leaf(parent, leaf)? {
         if kind != "file" {
             return Err(Fail::Denied(format!(
@@ -583,25 +704,65 @@ fn open_write_leaf(parent: &File, leaf: &str, append: bool) -> Result<File, Fail
         }
     }
     let cname = CString::new(leaf).map_err(|_| Fail::Invalid("NUL in path".into()))?;
-    let flags = libc::O_WRONLY
-        | libc::O_CREAT
+    // Never pass O_TRUNC to openat: the kernel would truncate a hard-linked
+    // target before userspace can verify st_nlink == 1 via fstat.
+    let mut flags = libc::O_WRONLY
         | libc::O_CLOEXEC
         | libc::O_NOFOLLOW
         | libc::O_NONBLOCK
-        | if append { libc::O_APPEND } else { libc::O_TRUNC };
+        | if append { libc::O_APPEND } else { 0 };
+    match target {
+        Some(VerifiedTarget::Missing) => flags |= libc::O_CREAT | libc::O_EXCL,
+        Some(VerifiedTarget::Existing { .. }) => {}
+        None => flags |= libc::O_CREAT,
+    }
     let fd = unsafe { libc::openat(parent.as_raw_fd(), cname.as_ptr(), flags, 0o600) };
     if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(target, Some(VerifiedTarget::Missing))
+            && err.raw_os_error() == Some(libc::EEXIST)
+        {
+            return Err(Fail::Stale {
+                current: None,
+                message: format!("file `{path}` was created concurrently"),
+            });
+        }
+        if matches!(target, Some(VerifiedTarget::Existing { .. }))
+            && err.raw_os_error() == Some(libc::ENOENT)
+        {
+            return Err(Fail::Stale {
+                current: None,
+                message: format!("file `{path}` was removed concurrently"),
+            });
+        }
         return Err(Fail::Failed(format!(
-            "cannot open `{leaf}` for writing (symlinks forbidden): {}",
-            std::io::Error::last_os_error()
+            "cannot open `{leaf}` for writing (symlinks forbidden): {err}"
         )));
     }
     let f = unsafe { File::from_raw_fd(fd) };
-    check_regular_single_link(&f, leaf)?;
+    let st = check_regular_single_link(&f, leaf)?;
+    if let Some(VerifiedTarget::Existing { pin, .. }) = target {
+        if InodePin::from_stat(&st) != *pin {
+            return Err(Fail::Stale {
+                current: None,
+                message: format!("file `{path}` changed concurrently"),
+            });
+        }
+    }
+    if !append {
+        f.set_len(0)
+            .map_err(|e| Fail::Failed(format!("cannot truncate `{leaf}`: {e}")))?;
+    }
     Ok(f)
 }
 
-fn write_text_atomic(parent: &File, leaf: &str, text: &[u8]) -> Result<(), Fail> {
+fn write_text_atomic(
+    parent: &File,
+    leaf: &str,
+    path: &str,
+    text: &[u8],
+    target: &VerifiedTarget,
+) -> Result<(), Fail> {
     let tmp_name = format!(".summonr-tmp-{}", crate::util::new_id("w"));
     let ctmp = CString::new(tmp_name.as_str()).map_err(|_| Fail::Invalid("NUL in path".into()))?;
     let cleaf = CString::new(leaf).map_err(|_| Fail::Invalid("NUL in path".into()))?;
@@ -620,17 +781,70 @@ fn write_text_atomic(parent: &File, leaf: &str, text: &[u8]) -> Result<(), Fail>
         return Err(Fail::Failed(format!("failed writing `{leaf}`: {e}")));
     }
     drop(tmp);
-    let rc = unsafe {
-        libc::renameat(
-            parent.as_raw_fd(),
-            ctmp.as_ptr(),
-            parent.as_raw_fd(),
-            cleaf.as_ptr(),
-        )
+    if let Err(e) = verify_pinned_target(parent, leaf, path, target) {
+        unsafe { libc::unlinkat(parent.as_raw_fd(), ctmp.as_ptr(), 0) };
+        return Err(e);
+    }
+    let rc = match target {
+        VerifiedTarget::Missing => {
+            #[cfg(target_os = "linux")]
+            {
+                let r = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        parent.as_raw_fd(),
+                        ctmp.as_ptr(),
+                        parent.as_raw_fd(),
+                        cleaf.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if r < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+                        unsafe {
+                            libc::renameat(
+                                parent.as_raw_fd(),
+                                ctmp.as_ptr(),
+                                parent.as_raw_fd(),
+                                cleaf.as_ptr(),
+                            )
+                        }
+                    } else {
+                        -1
+                    }
+                } else {
+                    0
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            unsafe {
+                libc::renameat(
+                    parent.as_raw_fd(),
+                    ctmp.as_ptr(),
+                    parent.as_raw_fd(),
+                    cleaf.as_ptr(),
+                )
+            }
+        }
+        VerifiedTarget::Existing { .. } => unsafe {
+            libc::renameat(
+                parent.as_raw_fd(),
+                ctmp.as_ptr(),
+                parent.as_raw_fd(),
+                cleaf.as_ptr(),
+            )
+        },
     };
     if rc < 0 {
         let err = std::io::Error::last_os_error();
         unsafe { libc::unlinkat(parent.as_raw_fd(), ctmp.as_ptr(), 0) };
+        if matches!(target, VerifiedTarget::Missing) && err.raw_os_error() == Some(libc::EEXIST) {
+            return Err(Fail::Stale {
+                current: None,
+                message: format!("file `{path}` was created concurrently"),
+            });
+        }
         return Err(Fail::Failed(format!("failed replacing `{leaf}`: {err}")));
     }
     Ok(())
@@ -925,8 +1139,8 @@ impl Reagent for Files {
                 }
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
-                verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
-                write_text_atomic(&parent, leaf, text.as_bytes())?;
+                let target = verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
+                write_text_atomic(&parent, leaf, path, text.as_bytes(), &target)?;
                 let hash = crate::util::sha256_hex(text.as_bytes());
                 Ok(json!({
                     "root": root,
@@ -945,8 +1159,8 @@ impl Reagent for Files {
                 let rec_hash = crate::util::sha256_hex(line.trim_end_matches('\n').as_bytes());
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
-                verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
-                let mut f = open_write_leaf(&parent, leaf, true)?;
+                let target = verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
+                let mut f = open_write_leaf(&parent, leaf, path, true, Some(&target))?;
                 f.write_all(line.as_bytes())
                     .and_then(|_| f.sync_all())
                     .map_err(|e| Fail::Failed(format!("failed appending to `{path}`: {e}")))?;
@@ -970,20 +1184,13 @@ impl Reagent for Files {
             "delete" => {
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
-                verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
-                match stat_leaf(&parent, leaf)? {
-                    None => {
-                        return Err(Fail::Failed(format!(
-                            "cannot delete `{path}`: no such file"
-                        )))
-                    }
-                    Some((kind, _)) if kind != "file" => {
-                        return Err(Fail::Denied(format!(
-                            "cannot delete `{path}`: target is a {kind}"
-                        )))
-                    }
-                    Some(_) => {}
+                let target = verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
+                if matches!(target, VerifiedTarget::Missing) {
+                    return Err(Fail::Failed(format!(
+                        "cannot delete `{path}`: no such file"
+                    )));
                 }
+                verify_pinned_target(&parent, leaf, path, &target)?;
                 let cname = CString::new(leaf).map_err(|_| Fail::Invalid("NUL in path".into()))?;
                 if unsafe { libc::unlinkat(parent.as_raw_fd(), cname.as_ptr(), 0) } != 0 {
                     return Err(Fail::Failed(format!(
@@ -1348,5 +1555,79 @@ mod tests {
                 format!("payload-{i}")
             );
         }
+    }
+
+    #[test]
+    fn open_write_leaf_does_not_truncate_hard_linked_file() {
+        let root = summonr_test_support::TempDir::new("summonr-hardlink-trunc");
+        let outside = root.join("outside.txt");
+        let inside_dir = root.join("granted");
+        std::fs::create_dir_all(&inside_dir).unwrap();
+        std::fs::write(&outside, "precious-data").unwrap();
+        let linked = inside_dir.join("alias.txt");
+        std::fs::hard_link(&outside, &linked).unwrap();
+
+        let (parent, leaf) =
+            open_parent_and_leaf(inside_dir.to_str().unwrap(), "alias.txt").unwrap();
+        let err = open_write_leaf(&parent, leaf, "alias.txt", false, None).unwrap_err();
+        assert!(
+            matches!(err, Fail::Denied(ref m) if m.contains("hard links")),
+            "expected Denied for hard link, got {err:?}"
+        );
+        // Content must remain completely intact (not truncated to 0 bytes).
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "precious-data");
+    }
+
+    #[test]
+    fn write_text_atomic_and_delete_reject_concurrent_swap_after_digest_check() {
+        let root = summonr_test_support::TempDir::new("summonr-toctou-pin");
+        let target_path = root.join("note.txt");
+        std::fs::write(&target_path, "v1").unwrap();
+        let (parent, leaf) = open_parent_and_leaf(root.to_str().unwrap(), "note.txt").unwrap();
+        let digest = format!("sha256:{}", crate::util::sha256_hex(b"v1"));
+
+        // Pin target at v1, then swap the leaf with a new inode before write_text_atomic.
+        let pinned = verify_expected_digest_in(&parent, leaf, "note.txt", Some(&digest)).unwrap();
+        std::fs::remove_file(&target_path).unwrap();
+        std::fs::write(&target_path, "v2-concurrent").unwrap();
+
+        let err = write_text_atomic(&parent, leaf, "note.txt", b"v3", &pinned).unwrap_err();
+        assert!(
+            matches!(err, Fail::Stale { .. }),
+            "expected Stale on concurrent inode swap, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_path).unwrap(),
+            "v2-concurrent"
+        );
+
+        // Pin target at v2-concurrent, then swap with a symlink before delete verification.
+        let digest2 = format!("sha256:{}", crate::util::sha256_hex(b"v2-concurrent"));
+        let pinned2 =
+            verify_expected_digest_in(&parent, leaf, "note.txt", Some(&digest2)).unwrap();
+        std::fs::remove_file(&target_path).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &target_path).unwrap();
+        let err2 = verify_pinned_target(&parent, leaf, "note.txt", &pinned2).unwrap_err();
+        assert!(
+            matches!(err2, Fail::Denied(_)),
+            "expected Denied on concurrent symlink swap, got {err2:?}"
+        );
+
+        // Pin a missing target, then concurrently create it; write_text_atomic must refuse.
+        let (parent2, leaf2) =
+            open_parent_and_leaf(root.to_str().unwrap(), "fresh.txt").unwrap();
+        let missing_pin =
+            verify_expected_digest_in(&parent2, leaf2, "fresh.txt", Some("missing")).unwrap();
+        std::fs::write(root.join("fresh.txt"), "raced").unwrap();
+        let err3 =
+            write_text_atomic(&parent2, leaf2, "fresh.txt", b"mine", &missing_pin).unwrap_err();
+        assert!(
+            matches!(err3, Fail::Stale { .. }),
+            "expected Stale when missing target is concurrently created, got {err3:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("fresh.txt")).unwrap(),
+            "raced"
+        );
     }
 }

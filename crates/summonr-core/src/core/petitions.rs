@@ -326,7 +326,7 @@ impl Core {
                     let list = placeholders.join(", ");
                     (
                         format!(
-                            "(p.principal_id IN ({list}) OR (p.principal_id IS NULL AND (s.principal_id IN ({list}) OR (s.principal_id IS NULL AND s.familiar IN ({list})))))"
+                            "(p.principal_id IN ({list}) OR p.on_behalf IN ({list}) OR (p.principal_id IS NULL AND (s.principal_id IN ({list}) OR s.on_behalf IN ({list}) OR (s.principal_id IS NULL AND s.familiar IN ({list})))))"
                         ),
                         ids.clone(),
                     )
@@ -486,21 +486,33 @@ impl Core {
                 if let Ok(ref decider @ super::principal::PrincipalId::Operator(ref op_name)) =
                     super::principal::require_principal()
                 {
-                    if self.summon_principal_of(&pet.summon).as_ref() == Some(decider) {
-                        self.record_audit(
-                            "rbac.self_approval_refused",
-                            &pet.id,
-                            "denied",
-                            json!({"summon": pet.summon, "operator": op_name}),
-                        );
-                        return Err(RpcErr::new(
-                            "not_authorized",
-                            4,
-                            format!(
-                                "separation of duties: operator `{op_name}` started summon `{}` and cannot permit its petition `{}`",
-                                pet.summon, pet.id
-                            ),
-                        ));
+                    match self.petition_involves_principal(&pet.id, &pet.summon, decider) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            self.record_audit(
+                                "rbac.self_approval_refused",
+                                &pet.id,
+                                "denied",
+                                json!({"summon": pet.summon, "operator": op_name}),
+                            );
+                            return Err(RpcErr::new(
+                                "not_authorized",
+                                4,
+                                format!(
+                                    "separation of duties: operator `{op_name}` originated or is on_behalf of summon `{}` and cannot permit its petition `{}`",
+                                    pet.summon, pet.id
+                                ),
+                            ));
+                        }
+                        Err(reason) => {
+                            self.record_audit(
+                                "rbac.self_approval_refused",
+                                &pet.id,
+                                "denied",
+                                json!({"summon": pet.summon, "operator": op_name, "reason": reason}),
+                            );
+                            return Err(RpcErr::new("not_authorized", 4, reason));
+                        }
                     }
                 }
             }
@@ -671,6 +683,13 @@ impl Core {
                         status.as_str(),
                         &detail,
                     )?;
+                    let rationale = Self::petition_rationale_summary(&pet, correction.as_ref());
+                    let ruling = if correction.is_some() {
+                        crate::chancery::WritRuling::Emend
+                    } else {
+                        crate::chancery::WritRuling::Deny
+                    };
+                    self.record_petition_writ(&pet, ruling, &rationale)?;
                     let mut entry = json!({
                         "id": id,
                         "status": status,
@@ -801,6 +820,15 @@ impl Core {
                 Ok(n)
             })();
             self.persisted(write_res);
+            let rationale = Self::petition_rationale_summary(&pet, correction.as_ref());
+            let ruling = if correction.is_some() {
+                crate::chancery::WritRuling::Emend
+            } else if permit {
+                crate::chancery::WritRuling::Permit
+            } else {
+                crate::chancery::WritRuling::Deny
+            };
+            self.record_petition_writ(&pet, ruling, &rationale)?;
             let mut entry = json!({"id": id, "status": status, "decided_by": decided_by, "operation": pet.operation, "arguments": pet.arguments, "result": result, "warning": warning});
             if let Some(c) = correction {
                 entry["correction"] = c;
@@ -945,6 +973,32 @@ impl Core {
     fn apply_held_write(&self, pet: &Petition, deadline: Instant) -> (PetitionState, Value) {
         use reagent::Fail;
         let mut sealed_dispatch = false;
+        // Pitch #7 Simulation-Isolation Firewall: fail-closed reject on sight any
+        // `@foil` / `sim=true` / `foil_id` payload before any live write occurs.
+        if let Some(marker) = crate::inoculation::detect_foil_marker_value(&pet.arguments, 0)
+            .or_else(|| crate::inoculation::detect_foil_marker_value(&pet.because, 0))
+            .or_else(|| {
+                pet.correction
+                    .as_ref()
+                    .and_then(|c| crate::inoculation::detect_foil_marker_value(c, 0))
+            })
+            .or_else(|| crate::inoculation::detect_foil_marker_str(&pet.summon))
+            .or_else(|| crate::inoculation::detect_foil_marker_str(&pet.ritual))
+            .or_else(|| crate::inoculation::detect_foil_marker_str(&pet.id))
+            .or_else(|| crate::inoculation::detect_foil_marker_str(&pet.operation))
+        {
+            return (
+                PetitionState::Failed,
+                json!({
+                    "code": crate::inoculation::E_FOIL_IN_LIVE_PATH,
+                    "error": format!(
+                        "{}: simulation foil marker `{marker}` refused in apply_held_write for petition `{}`",
+                        crate::inoculation::E_FOIL_IN_LIVE_PATH,
+                        pet.id
+                    ),
+                }),
+            );
+        }
         let applied = (|| {
             let current = self.held_grants(pet).map_err(|e| Fail::Failed(e.message))?;
             let snapshot = pet.authority.as_ref().ok_or_else(|| {
@@ -985,6 +1039,20 @@ impl Core {
                     .map_err(|e| Fail::Failed(format!("corrupt sealed arguments: {e}")))?,
                 None => pet.arguments.clone(),
             };
+            // Pitch #7 firewall over the S7 sealed copy: the public arguments
+            // scanned above are redacted when sealed, so the arguments that
+            // will actually be dispatched are scanned too. The marker is a
+            // fixed name, never sealed content.
+            if sealed_dispatch {
+                if let Some(marker) = crate::inoculation::detect_foil_marker_value(&dispatch_args, 0)
+                {
+                    return Err(Fail::Failed(format!(
+                        "{}: simulation foil marker `{marker}` refused in apply_held_write for petition `{}`",
+                        crate::inoculation::E_FOIL_IN_LIVE_PATH,
+                        pet.id
+                    )));
+                }
+            }
             let dispatch_verify: Option<reagent::Check> = match sealed_verify_raw {
                 Some(raw) => Some(
                     serde_json::from_str(&raw)
@@ -1050,6 +1118,39 @@ impl Core {
                 step: &pet.step,
                 petition: Some(&pet.id),
                 emit_event: false,
+            };
+            let _pact_counterparty_key = if matches!(principal, principal::PrincipalId::Pact(_))
+                && principal::current_counterparty_key().is_none()
+            {
+                let pact_id: Option<String> = self
+                    .db
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT pact FROM pact_calls WHERE run=?1",
+                        params![pet.summon],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| Fail::Failed(e.to_string()))?;
+                if let Some(pid) = pact_id {
+                    let terms = {
+                        let db = self.db.lock().unwrap();
+                        pacts::terms_of(&db, &pid).map_err(|e| Fail::Stale {
+                            current: None,
+                            message: format!("pact terms unavailable: {}", e.message),
+                        })?
+                    };
+                    let key = self.other_key(&terms).map_err(|e| Fail::Stale {
+                        current: None,
+                        message: format!("pact counterparty key invalid: {}", e.message),
+                    })?;
+                    Some(principal::CounterpartyKeyGuard::enter(key))
+                } else {
+                    None
+                }
+            } else {
+                None
             };
             let grants = self
                 .authorize_op_grants(

@@ -339,6 +339,9 @@ pub fn target_digest(
             dneeded.insert(p);
         }
     }
+    if let Some(ref stdin_param) = dcfg.stdin {
+        dneeded.insert(stdin_param.clone());
+    }
     dneeded.extend(dcfg.params.keys().cloned());
     let mut dparams = serde_json::Map::new();
     if let Some(m) = args.get("params").and_then(Value::as_object) {
@@ -357,8 +360,16 @@ pub fn target_digest(
             "digest_command `{dname}` failed (exit {code}): {last}"
         )));
     }
-    let payload = format!("code={code}\nstdout={out}\nstderr={err}");
-    Ok(Some(sha256_hex(payload.as_bytes())))
+    Ok(Some(digest_output_hash(code, &out, &err)))
+}
+
+fn digest_output_hash(code: i32, out: &str, err: &str) -> String {
+    let payload = format!(
+        "v1:code={code}:stdout_len={}:{out}:stderr_len={}:{err}",
+        out.len(),
+        err.len()
+    );
+    sha256_hex(payload.as_bytes())
 }
 
 impl Reagent for Cmd {
@@ -927,6 +938,77 @@ effect: read
         assert!(
             matches!(denied_second, Err(Fail::Denied(_))),
             "{denied_second:?}"
+        );
+    }
+
+    /// Bandit Bob R10 #5 (`summonr-wave3-bb-r10-0005`):
+    /// (1) `target_digest` forwards `dcfg.stdin` parameters even when not repeated in `params:`;
+    /// (2) `digest_output_hash` uses length-prefixed framing so `(stdout, stderr)` cannot collide.
+    #[test]
+    fn bb_r10_0005_target_digest_includes_stdin_and_avoids_stream_collision() {
+        // 1. Delimiter collision regression: previously both produced identical hashes.
+        let h1 = digest_output_hash(0, "a\nstderr=b", "c");
+        let h2 = digest_output_hash(0, "a", "b\nstderr=c");
+        assert_ne!(h1, h2, "distinct (stdout, stderr) streams must produce distinct digests");
+
+        // 2. `digest_command` using `stdin: payload` without listing `payload` in `params:` succeeds.
+        let yaml = format!(
+            r#"
+commands:
+  read_stdin:
+    program: cat
+    args: []
+    cwd: {}
+    effect: read
+    stdin: payload
+  write_with_stdin_digest:
+    program: cat
+    args: []
+    cwd: {}
+    effect: write
+    stdin: payload
+    digest_command: read_stdin
+"#,
+            std::env::temp_dir().display(),
+            std::env::temp_dir().display()
+        );
+        let cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+        let d_a = target_digest(
+            Some(&cfg),
+            &json!({"command": "write_with_stdin_digest", "params": {"payload": "alpha"}}),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let d_b = target_digest(
+            Some(&cfg),
+            &json!({"command": "write_with_stdin_digest", "params": {"payload": "beta"}}),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(d_a, d_b, "distinct stdin payloads must yield distinct target digests");
+    }
+
+    #[test]
+    fn whet_r31_template_params_rejects_non_ident_punctuation() {
+        // Kills foil-summonr-ce0ab2e5 (L56: c == '_' -> c != '_')
+        assert_eq!(template_params("--arg=${ok_name-1}").unwrap(), vec!["ok_name-1"]);
+        for bad in ["${bad!name}", "${a;b}", "${a/b}", "${a b}"] {
+            assert!(
+                matches!(template_params(bad), Err(Fail::Invalid(_))),
+                "expected invalid placeholder `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn whet_r36_scalar_param_accepts_negative_i64_and_large_u64() {
+        // Kills foil-summonr-c93de01f (L71: n.is_i64() || n.is_u64() -> &&)
+        assert_eq!(scalar_param(&json!(-42), "neg").unwrap(), "-42");
+        assert_eq!(
+            scalar_param(&json!(u64::MAX), "big").unwrap(),
+            u64::MAX.to_string()
         );
     }
 }

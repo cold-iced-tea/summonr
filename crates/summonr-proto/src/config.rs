@@ -1287,3 +1287,217 @@ fn normalize_root_key(path: &str) -> String {
         parts.join("/")
     }
 }
+
+#[cfg(test)]
+mod whet_tests {
+    use super::*;
+
+    #[test]
+    fn whet_kills_19_config_security_and_validation_mutants() {
+        // 1. PoolConfig::has_any_budget (L363, L364, L365: || -> &&)
+        let base_pool = || PoolConfig {
+            cost: None,
+            tokens: None,
+            requests: None,
+            time: None,
+            every: "1d".into(),
+            familiars: vec![],
+            rituals: vec![],
+            expires: None,
+            warn_at: vec![],
+            kind: PoolKind::default(),
+            owner: None,
+            cost_center: None,
+        };
+        assert!(!base_pool().has_any_budget());
+        let mut p_tok = base_pool();
+        p_tok.tokens = Some(1000);
+        assert!(p_tok.has_any_budget());
+        let mut p_req = base_pool();
+        p_req.requests = Some(5);
+        assert!(p_req.has_any_budget());
+        let mut p_time = base_pool();
+        p_time.time = Some("10s".into());
+        assert!(p_time.has_any_budget());
+
+        // 2. PoolConfig::applies (L378 && -> ||, L379 r == ritual -> !=, L380 x == f -> != [NAMED])
+        let mut p_rit = base_pool();
+        p_rit.rituals = vec!["triage".into()];
+        assert!(p_rit.applies("triage", None));
+        assert!(!p_rit.applies("other", None));
+
+        let mut p_fam = base_pool();
+        p_fam.familiars = vec!["scout".into()];
+        assert!(p_fam.applies("any", Some("scout")));
+        assert!(!p_fam.applies("any", Some("rogue")));
+        assert!(!p_fam.applies("any", None));
+
+        // 3. ShadowCostConfig::validate (L409 || -> &&) & usd_to_microusd (L419 && -> ||)
+        let bad_neg = ShadowCostConfig {
+            petition_review_usd: Some(-0.5),
+            ..Default::default()
+        };
+        assert!(bad_neg.validate().is_err());
+        let bad_nan = ShadowCostConfig {
+            retry_usd: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert!(bad_nan.validate().is_err());
+        let inf_shadow = ShadowCostConfig {
+            petition_review_usd: Some(f64::INFINITY),
+            retry_usd: Some(-1.0),
+            validation_failure_usd: Some(0.25),
+        };
+        assert_eq!(inf_shadow.cost_microusd(1, 1, 0), 0);
+        assert_eq!(inf_shadow.cost_microusd(0, 0, 2), 500_000);
+
+        // 4. PricingConfig::cost_microusd_with_cache (L463 [NAMED], L464, L465, L466, L467: || -> &&)
+        for bad in [
+            PricingConfig {
+                input_per_mtok_usd: -1.0,
+                output_per_mtok_usd: 1.0,
+                cached_input_per_mtok_usd: None,
+            },
+            PricingConfig {
+                input_per_mtok_usd: 1.0,
+                output_per_mtok_usd: f64::NAN,
+                cached_input_per_mtok_usd: None,
+            },
+            PricingConfig {
+                input_per_mtok_usd: 1.0,
+                output_per_mtok_usd: -0.1,
+                cached_input_per_mtok_usd: None,
+            },
+            PricingConfig {
+                input_per_mtok_usd: 1.0,
+                output_per_mtok_usd: 1.0,
+                cached_input_per_mtok_usd: Some(f64::INFINITY),
+            },
+            PricingConfig {
+                input_per_mtok_usd: 1.0,
+                output_per_mtok_usd: 1.0,
+                cached_input_per_mtok_usd: Some(-0.5),
+            },
+        ] {
+            assert!(
+                bad.cost_microusd_with_cache(100, 10, 50).is_err(),
+                "invalid pricing must fail: {bad:?}"
+            );
+        }
+
+        // 5. normalize_url (L846 http:// || https:// -> && [NAMED])
+        assert_eq!(normalize_url("https://api.example.com/"), "https://api.example.com");
+        assert_eq!(normalize_url("http://127.0.0.1:11434/"), "http://127.0.0.1:11434");
+        assert_eq!(normalize_url("127.0.0.1:11434"), "http://127.0.0.1:11434");
+
+        // 6. validate_tool_targets (L860 == -> !=, L864 && -> ||, L870 is_empty && false)
+        let params: BTreeSet<String> = ["path".into()].into_iter().collect();
+        assert!(validate_tool_targets("p", "write", &["path".into()], Some(("c", &params))).is_ok());
+        assert!(validate_tool_targets("p", "read", &[], Some(("c", &params))).is_ok());
+        assert!(validate_tool_targets("p", "read", &["path".into()], Some(("c", &params))).is_err());
+        assert!(validate_tool_targets("p", "write", &["   ".into()], None).is_err());
+
+        // 7. check_static_mcp_header (L891 b == b'-' -> !=, L918 c == '\r' -> !=)
+        assert!(check_static_mcp_header("X-Custom-Header", "plain-value").is_ok());
+        assert!(check_static_mcp_header("X-Bad!Header", "plain").is_err());
+        assert!(check_static_mcp_header("X-Custom", "bad\rvalue").is_err());
+
+        // 8. Config::is_resident (L1060 m == model_id -> !=)
+        let cfg = Config {
+            resident: vec!["ollama/qwen3:4b".into()],
+            ..Default::default()
+        };
+        assert!(cfg.is_resident("ollama/qwen3:4b"));
+        assert!(!cfg.is_resident("ollama/other"));
+    }
+
+    #[test]
+    fn whet_kills_4_remaining_config_mutants() {
+        // 1. Paths::home (L29, L30, L31: == -> !=)
+        // Kills foil-summonr-d86e8cf1, foil-summonr-62ef6777, foil-summonr-616b842f
+        let valid = Paths {
+            runtime: PathBuf::from("/work/h/run"),
+            state: PathBuf::from("/work/h/state"),
+            config: PathBuf::from("/work/h/config"),
+        };
+        assert_eq!(valid.home(), Some(PathBuf::from("/work/h")));
+
+        let diff_parent = Paths {
+            runtime: PathBuf::from("/work/a/run"),
+            state: PathBuf::from("/work/a/state"),
+            config: PathBuf::from("/work/b/config"),
+        };
+        assert_eq!(diff_parent.home(), None);
+
+        let bad_state = Paths {
+            runtime: PathBuf::from("/work/h/run"),
+            state: PathBuf::from("/work/h/data"),
+            config: PathBuf::from("/work/h/config"),
+        };
+        assert_eq!(bad_state.home(), None);
+
+        let bad_config = Paths {
+            runtime: PathBuf::from("/work/h/run"),
+            state: PathBuf::from("/work/h/state"),
+            config: PathBuf::from("/work/h/etc"),
+        };
+        assert_eq!(bad_config.home(), None);
+
+        // 2. Config::price_for (L1091: provider == "mock" -> !=)
+        // Kills foil-summonr-a293b100
+        let cfg = Config::default();
+        let mock_price = cfg.price_for("mock/keyword").expect("mock/* defaults to $0");
+        assert_eq!(mock_price.input_per_mtok_usd, 0.0);
+        assert_eq!(mock_price.output_per_mtok_usd, 0.0);
+        assert!(cfg.price_for("openai/gpt-4o").is_none());
+
+        // 3. PricingConfig::cost_microusd_with_cache (L463: || self.input_per_mtok_usd < 0.0 -> &&)
+        // Kills foil-summonr-166d413c when cached_input_per_mtok_usd is Some(non-negative).
+        let neg_input_with_pos_cache = PricingConfig {
+            input_per_mtok_usd: -1.0,
+            output_per_mtok_usd: 1.0,
+            cached_input_per_mtok_usd: Some(1.0),
+        };
+        assert!(neg_input_with_pos_cache
+            .cost_microusd_with_cache(1000, 0, 1000)
+            .is_err());
+    }
+
+    #[test]
+    fn whet_r33_shadow_cost_zero_and_pricing_zero_boundaries() {
+        // Kills foil-summonr-29fb0f34 (L409: x < 0.0 -> x <= 0.0)
+        let zero_shadow = ShadowCostConfig {
+            petition_review_usd: Some(0.0),
+            retry_usd: Some(0.0),
+            validation_failure_usd: Some(0.0),
+        };
+        assert!(zero_shadow.validate().is_ok());
+
+        // Kills foil-summonr-3f6d3efe (L463: input_per_mtok_usd < 0.0 -> <= 0.0)
+        let zero_input = PricingConfig {
+            input_per_mtok_usd: 0.0,
+            output_per_mtok_usd: 1.0,
+            cached_input_per_mtok_usd: Some(1.0),
+        };
+        assert_eq!(zero_input.cost_microusd_with_cache(1000, 0, 1000), Ok(1000));
+
+        // Kills foil-summonr-9714db64 (L465: output_per_mtok_usd < 0.0 -> <= 0.0)
+        let zero_output = PricingConfig {
+            input_per_mtok_usd: 1.0,
+            output_per_mtok_usd: 0.0,
+            cached_input_per_mtok_usd: Some(1.0),
+        };
+        assert_eq!(zero_output.cost_microusd_with_cache(1000, 0, 1000), Ok(1000));
+
+        // Kills foil-summonr-4e09e3c1 (L467: cached_rate_usd < 0.0 -> <= 0.0)
+        let zero_cached = PricingConfig {
+            input_per_mtok_usd: 1.0,
+            output_per_mtok_usd: 1.0,
+            cached_input_per_mtok_usd: Some(0.0),
+        };
+        assert_eq!(
+            zero_cached.cost_microusd_with_cache(1000, 500, 1000),
+            Ok(1500)
+        );
+    }
+}

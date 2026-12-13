@@ -19,6 +19,8 @@ const MAX_LINE: usize = 8 << 10;
 const MAX_HEADERS: usize = 128;
 const MAX_HEAD: usize = 64 << 10;
 const MAX_CHUNK_METADATA: usize = 1 << 20;
+const MAX_INTERIM_RESPONSES: usize = 8;
+const MAX_ERROR_BODY_BYTES: usize = 512;
 /// How often a blocked read wakes to look at the cancel flag.
 const SLICE: Duration = Duration::from_millis(100);
 
@@ -31,7 +33,7 @@ struct Target<'a> {
     host: &'a str,
     authority: &'a str,
     port: u16,
-    path: &'a str,
+    path: String,
 }
 
 fn target(url: &str) -> Result<Target<'_>, String> {
@@ -41,18 +43,39 @@ fn target(url: &str) -> Result<Target<'_>, String> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| format!("not a plain http URL: {url}"))?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
+    // Strip any `#fragment` per RFC 3986 before splitting authority and request-target.
+    let no_frag = rest.split_once('#').map_or(rest, |(before, _)| before);
+    let (authority, path) = match no_frag.find(['/', '?']) {
+        Some(i) if no_frag.as_bytes()[i] == b'/' => (&no_frag[..i], no_frag[i..].to_string()),
+        Some(i) => (&no_frag[..i], format!("/{}", &no_frag[i..])),
+        None => (no_frag, "/".to_string()),
     };
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         let (h, after) = v6
             .split_once(']')
             .ok_or_else(|| format!("bad host in {url}"))?;
-        (h, after.strip_prefix(':'))
+        if h.contains('[') || h.contains(']') || h.contains('@') {
+            return Err(format!("bad host in {url}"));
+        }
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(format!("bad host in {url}"));
+        };
+        (h, port)
     } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(format!("bad host in {url}"));
+        }
         match authority.rsplit_once(':') {
-            Some((h, p)) => (h, Some(p)),
+            Some((h, p)) => {
+                if h.contains(':') {
+                    return Err(format!("bad host in {url}"));
+                }
+                (h, Some(p))
+            }
             None => (authority, None),
         }
     };
@@ -69,6 +92,13 @@ fn target(url: &str) -> Result<Target<'_>, String> {
         port,
         path,
     })
+}
+
+fn is_forbidden_caller_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
 }
 
 /// Send one request and wait for the answer, giving up when `cancel` is
@@ -116,6 +146,9 @@ pub fn request_raw(
             || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
         {
             return unreachable(format!("invalid HTTP header `{k}`"));
+        }
+        if is_forbidden_caller_header(k) {
+            return unreachable(format!("forbidden framing HTTP header `{k}`"));
         }
     }
     let t = match target(url) {
@@ -354,21 +387,58 @@ fn read_chunks(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, Strin
     }
 }
 
+fn format_bounded_error_body(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        let mapped = if ch.is_control() && ch != '\n' && ch != '\t' {
+            ' '
+        } else {
+            ch
+        };
+        if out.len() + mapped.len_utf8() > MAX_ERROR_BODY_BYTES {
+            out.push_str("...[truncated]");
+            break;
+        }
+        out.push(mapped);
+    }
+    out
+}
+
 fn read_response(reader: &mut impl BufRead, limit: usize) -> Result<Value, String> {
     let mut line = Vec::new();
-    read_line(reader, MAX_LINE, &mut line)?;
-    let mut parts = line.splitn(3, |&b| b == b' ');
-    let version = parts.next().unwrap_or_default();
-    let code = parts.next().unwrap_or_default();
-    if !matches!(version, b"HTTP/1.0" | b"HTTP/1.1")
-        || code.len() != 3
-        || !code.iter().all(u8::is_ascii_digit)
-    {
-        return Err("backend sent a malformed status line".into());
-    }
-    let status = u16::from(code[0] - b'0') * 100
-        + u16::from(code[1] - b'0') * 10
-        + u16::from(code[2] - b'0');
+    let mut interim_seen = 0usize;
+    let status = loop {
+        read_line(reader, MAX_LINE, &mut line)?;
+        let mut parts = line.splitn(3, |&b| b == b' ');
+        let version = parts.next().unwrap_or_default();
+        let code = parts.next().unwrap_or_default();
+        if !matches!(version, b"HTTP/1.0" | b"HTTP/1.1")
+            || code.len() != 3
+            || !code.iter().all(u8::is_ascii_digit)
+        {
+            return Err("backend sent a malformed status line".into());
+        }
+        let status = u16::from(code[0] - b'0') * 100
+            + u16::from(code[1] - b'0') * 10
+            + u16::from(code[2] - b'0');
+        if status == 101 {
+            return Err("backend returned unsupported 101 Switching Protocols".into());
+        }
+        if (100..200).contains(&status) {
+            interim_seen += 1;
+            if interim_seen > MAX_INTERIM_RESPONSES {
+                return Err("backend sent too many 1xx interim responses".into());
+            }
+            read_headers(reader, MAX_HEAD - line.len() - 2, |_, _| Ok(()))?;
+            continue;
+        }
+        break status;
+    };
     let mut length = None;
     let mut chunked = false;
     read_headers(reader, MAX_HEAD - line.len() - 2, |name, value| {
@@ -412,7 +482,7 @@ fn read_response(reader: &mut impl BufRead, limit: usize) -> Result<Value, Strin
     if !(200..300).contains(&status) {
         return Err(format!(
             "backend returned {status}: {}",
-            String::from_utf8_lossy(&body).trim()
+            format_bounded_error_body(&body)
         ));
     }
     serde_json::from_slice(&body).map_err(|e| format!("backend sent unreadable JSON: {e}"))
@@ -431,11 +501,11 @@ mod tests {
     fn urls_split_into_host_port_and_path() {
         let t = target("http://172.17.0.1:11434/api/chat").unwrap();
         assert_eq!(
-            (t.host, t.port, t.path, t.authority),
+            (t.host, t.port, t.path.as_str(), t.authority),
             ("172.17.0.1", 11434, "/api/chat", "172.17.0.1:11434")
         );
         let t = target("http://[::1]:8080").unwrap();
-        assert_eq!((t.host, t.port, t.path), ("::1", 8080, "/"));
+        assert_eq!((t.host, t.port, t.path.as_str()), ("::1", 8080, "/"));
         assert_eq!(target("http://localhost/x").unwrap().port, 80);
         assert!(target("https://x/").is_err());
         assert!(target("http://user@x/").is_err());
@@ -625,5 +695,79 @@ mod tests {
             ),
             Outcome::Done(Err(msg)) if msg.contains("invalid HTTP header")
         ));
+    }
+
+    #[test]
+    fn bb_r16_0003_ipv6_authority_query_fragment_framing_headers_and_1xx() {
+        // 1. Reject trailing text after bracketed IPv6 literal.
+        assert!(target("http://[::1]evil.example/api").is_err());
+        assert!(target("http://[::1]evil.example").is_err());
+        assert!(target("http://[::1]:8080/api#frag").is_ok());
+
+        // 2. Split authority at `?` and `#`, strip `#fragment` from request-target.
+        let tq = target("http://example.com?q=1#frag").unwrap();
+        assert_eq!((tq.host, tq.authority, tq.port, tq.path.as_str()), ("example.com", "example.com", 80, "/?q=1"));
+        let tf = target("http://example.com/api/v1?x=2#secret-frag").unwrap();
+        assert_eq!((tf.host, tf.authority, tf.path.as_str()), ("example.com", "example.com", "/api/v1?x=2"));
+        let th = target("http://example.com#onlyfrag").unwrap();
+        assert_eq!((th.host, th.authority, th.path.as_str()), ("example.com", "example.com", "/"));
+
+        // 3. Reject caller-supplied framing/hop-by-hop headers.
+        let cancel = AtomicBool::new(false);
+        for hdr in [
+            ("Transfer-Encoding", "chunked"),
+            ("Content-Length", "0"),
+            ("Host", "evil.example"),
+            ("Connection", "keep-alive"),
+        ] {
+            assert!(
+                matches!(
+                    request("POST", "http://127.0.0.1:1/", Some(&json!({})), &[hdr], Some(Duration::from_secs(1)), &cancel),
+                    Outcome::Done(Err(msg)) if msg.contains("forbidden framing HTTP header")
+                ),
+                "header {hdr:?} must be rejected"
+            );
+        }
+
+        // 4. Skip 1xx interim responses cleanly and bound non-2xx error bodies.
+        let with_100 = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"ok\": 1}";
+        assert_eq!(parse(with_100).unwrap(), json!({"ok": 1}));
+        let huge_err = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2048\r\n\r\n{}",
+            "X".repeat(2048)
+        );
+        let err_msg = parse(huge_err.as_bytes()).unwrap_err();
+        assert!(err_msg.len() < 600, "error body must be bounded, got len {}", err_msg.len());
+        assert!(err_msg.ends_with("...[truncated]"), "{err_msg}");
+    }
+
+    #[test]
+    fn whet_r31_target_rejects_ascii_space_0x20() {
+        // Kills foil-summonr-8ee50d12 (L40: b <= 0x20 -> b < 0x20)
+        let err = target("http://127.0.0.1:8080/hello world").err().unwrap();
+        assert!(
+            err.contains("invalid character in URL"),
+            "expected invalid character error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn whet_r33_target_rejects_nested_open_bracket_in_ipv6() {
+        // Kills foil-summonr-c66bd577 (L57: h.contains('[') || h.contains(']') || ... -> &&)
+        let err = target("http://[::1[::1]/path").err().unwrap();
+        assert!(
+            err.contains("bad host"),
+            "expected bad host error for nested '[' in IPv6 literal, got: {err}"
+        );
+    }
+
+    #[test]
+    fn whet_r36_target_rejects_stray_bracket_in_non_ipv6_host() {
+        // Kills foil-summonr-fb2c84de (L69: authority.contains('[') || authority.contains(']') -> &&)
+        let err = target("http://example.com]/path").err().unwrap();
+        assert!(
+            err.contains("bad host"),
+            "expected bad host error for stray ']' in non-IPv6 authority, got: {err}"
+        );
     }
 }

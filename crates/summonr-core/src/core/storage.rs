@@ -26,28 +26,35 @@ impl Core {
         write: impl FnOnce(&mut std::fs::File) -> Result<T, RpcErr>,
         audit: impl FnOnce(&T) -> Option<(&'static str, String, Value)>,
     ) -> Result<T, RpcErr> {
-        if let Err(err) = self.authorize(
-            who,
-            &principal::Act::WritePath {
-                method: spec.method,
-                path: spec.path,
-            },
-        ) {
-            if spec.method == "audit_export" {
-                self.record_audit(
-                    "rbac.denied",
-                    "audit_export.file",
-                    "denied",
-                    json!({"reason": "non-admin operators must omit `file` and stream audit exports inline"}),
-                );
-                return Err(RpcErr::new(
-                    "not_authorized",
-                    4,
-                    "non-admin operators may not write audit exports to arbitrary host paths; omit `file` to stream inline",
-                ));
+        let auth_write = |target: &Path| -> Result<(), RpcErr> {
+            if let Err(err) = self.authorize(
+                who,
+                &principal::Act::WritePath {
+                    method: spec.method,
+                    path: target,
+                },
+            ) {
+                if spec.method == "audit_export" {
+                    self.record_audit(
+                        "rbac.denied",
+                        "audit_export.file",
+                        "denied",
+                        json!({"reason": "non-admin operators must omit `file` and stream audit exports inline"}),
+                    );
+                    return Err(RpcErr::new(
+                        "not_authorized",
+                        4,
+                        "non-admin operators may not write audit exports to arbitrary host paths; omit `file` to stream inline",
+                    ));
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+            Ok(())
+        };
+
+        // Authorize raw lexical path first so unauthorized callers cannot probe
+        // parent directories or file existence.
+        auth_write(spec.path)?;
 
         let conflict = || {
             RpcErr::conflict(format!(
@@ -58,19 +65,37 @@ impl Core {
         let write_err = |e: std::io::Error| {
             RpcErr::invalid(format!("cannot write {}: {e}", spec.path.display()))
         };
-        if !spec.replace {
-            match std::fs::symlink_metadata(spec.path) {
-                Ok(_) => return Err(conflict()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(write_err(e)),
-            }
-        }
 
-        let parent = spec
+        let file_name = spec.path.file_name().ok_or_else(|| {
+            RpcErr::invalid(format!(
+                "cannot write {}: missing file name",
+                spec.path.display()
+            ))
+        })?;
+        let raw_parent = spec
             .path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let canon_parent = std::fs::canonicalize(raw_parent).map_err(write_err)?;
+        let canon_target = canon_parent.join(file_name);
+
+        // Re-authorize against the canonicalized destination so symlinks in
+        // ancestor directories cannot escape `local_scope.paths`.
+        auth_write(&canon_target)?;
+
+        match std::fs::symlink_metadata(&canon_target) {
+            Ok(_) if !spec.replace => return Err(conflict()),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(RpcErr::invalid(format!(
+                    "refusing to overwrite symlink or non-regular file: {}",
+                    spec.path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(write_err(e)),
+        }
 
         struct StagedHostExport(PathBuf);
         impl Drop for StagedHostExport {
@@ -79,7 +104,7 @@ impl Core {
             }
         }
 
-        let temp_path = parent.join(new_id(spec.tmp_prefix));
+        let temp_path = canon_parent.join(new_id(spec.tmp_prefix));
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -94,9 +119,9 @@ impl Core {
 
         let publish = || -> Result<(), RpcErr> {
             if spec.replace {
-                std::fs::rename(&staged.0, spec.path).map_err(write_err)?;
+                std::fs::rename(&staged.0, &canon_target).map_err(write_err)?;
             } else {
-                std::fs::hard_link(&staged.0, spec.path).map_err(|e| {
+                std::fs::hard_link(&staged.0, &canon_target).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::AlreadyExists {
                         conflict()
                     } else {
@@ -105,7 +130,7 @@ impl Core {
                 })?;
                 let _ = std::fs::remove_file(&staged.0);
             }
-            let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+            let _ = std::fs::File::open(&canon_parent).and_then(|d| d.sync_all());
             Ok(())
         };
 
@@ -369,6 +394,38 @@ impl Core {
                 params![id, outcome, ended_ms, error],
             )?,
         };
+        // Pitch #7 Simulation-Isolation Firewall: if a genuine simulation foil
+        // envelope reaches live summon completion, refuse to write a real
+        // epitaph and mark the summon failed cleanly WITHOUT returning a SQLite
+        // error (which would otherwise poison durable storage_failed state).
+        if let Some(marker) = epitaphs::detect_foil_in_summon_tx(tx, id)? {
+            let foil_err = format!(
+                "{}: simulation foil marker `{marker}` refused in real epitaph for `{id}`",
+                crate::inoculation::E_FOIL_IN_LIVE_PATH
+            );
+            tx.execute(
+                "UPDATE summons SET status='ended', outcome='failed', ended=?2, error=?3 WHERE id=?1",
+                params![id, ended_ms, foil_err],
+            )?;
+            let (petitions, retries) = pools::summon_transaction_metrics_tx(tx, id)?;
+            let shadow_cost_microusd = self.cfg.shadow_costs.cost_microusd(petitions, retries, 0);
+            pools::finalize_draw_tx(tx, id, "", shadow_cost_microusd)?;
+            audit::append_audit_tx(
+                tx,
+                &self.key,
+                &actor,
+                "summon.finished",
+                id,
+                "failed",
+                &json!({
+                    "ritual": ritual_name,
+                    "epitaph_seq": 0,
+                    "epitaph_hash": "",
+                    "error": foil_err,
+                }),
+            )?;
+            return Ok(n);
+        }
         // No run ends without its epitaph: both commit together or not at all.
         epitaphs::write_epitaph(tx, &self.key, id)?;
         // Cross-anchor every completed execution record into the hash-chained audit_log.

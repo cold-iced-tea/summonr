@@ -220,3 +220,47 @@ fn auto_spawned_core_strips_inherited_systemd_env() {
     let stop = run_summonr(&home, None, &["core", "stop", "--json"]);
     assert!(stop.status.success(), "core stop failed: {}", String::from_utf8_lossy(&stop.stderr));
 }
+
+#[test]
+fn r22_0006_possessed_session_blocks_mcp_validate_and_pre_boundary_arg_files() {
+    let owner_home = CliHome::new("summonr-r22-0006-owner");
+    let agent_home = CliHome::new("summonr-r22-0006-agent");
+    let sock_dir = CliHome::new("summonr-r22-0006-sock");
+    let agent_sock = sock_dir.join("agent.sock");
+
+    let fixture = repo_root().join("tests/fixtures/rituals/total-receipt.yaml");
+    owner_home.ok_json(&["inscribe", fixture.to_str().unwrap(), "--json"]);
+    let owner_core_sock = owner_home.join("run/core.sock");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let bridge = spawn_agent_sock_bridge(agent_sock.clone(), owner_core_sock, stop.clone());
+
+    // 1. `summonr mcp http ...` must be refused with exit 4 (possession boundary BEFORE mcp)
+    let mcp_out = run_summonr(
+        &agent_home,
+        Some(&agent_sock),
+        &["mcp", "http", "127.0.0.1:0", "--json"],
+    );
+    assert_eq!(mcp_out.status.code(), Some(4), "{mcp_out:?}");
+
+    // 2. `summonr validate <file>` must be refused with exit 4 (possession boundary BEFORE validate)
+    let val_out = run_summonr(
+        &agent_home,
+        Some(&agent_sock),
+        &["validate", fixture.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(val_out.status.code(), Some(4), "{val_out:?}");
+
+    // 3. Disallowed command with `--arg-file` pointing at a nonexistent file must fail with exit 4
+    //    (possession boundary BEFORE read_arg_files, preventing local file existence oracle)
+    let oracle_out = run_summonr(
+        &agent_home,
+        Some(&agent_sock),
+        &["validate", fixture.to_str().unwrap(), "--arg-file", "k=/nonexistent/secret-probe", "--json"],
+    );
+    assert_eq!(oracle_out.status.code(), Some(4), "{oracle_out:?}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = bridge.join();
+    let _ = run_summonr(&owner_home, None, &["core", "stop", "--json"]);
+}

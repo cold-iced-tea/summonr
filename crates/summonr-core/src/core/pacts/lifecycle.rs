@@ -388,8 +388,13 @@ impl Core {
     }
 
     pub(in crate::core) fn pact_agree(self: &Arc<Self>, p: Value, agree: bool) -> Result<Value, RpcErr> {
+        let who = super::principal::require_principal()?;
         let Which { pact, reason } = parse(p)?;
-        let row = self.pact_row(&pact)?;
+        let row = if agree {
+            self.pact_row(&pact)?
+        } else {
+            self.pact_row_visible(&who, &pact, true)?
+        };
         if row.state != "offered" {
             return Err(RpcErr::conflict(format!("pact `{}` is {}, not offered", row.name, row.state)));
         }
@@ -446,17 +451,39 @@ impl Core {
     }
 
     pub(in crate::core) fn pact_list(&self) -> Result<Value, RpcErr> {
-        let db = self.db.lock().unwrap();
-        let mut q = db.prepare(
-            "SELECT p.name, p.id, p.peer, p.side, p.state, (SELECT COUNT(*) FROM pact_calls c WHERE c.pact=p.id AND c.state NOT IN ('accepted','rejected','closed')) FROM pacts p ORDER BY p.created, p.name",
-        )?;
-        let rows = q
-            .query_map([], |r| {
-                Ok(json!({"name": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?, "peer": r.get::<_, String>(2)?,
-                    "side": r.get::<_, String>(3)?, "state": r.get::<_, String>(4)?, "calls_open": r.get::<_, i64>(5)?}))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Value::Array(rows))
+        let who = super::principal::require_principal()?;
+        let rows: Vec<(String, String, String, String, String, i64)> = {
+            let db = self.db.lock().unwrap();
+            let mut q = db.prepare(
+                "SELECT p.name, p.id, p.peer, p.side, p.state, (SELECT COUNT(*) FROM pact_calls c WHERE c.pact=p.id AND c.state NOT IN ('accepted','rejected','closed')) FROM pacts p ORDER BY p.created, p.name",
+            )?;
+            let mapped = q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut visible = Vec::with_capacity(rows.len());
+        for (name, id, peer, side, state, calls_open) in rows {
+            if self.pact_row_visible(&who, &id, false).is_err() {
+                continue;
+            }
+            visible.push(json!({
+                "name": name,
+                "id": id,
+                "peer": peer,
+                "side": side,
+                "state": state,
+                "calls_open": calls_open
+            }));
+        }
+        Ok(Value::Array(visible))
     }
 
     pub(in crate::core) fn pact_show(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {

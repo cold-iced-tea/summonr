@@ -1412,6 +1412,43 @@ return:
         assert!(!tools_list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "ritual_wrap-allowed-child"));
         assert_eq!(mcp_call("run_ritual", json!({"name": "wrap-allowed-child", "inputs": {"x": 1}}))["result"]["isError"], true);
 
+        // summonr-wave3-diogenes-0005: reject jsonrpc != "2.0" and missing jsonrpc with -32600.
+        for bad in [
+            json!({"jsonrpc": "1.0", "id": 6, "method": "tools/list"}),
+            json!({"id": 7, "method": "tools/list"}),
+        ] {
+            let resp = handle(&alpha, &bad).expect("invalid jsonrpc must return error response");
+            assert_eq!(resp["jsonrpc"], "2.0");
+            assert_eq!(resp["id"], bad["id"]);
+            assert_eq!(resp["error"]["code"], -32600, "expected -32600: {resp}");
+        }
+
+        // summonr-wave3-diogenes-0010: stdio serve_lines must emit -32600 for JSON-RPC batch arrays
+        // instead of silently dropping them with zero output lines.
+        struct SharedVec(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedVec {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let batch_input =
+            b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}]\n";
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let shared: Shared = Arc::new(Mutex::new(Box::new(SharedVec(out_buf.clone()))));
+        let exit = serve_lines(&alpha, std::io::Cursor::new(&batch_input[..]), shared);
+        assert_eq!(exit, 0);
+        let raw_out = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = raw_out.lines().collect();
+        assert_eq!(lines.len(), 1, "expected 1 error line for batch array, got: {raw_out:?}");
+        let batch_resp: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(batch_resp["jsonrpc"], "2.0");
+        assert_eq!(batch_resp["id"], Value::Null);
+        assert_eq!(batch_resp["error"]["code"], -32600);
+
         core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
     }
@@ -1703,4 +1740,212 @@ fn mcp_retrieval_shadow_emits_strictly_symbolic_errors() {
         "@err(code=SHADOW_HASH_MISMATCH,sym=src/a.rs:f,expected=h1,actual=h2)"
     );
     assert!(!hash_err.message.contains(' '));
+}
+
+#[test]
+fn r22_0001_http_batch_cap_chunked_rejection_and_concurrency_cap() {
+    use std::io::{Read, Write};
+    let link: LinkFactory = Arc::new(|| {
+        struct Dummy;
+        impl CoreLink for Dummy {
+            fn call(&mut self, _method: &str, _params: Value) -> Result<Value, RpcErr> {
+                Ok(json!([]))
+            }
+        }
+        Ok(Box::new(Dummy) as Box<dyn CoreLink>)
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let link_clone = link.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten().take(4) {
+            let local = stream.local_addr().ok();
+            serve_connection(
+                crate::tls::NetStream::Plain(stream),
+                local,
+                link_clone.clone(),
+                "/mcp/secret".into(),
+                None,
+            );
+        }
+    });
+
+    let send = |raw: &str| -> String {
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+
+    // 1. Oversized batch (> MAX_HTTP_BATCH_SIZE) is rejected with 400 Bad Request
+    let big_batch = Value::Array(
+        (0..=MAX_HTTP_BATCH_SIZE)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "tools/list"}))
+            .collect(),
+    )
+    .to_string();
+    let resp = send(&format!(
+        "POST /mcp/secret HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{big_batch}",
+        big_batch.len()
+    ));
+    assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
+    assert!(resp.contains("batch too large"), "{resp}");
+
+    // 2. Transfer-Encoding: chunked is explicitly rejected (400 Bad Request)
+    let chunked = send(&format!(
+        "POST /mcp/secret HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    ));
+    assert!(chunked.starts_with("HTTP/1.1 400 Bad Request"), "{chunked}");
+
+    // 3. POST without Content-Length is rejected with 411 Length Required
+    let no_len = send(&format!(
+        "POST /mcp/secret HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+    ));
+    assert!(no_len.starts_with("HTTP/1.1 411 Length Required"), "{no_len}");
+
+    // 4. Empty batch [] is rejected with 400 Bad Request
+    let empty_batch = send(&format!(
+        "POST /mcp/secret HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 2\r\n\r\n[]"
+    ));
+    assert!(empty_batch.starts_with("HTTP/1.1 400 Bad Request"), "{empty_batch}");
+
+    // 5. Shared MAX_CONCURRENT_CALLS gate rejects tools/call when saturated
+    let saturated = AtomicUsize::new(MAX_CONCURRENT_CALLS);
+    let busy = handle_mcp_bounded(
+        &link,
+        &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_rituals", "arguments": {}}}),
+        true,
+        &saturated,
+    )
+    .unwrap();
+    assert_eq!(busy["error"]["code"], -32000, "{busy}");
+    assert_eq!(saturated.load(Ordering::SeqCst), MAX_CONCURRENT_CALLS);
+}
+
+#[test]
+fn r22_0001_jwt_nbf_alg_pinning_and_clock_fail_closed() {
+    use base64::Engine;
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let kp = crate::keys::generate();
+    let now = 1_800_000_000u64;
+    let hs_key = "r22-test-hs256-key";
+    unsafe { std::env::set_var("SUMMONR_TEST_R22_HS256", hs_key) };
+
+    let make_eddsa = |claims: Value| -> String {
+        let h = b64(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+        let p = b64(claims.to_string().as_bytes());
+        let input = format!("{h}.{p}");
+        let sig = kp.sign(b"", input.as_bytes());
+        format!("{input}.{}", b64(&sig))
+    };
+
+    let eddsa_cfg = crate::util::McpAuthConfig {
+        issuer: "https://idp.example.com".into(),
+        audience: "https://summonr.internal/mcp".into(),
+        authorization_servers: vec![],
+        required_scopes: vec![],
+        public_key: Some(kp.public().text()),
+        hs256_secret_env: None,
+        clock_skew_secs: 60,
+    };
+
+    // Non-u64 nbf (float, string, null) must fail closed
+    for bad_nbf in [json!(9_999_999_999.5), json!("9999999999"), Value::Null] {
+        let tok = make_eddsa(json!({
+            "iss": "https://idp.example.com",
+            "aud": "https://summonr.internal/mcp",
+            "exp": now + 300,
+            "nbf": bad_nbf,
+        }));
+        let err = verify_bearer_jwt(Some(&format!("Bearer {tok}")), &eddsa_cfg, now).unwrap_err();
+        assert_eq!(err.0, "401 Unauthorized");
+        assert_eq!(err.2, "invalid nbf claim");
+    }
+
+    // Ambiguous config with both EdDSA public_key and hs256_secret_env must fail closed
+    let both_cfg = crate::util::McpAuthConfig {
+        hs256_secret_env: Some("SUMMONR_TEST_R22_HS256".into()),
+        ..eddsa_cfg.clone()
+    };
+    let h = b64(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let p = b64(
+        json!({"iss":"https://idp.example.com","aud":"https://summonr.internal/mcp","exp":now+300})
+            .to_string()
+            .as_bytes(),
+    );
+    let input = format!("{h}.{p}");
+    let sig = hmac_sha256(hs_key.as_bytes(), input.as_bytes());
+    let hs_tok = format!("{input}.{}", b64(&sig));
+    let err = verify_bearer_jwt(Some(&format!("Bearer {hs_tok}")), &both_cfg, now).unwrap_err();
+    assert_eq!(err.0, "401 Unauthorized");
+    assert_eq!(err.2, "ambiguous JWT algorithm configuration");
+
+    // SystemTimeError must fail closed instead of defaulting to epoch 0
+    let valid_tok = make_eddsa(json!({
+        "iss": "https://idp.example.com",
+        "aud": "https://summonr.internal/mcp",
+        "exp": now + 300,
+    }));
+    let clock_err =
+        verify_bearer_jwt_with_clock(Some(&format!("Bearer {valid_tok}")), &eddsa_cfg, Err(()))
+            .unwrap_err();
+    assert_eq!(clock_err.0, "500 Internal Server Error");
+}
+
+#[test]
+fn r22_0001_token_rejects_symlink_and_world_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = paths();
+    std::fs::create_dir_all(&p.config).unwrap();
+    let decoy = p.config.join("decoy");
+    std::fs::write(&decoy, "0123456789abcdef0123456789abcdef").unwrap();
+    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Symlink at mcp_token must be refused (O_NOFOLLOW)
+    let tok_path = p.config.join("mcp_token");
+    std::os::unix::fs::symlink(&decoy, &tok_path).unwrap();
+    let err = token(&p).unwrap_err();
+    assert!(
+        err.contains("cannot be opened safely"),
+        "expected O_NOFOLLOW rejection, got: {err}"
+    );
+    std::fs::remove_file(&tok_path).unwrap();
+
+    // World-readable regular file must be refused via fstat
+    std::fs::write(&tok_path, "0123456789abcdef0123456789abcdef").unwrap();
+    std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = token(&p).unwrap_err();
+    assert!(
+        err.contains("readable by other users"),
+        "expected mode rejection, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
+}
+
+#[test]
+fn r22_0001_call_tool_case_insensitive_forbidden_and_fail_closed_rituals_rpc() {
+    let failing_link: LinkFactory = Arc::new(|| {
+        struct FailingCore;
+        impl CoreLink for FailingCore {
+            fn call(&mut self, method: &str, _params: Value) -> Result<Value, RpcErr> {
+                if method == "rituals" {
+                    return Err(RpcErr::new("internal", 1, "core rituals unavailable"));
+                }
+                panic!("invoke must never be reached when rituals RPC fails");
+            }
+        }
+        Ok(Box::new(FailingCore) as Box<dyn CoreLink>)
+    });
+
+    // Uppercase forbidden tool substring must be rejected before hitting core
+    let err = call_tool(&failing_link, "ritual_GRANT_admin", &json!({})).unwrap_err();
+    assert_eq!(err.code, "invalid_input");
+    assert!(projected_ritual_tool(&json!({"ritual": "APPROVE_all"})).is_none());
+
+    // Failing rituals RPC must fail closed rather than bypassing inputSchema validation
+    let err = call_tool(&failing_link, "ritual_safe-one", &json!({"x": 1})).unwrap_err();
+    assert_eq!(err.code, "internal");
 }

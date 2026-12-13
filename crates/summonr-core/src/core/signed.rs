@@ -5,7 +5,6 @@ use crate::envelope::{self, Refusal};
 
 /// What a signed caller may ask the core to do. Everything else is the
 /// owner's, at the terminal.
-#[cfg(test)]
 pub(super) const SIGNED_METHODS: &[&str] = &[
     "rituals", "contract", "rehearse", "invoke", "get", "wait", "events", "cancel", "petitions",
     "petition_explain", "fence_list", "compile", "drill_inline", "drill_draft", "propose_ritual",
@@ -13,6 +12,96 @@ pub(super) const SIGNED_METHODS: &[&str] = &[
     "cantrip_stage_cutover", "familiar_arbitrate",
     "pact_list", "pact_show", "pact_call", "pact_call_status", "attune.probe",
 ];
+
+/// Hard cap on live rows in the `nonces` table to prevent unbounded SQLite growth.
+pub(super) const MAX_ACTIVE_NONCES: usize = 100_000;
+
+/// Maximum unauthenticated refusal audit/stderr writes allowed per rate-limit window.
+pub(super) const REFUSAL_AUDIT_BURST: u32 = 64;
+const REFUSAL_AUDIT_WINDOW_MS: i64 = 60_000;
+
+pub(crate) struct RefusalLimiter {
+    window_start_ms: i64,
+    count: u32,
+}
+
+impl RefusalLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            window_start_ms: 0,
+            count: 0,
+        }
+    }
+
+    fn allow(&mut self, now: i64) -> bool {
+        if now.saturating_sub(self.window_start_ms) >= REFUSAL_AUDIT_WINDOW_MS || self.window_start_ms == 0 {
+            self.window_start_ms = now;
+            self.count = 1;
+            true
+        } else if self.count < REFUSAL_AUDIT_BURST {
+            self.count += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Sanitize an untrusted claimed key ID before logging to stderr or audit.
+/// Strips ANSI escape sequences, control characters, and Unicode BiDi/format
+/// controls, then truncates to at most 16 chars.
+fn sanitize_claimed_key(claimed: &str) -> String {
+    let mut out = String::with_capacity(16);
+    let mut chars = claimed.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        {
+            continue;
+        }
+        out.push(c);
+        if out.chars().count() >= 16 {
+            break;
+        }
+    }
+    out
+}
 
 /// What a signed caller may say about a run. The model, settings, version
 /// and run mode are the owner's; limits and the hash guard can only tighten.
@@ -55,33 +144,45 @@ impl Core {
         let ward: std::cell::RefCell<Option<(String, crate::keys::PublicKey)>> = std::cell::RefCell::new(None);
         let party: std::cell::RefCell<Option<(String, crate::keys::PublicKey)>> = std::cell::RefCell::new(None);
         let peer: std::cell::RefCell<Option<(String, crate::keys::PublicKey)>> = std::cell::RefCell::new(None);
+        let role_conflict = std::cell::Cell::new(false);
         let lookup = |id: &str| {
-            if let Some(key) = self.owner_by_key(id) {
-                *owner.borrow_mut() = Some(key);
-                return Some(key);
-            }
-            if let Some((name, template, key)) = self.operator_by_key(id) {
-                *operator.borrow_mut() = Some((name, template, key));
-                return Some(key);
-            }
-            if let Some((name, key)) = self.familiar_by_key(id) {
-                *found.borrow_mut() = Some((key.id(), name));
-                return Some(key);
-            }
+            let own = self.owner_by_key(id);
+            let op = self.operator_by_key(id);
+            let fam = self.familiar_by_key(id);
             // A core this core witnesses, a pact counterparty, or a pinned peer,
             // signing with its core key. One core may be several; the method decides.
             let w = self.ward_by_key(id);
             let c = self.counterparty_by_key(id);
             let pr = self.peer_by_key(id);
-            let key = w
+            let peer_key = w
                 .as_ref()
                 .map(|(_, k)| *k)
                 .or_else(|| c.as_ref().map(|(_, k)| *k))
                 .or_else(|| pr.as_ref().map(|(_, k)| *k));
+            let role_classes = usize::from(own.is_some())
+                + usize::from(op.is_some())
+                + usize::from(fam.is_some())
+                + usize::from(peer_key.is_some());
+            if role_classes > 1 {
+                role_conflict.set(true);
+                return None;
+            }
+            if let Some(key) = own {
+                *owner.borrow_mut() = Some(key);
+                return Some(key);
+            }
+            if let Some((name, template, key)) = op {
+                *operator.borrow_mut() = Some((name, template, key));
+                return Some(key);
+            }
+            if let Some((name, key)) = fam {
+                *found.borrow_mut() = Some((key.id(), name));
+                return Some(key);
+            }
             *ward.borrow_mut() = w;
             *party.borrow_mut() = c;
             *peer.borrow_mut() = pr;
-            key
+            peer_key
         };
         let mut seen = |key: &str, nonce: &str, _ts: i64| self.nonce_seen(key, nonce, now);
         let outcome = match envelope::open_request(frame, &lookup, &audience, now, &mut seen) {
@@ -129,24 +230,35 @@ impl Core {
             }
             Err(refusal) => refusal,
         };
-        self.refused(&outcome, &envelope::claimed_key(frame));
+        if role_conflict.get() {
+            self.refused_detail("conflicting key roles", &envelope::claimed_key(frame));
+        } else {
+            self.refused(&outcome, &envelope::claimed_key(frame));
+        }
         // Bound to no request: the nonce was not verified, and a copy of a
         // frame that already ran is refused too.
         envelope::seal_refusal(&self.key)
     }
 
     fn refused(&self, r: &Refusal, claimed: &str) {
-        let short: String = claimed.chars().take(16).collect();
-        let reason = format!("{} (claimed key {short}…, unverified)", r.reason());
-        eprintln!("signed request refused: {reason}");
-        *self.last_refusal.lock().unwrap() = Some(reason);
-        self.record_audit_as(
-            &format!("unverified:{short}"),
-            "auth.refused",
-            "signed_request",
-            "denied",
-            json!({"reason": r.reason()}),
-        );
+        self.refused_detail(&r.reason(), claimed);
+    }
+
+    fn refused_detail(&self, why: &str, claimed: &str) {
+        let short = sanitize_claimed_key(claimed);
+        let reason = format!("{why} (claimed key {short}…, unverified)");
+        *self.last_refusal.lock().unwrap() = Some(reason.clone());
+        let allowed = self.refusal_limiter.lock().unwrap().allow(now_ms());
+        if allowed {
+            eprintln!("signed request refused: {reason}");
+            self.record_audit_as(
+                &format!("unverified:{short}"),
+                "auth.refused",
+                "signed_request",
+                "denied",
+                json!({"reason": why}),
+            );
+        }
     }
 
     /// The most recent refusal reason; the caller only ever sees a generic one.
@@ -158,11 +270,28 @@ impl Core {
     /// Record a nonce; true if this familiar already used it. Nonces outlive
     /// a restart and expire well after the clock window has closed.
     fn nonce_seen(&self, key: &str, nonce: &str, now: i64) -> bool {
+        self.nonce_seen_with_cap(key, nonce, now, MAX_ACTIVE_NONCES)
+    }
+
+    pub(super) fn nonce_seen_with_cap(
+        &self,
+        key: &str,
+        nonce: &str,
+        now: i64,
+        max_nonces: usize,
+    ) -> bool {
         let db = self.db.lock().unwrap();
         let _ = db.execute("DELETE FROM nonces WHERE expires < ?1", params![now]);
+        let active: i64 = db
+            .query_row("SELECT COUNT(*) FROM nonces", [], |r| r.get(0))
+            .unwrap_or(i64::MAX);
+        if active >= max_nonces as i64 {
+            return true;
+        }
+        let expires = now.saturating_add(envelope::WINDOW_MS.saturating_mul(3));
         match db.execute(
             "INSERT OR IGNORE INTO nonces (key_id, nonce, expires) VALUES (?1, ?2, ?3)",
-            params![key, nonce, now + 3 * envelope::WINDOW_MS],
+            params![key, nonce, expires],
         ) {
             Ok(1) => false,
             // Already present, or storage failed: never accept on doubt.
@@ -185,6 +314,13 @@ impl Core {
             return Err(RpcErr::invalid("params must be an object"));
         }
         let who = principal::require_principal()?;
+        if !SIGNED_METHODS.contains(&method) {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!("method `{method}` is not available to signed familiars"),
+            ));
+        }
         let org_active = match self.org_mode() {
             Ok(super::org::OrgMode::Active) => true,
             Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => false,
@@ -397,7 +533,11 @@ impl Core {
                     }
                 }
             }
-            _ => self.dispatch(method, params),
+            _ => Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!("method `{method}` is not available to signed familiars"),
+            )),
         }
     }
 }

@@ -7,12 +7,20 @@ impl Core {
         let who = principal::require_principal()?;
         let p: requests::Assay = decode(p)?;
         let name = p.ritual.clone();
+        self.authorize(&who, &principal::Act::Run { ritual: &name })?;
         let (version, _, def) = self
             .load_ritual(&name, p.version)?
             .ok_or_else(|| self.no_ritual_err(&name, "; assays run against saved rituals"))?;
         let record = p.baseline;
         let prior = self.baseline(&name, version)?;
         let model_override = p.model.clone();
+        if let Some(ref model) = model_override {
+            self.authorize(&who, &principal::Act::Model { ritual: &name, model })?;
+        }
+        let spec_caller = match &who {
+            principal::PrincipalId::Owner => String::new(),
+            other => other.to_string(),
+        };
 
         let set_json = match p.against.as_deref() {
             Some(path) => {
@@ -44,6 +52,7 @@ impl Core {
                         c.id
                     )));
                 }
+                self.authorize(&who, &principal::Act::Run { ritual: t })?;
                 Some(self.pin_touchstone(t, &name, version)?)
             }
             None => None,
@@ -92,12 +101,15 @@ impl Core {
                 version: Some(version),
                 model: model_override.clone(),
                 args: case.inputs.clone(),
+                caller: spec_caller.clone(),
                 ..Default::default()
             };
             let mut r = self.resolve(&spec)?;
-            // A refuse-on-mismatch policy must not block the assay that clears it.
-            r.refuse = None;
-            r.warnings.clear();
+            if !p.live {
+                // A refuse-on-mismatch policy must not block the simulated assay that clears it.
+                r.refuse = None;
+                r.warnings.clear();
+            }
             Self::check_authority(&r)?;
             // An assay is a measurement: its writes are simulated unless the
             // user asked for a live assay. Admission is the same as `invoke`.
@@ -292,6 +304,16 @@ impl Core {
         let who = principal::require_principal()?;
         let p: requests::Glean = decode(p)?;
         let name = p.ritual.as_str();
+        if !matches!(who, principal::PrincipalId::Owner) {
+            let eff = self.effective_principal(&who)?;
+            if !eff.scope.allows_ritual(name) {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("ritual `{name}` is outside your scope"),
+                ));
+            }
+        }
         if self.load_ritual(name, None)?.is_none() {
             return Err(RpcErr::not_found(format!(
                 "no ritual `{name}` in the grimoire"
@@ -422,11 +444,20 @@ impl Core {
                     if let (Some(ma), Some(mb)) = (ta.ms, tb.ms) {
                         ms_a_sum += ma;
                         ms_b_sum += mb;
+                        if !ms_a_sum.is_finite() || !ms_b_sum.is_finite() {
+                            return Err(RpcErr::invalid(
+                                "latency total overflowed finite floating-point range",
+                            ));
+                        }
                         ms_pairs += 1;
                     }
                     if let (Some(xa), Some(xb)) = (ta.tokens, tb.tokens) {
-                        tok_a_sum += xa;
-                        tok_b_sum += xb;
+                        tok_a_sum = tok_a_sum
+                            .checked_add(xa)
+                            .ok_or_else(|| RpcErr::invalid("token total for `a` overflows i64"))?;
+                        tok_b_sum = tok_b_sum
+                            .checked_add(xb)
+                            .ok_or_else(|| RpcErr::invalid("token total for `b` overflows i64"))?;
                         tok_pairs += 1;
                     }
                 }
@@ -475,7 +506,10 @@ impl Core {
         };
 
         let (tokens_a, tokens_b, token_delta) = if tok_pairs > 0 {
-            (json!(tok_a_sum), json!(tok_b_sum), json!(tok_b_sum - tok_a_sum))
+            let delta = tok_b_sum
+                .checked_sub(tok_a_sum)
+                .ok_or_else(|| RpcErr::invalid("token delta overflows i64"))?;
+            (json!(tok_a_sum), json!(tok_b_sum), json!(delta))
         } else {
             (Value::Null, Value::Null, Value::Null)
         };
@@ -522,9 +556,21 @@ impl Core {
                 ))),
             },
             Value::String(series_id) => {
+                let eff = if matches!(who, principal::PrincipalId::Owner) {
+                    None
+                } else {
+                    Some(self.effective_principal(who)?)
+                };
                 let vis = self.sql_visibility(who, false);
                 let db = self.db.lock().unwrap();
                 if !matches!(vis, principal::SqlVisibility::All) {
+                    let total: i64 = db
+                        .query_row(
+                            "SELECT COUNT(*) FROM summons WHERE series = ?1",
+                            params![series_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(storage_error)?;
                     let (vis_clause, vis_params) = vis.summon_sql_clause("", 2);
                     let mut bind: Vec<rusqlite::types::Value> =
                         Vec::with_capacity(1 + vis_params.len());
@@ -539,23 +585,50 @@ impl Core {
                             |r| r.get(0),
                         )
                         .map_err(storage_error)?;
-                    if visible == 0 {
+                    if total == 0 || visible != total {
                         return Err(RpcErr::not_found(format!(
                             "no assay trials found for series `{series_id}`"
                         )));
                     }
                 }
-                let stored: Option<String> = db
+                if let Some(ref eff) = eff {
+                    let mut st = db
+                        .prepare("SELECT DISTINCT ritual FROM summons WHERE series = ?1")
+                        .map_err(storage_error)?;
+                    let rituals = st
+                        .query_map(params![series_id], |r| r.get::<_, String>(0))
+                        .map_err(storage_error)?;
+                    for row in rituals {
+                        let r = row.map_err(storage_error)?;
+                        if !eff.scope.allows_ritual(&r) {
+                            return Err(RpcErr::new(
+                                "not_authorized",
+                                4,
+                                format!("ritual `{r}` is outside your scope"),
+                            ));
+                        }
+                    }
+                }
+                let stored: Option<(String, String)> = db
                     .query_row(
-                        "SELECT trials FROM assay_trials WHERE series = ?1",
+                        "SELECT ritual, trials FROM assay_trials WHERE series = ?1",
                         params![series_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(storage_error)?;
-                let raw = stored.ok_or_else(|| {
+                let (ritual, raw) = stored.ok_or_else(|| {
                     RpcErr::not_found(format!("no assay trials found for series `{series_id}`"))
                 })?;
+                if let Some(ref eff) = eff {
+                    if !eff.scope.allows_ritual(&ritual) {
+                        return Err(RpcErr::new(
+                            "not_authorized",
+                            4,
+                            format!("ritual `{ritual}` is outside your scope"),
+                        ));
+                    }
+                }
                 let arr: Value = serde_json::from_str(&raw).map_err(|e| {
                     RpcErr::storage(format!("corrupt assay_trials for `{series_id}`: {e}"))
                 })?;
@@ -597,8 +670,36 @@ fn parse_inline_trials(arr: &[Value], label: &str) -> Result<Vec<CompareTrial>, 
                 "`{label}[{i}]` is missing a boolean `correct` (unscored or touchstone_error trials cannot be paired)"
             ))
         })?;
-        let ms = obj.get("ms").and_then(Value::as_f64);
-        let tokens = obj.get("tokens").and_then(Value::as_i64);
+        let ms = match obj.get("ms") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let f = v.as_f64().ok_or_else(|| {
+                    RpcErr::invalid(format!(
+                        "`{label}[{i}].ms` must be a finite non-negative number"
+                    ))
+                })?;
+                if !f.is_finite() || f < 0.0 {
+                    return Err(RpcErr::invalid(format!(
+                        "`{label}[{i}].ms` must be a finite non-negative number"
+                    )));
+                }
+                Some(f)
+            }
+        };
+        let tokens = match obj.get("tokens") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let t = v.as_i64().ok_or_else(|| {
+                    RpcErr::invalid(format!("`{label}[{i}].tokens` must be a non-negative integer"))
+                })?;
+                if t < 0 {
+                    return Err(RpcErr::invalid(format!(
+                        "`{label}[{i}].tokens` must be a non-negative integer"
+                    )));
+                }
+                Some(t)
+            }
+        };
         out.push(CompareTrial {
             case,
             correct,

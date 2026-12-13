@@ -21,9 +21,54 @@ use std::time::{Duration, Instant};
 /// The most stdout an answer may be.
 const MAX_OUTPUT: usize = 4 << 20;
 const DEFAULT_TIMEOUT_MS: u64 = 600_000;
+const MAX_TIMEOUT_MS: u64 = 365 * 86_400_000;
 
 fn passes_prompt_on_stdin(p: &ProviderConfig) -> bool {
     p.stdin.as_deref().unwrap_or("prompt") == "prompt"
+}
+
+fn validate_cwd_path(cwd: &str, require_exists: bool) -> Result<PathBuf, String> {
+    let path = Path::new(cwd);
+    if !path.is_absolute() {
+        return Err(format!("`cwd` must be an absolute directory, not `{cwd}`"));
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(format!("`cwd` must not contain `..` traversal: `{cwd}`"));
+            }
+            other => {
+                cur.push(other);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "`cwd` must not traverse or point to a symlink: `{}`",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if require_exists {
+                            return Err(format!("`cwd` does not exist: `{cwd}`"));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(format!("cannot inspect `cwd` `{}`: {e}", cur.display()));
+                    }
+                }
+            }
+        }
+    }
+    if require_exists {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot inspect `cwd` `{cwd}`: {e}"))?;
+        if !meta.file_type().is_dir() {
+            return Err(format!("`cwd` must be a real directory, not `{cwd}`"));
+        }
+    }
+    Ok(path.to_path_buf())
 }
 
 /// Check a command provider when `config.yaml` is loaded.
@@ -36,9 +81,7 @@ pub fn validate(name: &str, p: &ProviderConfig, cfg: &Config) -> Result<(), Stri
         return Err("a command provider takes no `url` or `api_key_env`; pass what the program needs with `env`".into());
     }
     if let Some(cwd) = &p.cwd {
-        if !Path::new(cwd).is_absolute() {
-            return Err(format!("`cwd` must be an absolute directory, not `{cwd}`"));
-        }
+        validate_cwd_path(cwd, false)?;
     }
     let stdin = p.stdin.as_deref().unwrap_or("prompt");
     if !matches!(stdin, "prompt" | "none") {
@@ -66,6 +109,9 @@ pub fn validate(name: &str, p: &ProviderConfig, cfg: &Config) -> Result<(), Stri
     }
     if p.timeout_ms == Some(0) {
         return Err("`timeout_ms` must be positive".into());
+    }
+    if p.timeout_ms.is_some_and(|ms| ms > MAX_TIMEOUT_MS) {
+        return Err(format!("`timeout_ms` must not exceed {MAX_TIMEOUT_MS}ms"));
     }
     if let Some(names) = &p.env {
         // Names only; their values are read when the provider is called.
@@ -105,40 +151,70 @@ fn render_args(name: &str, label: &str, p: &ProviderConfig, prompt: Option<&str>
     if label.contains(['\n', '\r', '\0']) {
         return Err(format!("model label `{label}` for provider `{name}` cannot contain line breaks"));
     }
+    if label.starts_with('-') {
+        return Err(format!(
+            "model label `{label}` for provider `{name}` cannot begin with `-`"
+        ));
+    }
     let mut out = Vec::with_capacity(p.args.len());
     for a in &p.args {
-        let prompt = prompt.unwrap_or("${prompt}");
-        if a.contains("${prompt}") && prompt.contains(['\n', '\r', '\0']) {
-                return Err(format!(
-                    "provider `{name}` passes the prompt as an argument, which cannot span lines; \
-                     this step's prompt has several lines (its schema and instructions are part of it). \
-                     Set `stdin: prompt` if the program can read the prompt from standard input"
-                ));
+        let prompt_val = prompt.unwrap_or("${prompt}");
+        if a.contains("${prompt}") && prompt_val.contains(['\n', '\r', '\0']) {
+            return Err(format!(
+                "provider `{name}` passes the prompt as an argument, which cannot span lines; \
+                 this step's prompt has several lines (its schema and instructions are part of it). \
+                 Set `stdin: prompt` if the program can read the prompt from standard input"
+            ));
         }
         let mut s = String::new();
         let mut rest = a.as_str();
         while let Some(start) = rest.find("${") {
             let after = &rest[start + 2..];
             let Some(end) = after.find('}') else { break };
-            s.push_str(&rest[..start]);
-            match &after[..end] {
-                "model" => s.push_str(label),
-                "prompt" => s.push_str(prompt),
-                _ => s.push_str(&rest[start..start + 3 + end]),
+            let prefix = &rest[..start];
+            s.push_str(prefix);
+            let substituted = match &after[..end] {
+                "model" => Some(label),
+                "prompt" => Some(prompt_val),
+                _ => None,
+            };
+            if let Some(val) = substituted {
+                // Reject flag-name injection like `-${model}` / `--${prompt}` where a
+                // placeholder directly follows leading dashes without an explicit `=`.
+                if !s.is_empty() && s.bytes().all(|b| b == b'-') {
+                    return Err(format!(
+                        "provider `{name}`: argument `{a}` substitutes a value directly as a flag option"
+                    ));
+                }
+                if val.starts_with('-') && !s.contains('=') {
+                    return Err(format!(
+                        "provider `{name}`: argument `{a}` would substitute an option-like value (`{}`)",
+                        val.chars().take(40).collect::<String>()
+                    ));
+                }
+                s.push_str(val);
+            } else {
+                s.push_str(&rest[start..start + 3 + end]);
             }
             rest = &after[end + 1..];
         }
         s.push_str(rest);
         if s.starts_with('-') && !a.starts_with('-') {
-            return Err(format!("provider `{name}`: argument `{a}` would begin with `-` (`{}`), which the program could read as an option", s.chars().take(40).collect::<String>()));
+            return Err(format!(
+                "provider `{name}`: argument `{a}` would begin with `-` (`{}`), which the program could read as an option",
+                s.chars().take(40).collect::<String>()
+            ));
         }
         out.push(s);
     }
     Ok(out)
 }
 
-fn cwd_of(p: &ProviderConfig) -> PathBuf {
-    p.cwd.as_ref().map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+fn cwd_of(p: &ProviderConfig) -> Result<PathBuf, String> {
+    match &p.cwd {
+        Some(cwd) => validate_cwd_path(cwd, true),
+        None => Ok(std::env::temp_dir()),
+    }
 }
 
 /// The request as recorded before dispatch: the program, its arguments with
@@ -190,10 +266,43 @@ fn estimate_tokens(text: &str) -> u64 {
     (text.len() as u64).div_ceil(4)
 }
 
+fn redact_stderr(raw: &str, env: Option<&[(String, String)]>) -> String {
+    let mut out = crate::backend::redact_backend_error(raw, &[]);
+    if let Some(vars) = env {
+        for (_, v) in vars {
+            if v.len() >= 8 {
+                out = out.replace(v, "[REDACTED]");
+            }
+        }
+    }
+    out
+}
+
 /// Run the program for one model call.
 pub(crate) fn chat(name: &str, label: &str, p: &ProviderConfig, cfg: Option<&Config>, req: ChatReq) -> Result<ChatResp, String> {
+    if !req.images.is_empty() {
+        return Err(format!(
+            "provider `{name}` (kind: command) does not support multimodal images"
+        ));
+    }
+    if req.max_output_tokens.is_some() || req.provider_output_tokens.is_some() {
+        return Err(format!(
+            "provider `{name}` (kind: command) cannot enforce output token limits"
+        ));
+    }
+    if req.context_window.is_some() {
+        return Err(format!(
+            "provider `{name}` (kind: command) cannot enforce context_window limits"
+        ));
+    }
+    if !req.settings.is_empty() {
+        return Err(format!(
+            "provider `{name}` (kind: command) does not support model settings"
+        ));
+    }
     let fallback = Config::default();
     let cfg = cfg.unwrap_or(&fallback);
+    let cwd = cwd_of(p)?;
     let prompt = prompt_text(&req);
     let payload = payload(name, label, p, &req)?;
     let on_stdin = passes_prompt_on_stdin(p);
@@ -202,22 +311,36 @@ pub(crate) fn chat(name: &str, label: &str, p: &ProviderConfig, cfg: Option<&Con
         Some(names) => Some(crate::cmd_reagent::resolve_env(name, names, &[], cfg).map_err(|e| e.message())?),
         None => None,
     };
-    let mut limit = Duration::from_millis(p.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
+    let timeout_ms = p.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        return Err(format!(
+            "provider `{name}`: timeout_ms {timeout_ms} is out of supported range (1..={MAX_TIMEOUT_MS})"
+        ));
+    }
+    let mut limit = Duration::from_millis(timeout_ms);
     if let Some(t) = req.timeout {
         limit = limit.min(t);
     }
     let started = Instant::now();
+    let deadline = started.checked_add(limit).ok_or_else(|| {
+        format!(
+            "provider `{name}`: timeout_ms {} exceeds supported clock range",
+            limit.as_millis()
+        )
+    })?;
     let program = p.program.as_deref().unwrap_or_default();
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let env_for_redact = env.clone();
     let launch = Launch { env, stdin: on_stdin.then(|| prompt.clone()) };
-    let (code, stdout, stderr) = run_bounded_launch(program, &arg_refs, &cwd_of(p), Some(started + limit), MAX_OUTPUT + 1, Some(cfg), &launch)
+    let (code, stdout, stderr) = run_bounded_launch(program, &arg_refs, &cwd, Some(deadline), MAX_OUTPUT + 1, Some(cfg), &launch)
         .map_err(|f| match f {
             Fail::Exhausted(_) => format!("provider `{name}` ran past its time limit of {}ms (process group killed)", limit.as_millis()),
             Fail::Cancelled => format!("provider `{name}` stopped: the run was cancelled (process group killed)"),
             other => format!("provider `{name}`: {}", other.message()),
         })?;
     if code != 0 {
-        let tail: String = crate::util::tail_lines(stderr.trim(), 5).replace('\n', " | ");
+        let redacted = redact_stderr(stderr.trim(), env_for_redact.as_deref());
+        let tail: String = crate::util::tail_lines(&redacted, 5).replace('\n', " | ");
         return Err(format!("provider `{name}` exited with code {code}: {}", if tail.is_empty() { "(no stderr)" } else { &tail }));
     }
     if stdout.len() > MAX_OUTPUT {
@@ -477,5 +600,143 @@ steps:
             prompt.find("\"reason\":{").unwrap() < prompt.find("\"category\":{").unwrap(),
             "command backend prompt must emit reason before category: {prompt}"
         );
+    }
+
+    #[test]
+    fn bb_r16_0005_command_backend_fails_closed_on_images_limits_timeout_cwd_and_flags() {
+        let d = tmp();
+        let cfg = Config::default();
+        let echo = provider(&script(&d, "echo.sh", "cat"));
+
+        // 1. Fail closed on multimodal images, token limits, context_window, and settings.
+        let img = crate::backend::ImagePart {
+            sha256: "0".repeat(64),
+            mime: "image/png".into(),
+            bytes: vec![1, 2, 3],
+        };
+        let empty_settings = BTreeMap::new();
+        let mut non_empty_settings = BTreeMap::new();
+        non_empty_settings.insert("temperature".into(), json!(0.2));
+
+        let img_req = ChatReq {
+            model: "default", system: "", user: "hi", schema: None, schema_order: None,
+            settings: &empty_settings, timeout: None, max_output_tokens: None,
+            provider_output_tokens: None, context_window: None, images: &[img], resident: false,
+        };
+        assert!(chat("c", "default", &echo, None, img_req).err_text().contains("multimodal images"));
+
+        let max_tok_req = ChatReq {
+            model: "default", system: "", user: "hi", schema: None, schema_order: None,
+            settings: &empty_settings, timeout: None, max_output_tokens: Some(128),
+            provider_output_tokens: None, context_window: None, images: &[], resident: false,
+        };
+        assert!(chat("c", "default", &echo, None, max_tok_req).err_text().contains("output token limits"));
+
+        let ctx_req = ChatReq {
+            model: "default", system: "", user: "hi", schema: None, schema_order: None,
+            settings: &empty_settings, timeout: None, max_output_tokens: None,
+            provider_output_tokens: None, context_window: Some(4096), images: &[], resident: false,
+        };
+        assert!(chat("c", "default", &echo, None, ctx_req).err_text().contains("context_window"));
+
+        let settings_req = ChatReq {
+            model: "default", system: "", user: "hi", schema: None, schema_order: None,
+            settings: &non_empty_settings, timeout: None, max_output_tokens: None,
+            provider_output_tokens: None, context_window: None, images: &[], resident: false,
+        };
+        assert!(chat("c", "default", &echo, None, settings_req).err_text().contains("model settings"));
+
+        // 2. Extreme timeout_ms fails cleanly without panicking.
+        let mut huge_timeout = echo.clone();
+        huge_timeout.timeout_ms = Some(u64::MAX);
+        assert!(validate("c", &huge_timeout, &cfg).unwrap_err().contains("must not exceed"));
+        assert!(ask(&huge_timeout, None, "hi").err_text().contains("supported range"));
+
+        // 3. Reject `..` traversal and symlinks in cwd.
+        let mut trav = echo.clone();
+        trav.cwd = Some(format!("{}/../outside", d.display()));
+        assert!(validate("c", &trav, &cfg).unwrap_err().contains(".."));
+
+        let real_sub = d.join("real");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let sym_sub = d.join("link");
+        std::os::unix::fs::symlink(&real_sub, &sym_sub).unwrap();
+        let mut sym_p = echo.clone();
+        sym_p.cwd = Some(sym_sub.to_string_lossy().into_owned());
+        assert!(validate("c", &sym_p, &cfg).unwrap_err().contains("symlink"));
+        assert!(ask(&sym_p, None, "hi").err_text().contains("symlink"));
+
+        // 4. Template flag injection (`-${model}` or leading `-` label) is rejected.
+        let mut dash_tpl = echo.clone();
+        dash_tpl.args = vec!["-${model}".into()];
+        assert!(render_args("c", "fast", &dash_tpl, None).unwrap_err().contains("flag option"));
+        assert!(render_args("c", "--evil", &echo, None).unwrap_err().contains("cannot begin with `-`"));
+
+        // 5. Stderr bearer tokens are redacted.
+        let leaky = provider(&script(&d, "leaky.sh", "echo 'Authorization: Bearer secret-tok-999' >&2\nexit 1"));
+        let err = ask(&leaky, None, "hi").err_text();
+        assert!(!err.contains("secret-tok-999"), "stderr token leaked: {err}");
+        assert!(err.contains("[REDACTED]"), "expected [REDACTED] in stderr: {err}");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn whet_r31_validate_cwd_handles_not_found_distinction() {
+        // Kills foil-summonr-8099eb05 (L52: e.kind() == NotFound -> != NotFound)
+        let missing = "/nonexistent-summonr-whet-r31-cwd-dir";
+        assert!(
+            validate_cwd_path(missing, false).is_ok(),
+            "non-existent absolute cwd must be allowed when require_exists=false"
+        );
+        let err = validate_cwd_path(missing, true).unwrap_err();
+        assert!(err.contains("does not exist"), "expected does not exist, got: {err}");
+    }
+
+    #[test]
+    fn whet_r33_validate_exact_max_timeout_and_bad_env_names() {
+        let cfg = Config::default();
+        let mut p = ProviderConfig {
+            kind: "command".into(),
+            program: Some("/bin/true".into()),
+            ..Default::default()
+        };
+
+        // Kills foil-summonr-3ae6e21f (L113: ms > MAX_TIMEOUT_MS -> ms >= MAX_TIMEOUT_MS)
+        p.timeout_ms = Some(MAX_TIMEOUT_MS);
+        assert!(
+            validate("cmd", &p, &cfg).is_ok(),
+            "exact MAX_TIMEOUT_MS must be accepted"
+        );
+
+        // Kills foil-summonr-9903d7bd (L119: n.is_empty() || n.contains(['=', '\\0']) -> &&)
+        p.env = Some(vec!["".into()]);
+        assert!(validate("cmd", &p, &cfg).is_err(), "empty env name must fail");
+        p.env = Some(vec!["FOO=bar".into()]);
+        assert!(
+            validate("cmd", &p, &cfg).is_err(),
+            "env name containing '=' must fail"
+        );
+    }
+
+    #[test]
+    fn whet_r36_redact_stderr_len8_and_chat_exact_max_timeout() {
+        // Kills foil-summonr-5ceb8c03 (L273: v.len() >= 8 -> v.len() > 8)
+        let env = vec![("SECRET".to_string(), "12345678".to_string())];
+        let redacted = redact_stderr("failed with 12345678 here", Some(&env));
+        assert_eq!(redacted, "failed with [REDACTED] here");
+
+        // Kills foil-summonr-324e7e21 (L315: timeout_ms > MAX_TIMEOUT_MS -> >=)
+        let mut p = ProviderConfig {
+            kind: "command".into(),
+            program: Some("/bin/echo".into()),
+            args: vec!["ok".into()],
+            timeout_ms: Some(MAX_TIMEOUT_MS),
+            ..Default::default()
+        };
+        let resp = ask(&p, None, "hi").expect("exact MAX_TIMEOUT_MS must be accepted");
+        assert_eq!(resp.content.trim(), "ok");
+        p.timeout_ms = Some(MAX_TIMEOUT_MS + 1);
+        assert!(ask(&p, None, "hi").is_err());
     }
 }

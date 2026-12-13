@@ -23,7 +23,6 @@
 
 use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
 use crate::ritual::{self, closed_obj, Env, Ty};
-use crate::util::canonical_json;
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -39,11 +38,85 @@ pub(crate) const TOOLS: &[ToolSpec] = &[ToolSpec::read(
 .with_determinism("random draw, recorded")];
 
 const DOMAIN: &[u8] = b"summonr-lot-draw-v1";
+const MAX_LOT_ITEMS: usize = 10_000;
+const MAX_DISTINCT_BY_LEN: usize = 4096;
 
 /// Context available to an [`EntropySource`] when contributing to a draw seed.
 pub struct DrawContext<'a> {
     pub run_id: &'a str,
     pub args: &'a Value,
+    pub data_limit: usize,
+}
+
+/// Stream canonical JSON into `emit`, aborting fail-closed if total bytes exceed `max_bytes`.
+fn stream_canonical_json_bounded(
+    value: &Value,
+    max_bytes: usize,
+    mut emit: impl FnMut(&[u8]),
+) -> Result<usize, usize> {
+    enum Frame<'a> {
+        Val(&'a Value),
+        Raw(&'static str),
+        Key(&'a str),
+    }
+
+    let mut written = 0usize;
+    let mut push = |bytes: &[u8]| -> Result<(), usize> {
+        written = written.saturating_add(bytes.len());
+        if written > max_bytes {
+            return Err(written);
+        }
+        emit(bytes);
+        Ok(())
+    };
+
+    let mut stack = vec![Frame::Val(value)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Raw(s) => push(s.as_bytes())?,
+            Frame::Key(k) => {
+                let encoded = Value::String(k.to_string()).to_string();
+                push(encoded.as_bytes())?;
+                push(b":")?;
+            }
+            Frame::Val(Value::Object(m)) => {
+                push(b"{")?;
+                stack.push(Frame::Raw("}"));
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                for (i, k) in keys.into_iter().enumerate().rev() {
+                    stack.push(Frame::Val(&m[k]));
+                    stack.push(Frame::Key(k.as_str()));
+                    if i > 0 {
+                        stack.push(Frame::Raw(","));
+                    }
+                }
+            }
+            Frame::Val(Value::Array(a)) => {
+                push(b"[")?;
+                stack.push(Frame::Raw("]"));
+                for (i, item) in a.iter().enumerate().rev() {
+                    stack.push(Frame::Val(item));
+                    if i > 0 {
+                        stack.push(Frame::Raw(","));
+                    }
+                }
+            }
+            Frame::Val(other) => {
+                let encoded = other.to_string();
+                push(encoded.as_bytes())?;
+            }
+        }
+    }
+    Ok(written)
+}
+
+fn canonical_json_bounded(value: &Value, max_bytes: usize) -> Result<String, usize> {
+    let mut out = String::new();
+    stream_canonical_json_bounded(value, max_bytes, |bytes| {
+        out.push_str(std::str::from_utf8(bytes).expect("canonical JSON is valid UTF-8"));
+    })?;
+    Ok(out)
 }
 
 /// One independent 32-byte contribution mixed into a draw's seed.
@@ -88,7 +161,15 @@ impl EntropySource for StepInputsSource {
     fn contribute(&self, ctx: &DrawContext<'_>) -> Result<EntropyContribution, Fail> {
         let mut h = Sha256::new();
         h.update(b"step_inputs:");
-        h.update(canonical_json(ctx.args).as_bytes());
+        stream_canonical_json_bounded(ctx.args, ctx.data_limit, |chunk| h.update(chunk)).map_err(
+            |bytes| {
+                Fail::Invalid(crate::stdlib::data_limit_error(
+                    "the step inputs of lot.draw",
+                    bytes,
+                    ctx.data_limit,
+                ))
+            },
+        )?;
         Ok(EntropyContribution {
             name: "step_inputs",
             bytes: h.finalize().into(),
@@ -98,7 +179,14 @@ impl EntropySource for StepInputsSource {
 
 static DEFAULT_SOURCES: &[&dyn EntropySource] = &[&OsCsprngSource, &RunIdSource, &StepInputsSource];
 
-fn combine_sources(contributions: &[EntropyContribution]) -> ([u8; 32], Vec<&'static str>) {
+fn combine_sources(
+    contributions: &[EntropyContribution],
+) -> Result<([u8; 32], Vec<&'static str>), Fail> {
+    if contributions.is_empty() {
+        return Err(Fail::Invalid(
+            "lot.draw requires at least one entropy source".into(),
+        ));
+    }
     let mut h = Sha256::new();
     h.update(DOMAIN);
     let mut names = Vec::with_capacity(contributions.len());
@@ -108,7 +196,7 @@ fn combine_sources(contributions: &[EntropyContribution]) -> ([u8; 32], Vec<&'st
         h.update(c.bytes);
         names.push(c.name);
     }
-    (h.finalize().into(), names)
+    Ok((h.finalize().into(), names))
 }
 
 use crate::util::hex as hex_encode;
@@ -179,22 +267,55 @@ pub(crate) fn draw_with_sources(
 }
 
 /// Draw with `limit` (the owner's `limits.data_bytes`) bounding each
-/// `distinct_by` key and the total bytes of distinct keys kept for the pool.
+/// `distinct_by` key, the cumulative serialized bytes of all evaluated keys,
+/// and the canonicalized step inputs hashed into the draw seed.
+///
+/// When `distinct_by` is specified, sampling is two-stage group-uniform:
+/// `count` distinct key groups are chosen uniformly without replacement, and
+/// then one member is chosen uniformly at random from each selected group
+/// (independent of group size).
 pub(crate) fn draw_with_limit(
     args: &Value,
     run_id: &str,
     sources: &[&dyn EntropySource],
     limit: usize,
 ) -> Result<Value, Fail> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| Fail::Invalid("lot.draw arguments must be an object".into()))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "from" | "count" | "distinct_by") {
+            return Err(Fail::Invalid(format!(
+                "lot.draw received unknown argument `{key}`"
+            )));
+        }
+    }
     let from = args["from"]
         .as_array()
         .ok_or_else(|| Fail::Invalid("lot.draw requires `from` to be a non-empty array".into()))?;
-    let count = args["count"]
+    if from.is_empty() {
+        return Err(Fail::Invalid(
+            "lot.draw requires `from` to be a non-empty array".into(),
+        ));
+    }
+    if from.len() > MAX_LOT_ITEMS {
+        return Err(Fail::Invalid(format!(
+            "lot.draw `from` has {} items, exceeding maximum {MAX_LOT_ITEMS}",
+            from.len()
+        )));
+    }
+    let count_u64 = args["count"]
         .as_u64()
-        .ok_or_else(|| Fail::Invalid("lot.draw requires `count` to be a positive integer".into()))?
-        as usize;
+        .ok_or_else(|| Fail::Invalid("lot.draw requires `count` to be a positive integer".into()))?;
+    let count = usize::try_from(count_u64)
+        .map_err(|_| Fail::Invalid(format!("lot.draw `count` ({count_u64}) exceeds maximum {MAX_LOT_ITEMS}")))?;
     if count == 0 {
         return Err(Fail::Invalid("lot.draw `count` must be at least 1".into()));
+    }
+    if count > MAX_LOT_ITEMS {
+        return Err(Fail::Invalid(format!(
+            "lot.draw `count` ({count}) exceeds maximum {MAX_LOT_ITEMS}"
+        )));
     }
     if count > from.len() {
         return Err(Fail::Invalid(format!(
@@ -205,10 +326,14 @@ pub(crate) fn draw_with_limit(
 
     let distinct_expr = match args.get("distinct_by") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some((
-            s.as_str(),
-            validate_distinct_by(s).map_err(Fail::Invalid)?,
-        )),
+        Some(Value::String(s)) => {
+            if s.is_empty() || s.len() > MAX_DISTINCT_BY_LEN {
+                return Err(Fail::Invalid(format!(
+                    "lot.draw `distinct_by` length must be 1..={MAX_DISTINCT_BY_LEN} bytes"
+                )));
+            }
+            Some((s.as_str(), validate_distinct_by(s).map_err(Fail::Invalid)?))
+        }
         Some(_) => {
             return Err(Fail::Invalid(
                 "lot.draw `distinct_by` must be an expression string".into(),
@@ -216,23 +341,16 @@ pub(crate) fn draw_with_limit(
         }
     };
 
-    let ctx = DrawContext { run_id, args };
-    let mut contributions = Vec::with_capacity(sources.len());
-    for src in sources {
-        contributions.push(src.contribute(&ctx)?);
+    if sources.is_empty() {
+        return Err(Fail::Invalid(
+            "lot.draw requires at least one entropy source".into(),
+        ));
     }
-    let (seed, source_names) = combine_sources(&contributions);
-    let mut stream = SeedStream::new(seed);
 
-    let drawn: Vec<Value> = match distinct_expr {
-        None => {
-            let mut idxs: Vec<usize> = (0..from.len()).collect();
-            for i in 0..count {
-                let j = i + stream.gen_range(idxs.len() - i);
-                idxs.swap(i, j);
-            }
-            idxs.into_iter().take(count).map(|i| from[i].clone()).collect()
-        }
+    // Build distinct_by groups before drawing entropy so invalid/over-limit
+    // key expressions fail closed immediately with their specific diagnostic.
+    let prepared_groups: Option<Vec<Vec<usize>>> = match distinct_expr {
+        None => None,
         Some((expr_src, expr)) => {
             let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
             let mut key_bytes = 0usize;
@@ -243,16 +361,21 @@ pub(crate) fn draw_with_limit(
                         "lot.draw `distinct_by` failed on item {idx}: {e}"
                     ))
                 })?;
-                let key = canonical_json(&key_val);
-                if !groups.contains_key(&key) {
-                    key_bytes = key_bytes.saturating_add(key.len());
-                    if key_bytes > limit {
-                        return Err(Fail::Invalid(crate::stdlib::data_limit_error(
-                            &format!("the distinct keys of lot.draw `distinct_by` (`{expr_src}`)"),
-                            key_bytes,
-                            limit,
-                        )));
-                    }
+                let remaining = limit.saturating_sub(key_bytes);
+                let key = canonical_json_bounded(&key_val, remaining).map_err(|over| {
+                    Fail::Invalid(crate::stdlib::data_limit_error(
+                        &format!("the distinct keys of lot.draw `distinct_by` (`{expr_src}`)"),
+                        key_bytes.saturating_add(over),
+                        limit,
+                    ))
+                })?;
+                key_bytes = key_bytes.saturating_add(key.len());
+                if key_bytes > limit {
+                    return Err(Fail::Invalid(crate::stdlib::data_limit_error(
+                        &format!("the distinct keys of lot.draw `distinct_by` (`{expr_src}`)"),
+                        key_bytes,
+                        limit,
+                    )));
                 }
                 groups.entry(key).or_default().push(idx);
             }
@@ -263,7 +386,32 @@ pub(crate) fn draw_with_limit(
                     from.len()
                 )));
             }
-            let mut group_lists: Vec<Vec<usize>> = groups.into_values().collect();
+            Some(groups.into_values().collect())
+        }
+    };
+
+    let ctx = DrawContext {
+        run_id,
+        args,
+        data_limit: limit,
+    };
+    let mut contributions = Vec::with_capacity(sources.len());
+    for src in sources {
+        contributions.push(src.contribute(&ctx)?);
+    }
+    let (seed, source_names) = combine_sources(&contributions)?;
+    let mut stream = SeedStream::new(seed);
+
+    let drawn: Vec<Value> = match prepared_groups {
+        None => {
+            let mut idxs: Vec<usize> = (0..from.len()).collect();
+            for i in 0..count {
+                let j = i + stream.gen_range(idxs.len() - i);
+                idxs.swap(i, j);
+            }
+            idxs.into_iter().take(count).map(|i| from[i].clone()).collect()
+        }
+        Some(mut group_lists) => {
             for i in 0..count {
                 let j = i + stream.gen_range(group_lists.len() - i);
                 group_lists.swap(i, j);
@@ -453,5 +601,86 @@ mod tests {
         let r2 = draw_with_sources(&args, "sm-x", ext_sources).unwrap();
         assert_ne!(r1["seed"], r2["seed"]);
         assert_eq!(r2["sources"], json!(["run_id", "step_inputs", "fixed_test"]));
+    }
+
+    #[test]
+    fn whet_r31_seed_stream_uses_fourth_u64_before_rehashing() {
+        // Kills foil-summonr-12839336 (L136: self.pos + 8 > 32 -> >= 32)
+        let seed = [0x5au8; 32];
+        let mut h = Sha256::new();
+        h.update(seed);
+        h.update(0u64.to_be_bytes());
+        let block0: [u8; 32] = h.finalize().into();
+        let expected_fourth = u64::from_be_bytes(block0[24..32].try_into().unwrap());
+
+        let mut stream = SeedStream::new(seed);
+        let _ = stream.next_u64();
+        let _ = stream.next_u64();
+        let _ = stream.next_u64();
+        let fourth = stream.next_u64();
+        assert_eq!(fourth, expected_fourth);
+        assert_eq!(stream.counter, 1, "block 0 must serve all 4 u64 chunks before incrementing counter");
+    }
+
+    #[test]
+    fn r23_0006_distinct_by_duplicate_keys_step_inputs_caps_and_empty_sources() {
+        // 1. Repeated identical large keys must still trip limits.data_bytes.
+        let big = "k".repeat(30_000);
+        let from: Vec<Value> = (0..5).map(|_| json!({"s": big})).collect();
+        let args = json!({"from": from, "count": 1, "distinct_by": "item.s"});
+        let err = draw_with_limit(&args, "sm-dup", DEFAULT_SOURCES, 65_536).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("distinct keys of lot.draw"), "{msg}");
+
+        // 2. StepInputsSource caps serialized args size without unbounded allocation.
+        let huge_args = json!({"from": ["x".repeat(5000)], "count": 1});
+        let err = draw_with_limit(&huge_args, "sm-huge", DEFAULT_SOURCES, 1024).unwrap_err();
+        assert!(format!("{err:?}").contains("step inputs of lot.draw"));
+
+        // 3. Enforce maxItems / maximum (10000) and reject unknown args keys.
+        let unknown = json!({"from": ["a"], "count": 1, "extra": true});
+        assert!(draw_with_sources(&unknown, "sm-u", DEFAULT_SOURCES).is_err());
+
+        let too_many_items: Vec<Value> = (0..=MAX_LOT_ITEMS).map(|i| json!(i)).collect();
+        let over_cap = json!({"from": too_many_items, "count": 1});
+        assert!(draw_with_sources(&over_cap, "sm-cap", DEFAULT_SOURCES).is_err());
+
+        let over_count = json!({"from": ["a"], "count": (MAX_LOT_ITEMS as u64) + 1});
+        assert!(draw_with_sources(&over_count, "sm-cnt", DEFAULT_SOURCES).is_err());
+
+        // 4. combine_sources and draw_with_limit must fail closed on empty sources.
+        assert!(combine_sources(&[]).is_err());
+        assert!(draw_with_sources(&json!({"from": ["a"], "count": 1}), "sm-e", &[]).is_err());
+    }
+
+    #[test]
+    fn whet_r33_seed_stream_gen_range_rejects_exact_zone_boundary() {
+        // Kills foil-summonr-cce30976 (L244: if v < zone -> if v <= zone)
+        let bound: usize = 7;
+        let b = bound as u64;
+        let zone = u64::MAX - (u64::MAX % b);
+        let mut buf = [0u8; 32];
+        buf[0..8].copy_from_slice(&zone.to_be_bytes());
+        buf[8..16].copy_from_slice(&1u64.to_be_bytes());
+        let mut stream = SeedStream {
+            seed: [0u8; 32],
+            counter: 0,
+            buf,
+            pos: 0,
+        };
+        assert_eq!(
+            stream.gen_range(bound),
+            1,
+            "v == zone must be rejected in favor of the next sample"
+        );
+    }
+
+    #[test]
+    fn whet_r36_stream_canonical_json_exact_bound_and_first_key_comma() {
+        // Kills foil-summonr-9cfe57d1 (L66: if written > max_bytes -> if written >= max_bytes)
+        // Kills foil-summonr-718651e3 (L90: if i > 0 -> if i >= 0)
+        let rendered = canonical_json_bounded(&json!({"a": 1}), 7)
+            .expect("exact max_bytes must succeed and omit leading comma");
+        assert_eq!(rendered, r#"{"a":1}"#);
     }
 }

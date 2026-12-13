@@ -241,6 +241,68 @@
     }
 
     #[test]
+    fn delete_remote_branch_enforces_target_digest_binding_and_lease() {
+        let f = fixture();
+        call(&f, "push", json!({"repo": "demo", "branch": "feature"})).unwrap();
+        let merged_tip = sh(&f.feature(), &["rev-parse", "HEAD"]);
+        sh(&f.origin(), &["update-ref", "refs/heads/master", &merged_tip]);
+        call(&f, "fetch", json!({"repo": "demo"})).unwrap();
+
+        // 1. target_digest binds to the remote branch SHA.
+        let digest = Git
+            .target_digest(
+                None,
+                Some(&f.cfg),
+                "delete_remote_branch",
+                &json!({"repo": "demo", "branch": "feature"}),
+                None,
+            )
+            .unwrap()
+            .expect("delete_remote_branch must produce a target_digest");
+        assert_eq!(digest, merged_tip);
+
+        // 2. Simulate a concurrent push advancing the remote branch after petition binding.
+        dirty(&f.feature(), "concurrent.txt");
+        sh(&f.feature(), &["add", "concurrent.txt"]);
+        sh(&f.feature(), &["commit", "-m", "feat: concurrent commit"]);
+        call(&f, "push", json!({"repo": "demo", "branch": "feature"})).unwrap();
+        let new_tip = sh(&f.feature(), &["rev-parse", "HEAD"]);
+        assert_ne!(new_tip, merged_tip);
+
+        // Even if remote trunk were also advanced, the stale bound digest must fail closed.
+        let grants = grants_all();
+        let selected = Mutex::new(HashSet::new());
+        let bound_auth = Authority {
+            grants: &grants,
+            deadline: None,
+            on_item: None,
+            selected: &selected,
+            expected_digest: Some(&merged_tip),
+            config: Some(&f.cfg),
+            summon_id: None,
+            floor: None,
+        };
+        let err = Git
+            .call(
+                None,
+                "delete_remote_branch",
+                &json!({"repo": "demo", "branch": "feature"}),
+                &bound_auth,
+            )
+            .unwrap_err();
+        assert!(
+            err.message().contains("changed after its petition was filed"),
+            "unexpected error: {}",
+            err.message()
+        );
+        // The remote branch and its new commit must still exist untouched.
+        assert_eq!(
+            call(&f, "remote_head", json!({"repo": "demo", "branch": "feature"})).unwrap()["commit"],
+            json!(new_tip)
+        );
+    }
+
+    #[test]
     fn remove_worktree_refuses_dirty_and_main() {
         let f = fixture();
         let main = f.main().to_string_lossy().into_owned();
@@ -1072,5 +1134,47 @@
         sh(&f.feature(), &["commit", "-m", "big"]);
         let err = call(&f, "diff", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
         assert!(err.message().contains("256 KiB"), "{}", err.message());
+    }
+
+    #[test]
+    fn whet_r31_valid_ref_name_exact_200_boundary() {
+        // Kills foil-summonr-33e72d23 (L49: s.len() <= 200 -> s.len() < 200)
+        let exact_200 = "a".repeat(200);
+        assert!(
+            valid_ref_name(&exact_200).is_ok(),
+            "200-byte ref name must be accepted"
+        );
+        let over_201 = "a".repeat(201);
+        assert!(
+            valid_ref_name(&over_201).is_err(),
+            "201-byte ref name must be rejected"
+        );
+    }
+
+    #[test]
+    fn whet_r33_change_summary_exact_summary_bytes_boundary() {
+        // Kills foil-summonr-2945482b (L128: text.len() + sep.len() + p.len() + 16 > SUMMARY_BYTES -> >=)
+        // "2 paths: a" (10) + ", " (2) + p2 (272) + 16 == 300 == SUMMARY_BYTES
+        let p2 = "b".repeat(SUMMARY_BYTES - 10 - 2 - 16);
+        let summary = change_summary(&["a".to_string(), p2.clone()]);
+        assert_eq!(summary, format!("2 paths: a, {p2}"));
+    }
+
+    #[test]
+    fn whet_r36_change_summary_reserve_and_shown_boundaries() {
+        // Kills foil-summonr-fbed8f99 (L128: + 16 -> + 06)
+        // "2 paths: " (9) + p1 (276) + 16 == 301 > 300, so p1 must be truncated to 275 bytes.
+        let p1 = "a".repeat(SUMMARY_BYTES - 9 - 16 + 1);
+        let summary = change_summary(&[p1.clone(), "b.txt".to_string()]);
+        assert_eq!(
+            summary,
+            format!("2 paths: {} and 1 more", "a".repeat(SUMMARY_BYTES - 9 - 16))
+        );
+
+        // Kills foil-summonr-54a046fc (L135: if shown == 0 -> if shown != 0)
+        assert_eq!(
+            change_summary(&["a.txt".to_string(), "b.txt".to_string()]),
+            "2 paths: a.txt, b.txt"
+        );
     }
 

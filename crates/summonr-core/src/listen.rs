@@ -167,8 +167,8 @@ pub fn serve_with_tls(
     deadline: Duration,
     tls: Option<Arc<rustls::ServerConfig>>,
 ) {
-    serve_tcp(listener, tls, deadline, move |net, _local| {
-        serve_one(net, &paths, deadline);
+    serve_tcp(listener, tls, deadline, move |net, local| {
+        serve_one(net, local, &paths, deadline);
     });
 }
 
@@ -235,12 +235,17 @@ pub fn read_http_head(reader: &mut BufReader<Deadline>) -> Option<HttpHead> {
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
+    let version = parts.next();
+    let extra = parts.next();
     let mut content_length = None;
     let mut length_seen = false;
     let mut host: Option<String> = None;
     let mut has_origin = false;
     let mut authorization: Option<String> = None;
-    let mut invalid = false;
+    let mut invalid = method.is_empty()
+        || target.is_empty()
+        || version != Some("HTTP/1.1")
+        || extra.is_some();
     let mut header_bytes = 0usize;
     loop {
         let mut h = String::new();
@@ -252,8 +257,12 @@ pub fn read_http_head(reader: &mut BufReader<Deadline>) -> Option<HttpHead> {
         if h.trim().is_empty() {
             break;
         }
+        if h.starts_with(' ') || h.starts_with('\t') {
+            invalid = true;
+            continue;
+        }
         if let Some((k, v)) = h.split_once(':') {
-            if k.chars().any(char::is_whitespace) {
+            if k.is_empty() || k.chars().any(char::is_whitespace) {
                 invalid = true;
             }
             match k.trim().to_ascii_lowercase().as_str() {
@@ -270,7 +279,11 @@ pub fn read_http_head(reader: &mut BufReader<Deadline>) -> Option<HttpHead> {
                     if host.is_some() {
                         invalid = true;
                     }
-                    host = Some(v.trim().to_string());
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                        invalid = true;
+                    }
+                    host = Some(trimmed.to_string());
                 }
                 "origin" => has_origin = true,
                 "authorization" => {
@@ -281,6 +294,8 @@ pub fn read_http_head(reader: &mut BufReader<Deadline>) -> Option<HttpHead> {
                 }
                 _ => {}
             }
+        } else {
+            invalid = true;
         }
     }
     Some(HttpHead {
@@ -306,14 +321,69 @@ pub fn read_http_body(reader: &mut BufReader<Deadline>, len: usize) -> Option<Ve
     Some(body)
 }
 
+fn host_matches_local(host: &str, local: Option<std::net::SocketAddr>) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(a) = local else {
+        return false;
+    };
+    let h_bare = if let Some(rest) = h.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if let Some(port) = tail.strip_prefix(':') {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+        } else if !tail.is_empty() {
+            return false;
+        }
+        addr.to_string()
+    } else if let Some((addr, port)) = h.rsplit_once(':') {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        addr.to_string()
+    } else {
+        h.clone()
+    };
+    if h == a.to_string().to_ascii_lowercase()
+        || h_bare == a.ip().to_string().to_ascii_lowercase()
+    {
+        return true;
+    }
+    a.ip().is_loopback() && matches!(h_bare.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
 /// One request per connection, which must arrive whole within `deadline`.
-fn serve_one(stream: NetStream, paths: &Paths, deadline: Duration) {
+fn serve_one(
+    stream: NetStream,
+    local: Option<std::net::SocketAddr>,
+    paths: &Paths,
+    deadline: Duration,
+) {
     let until = std::time::Instant::now() + deadline;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(360)));
     let mut reader = BufReader::new(Deadline { stream, until });
     let Some(head) = read_http_head(&mut reader) else {
         return;
     };
+    if head.invalid {
+        return respond(&mut reader.get_mut().stream, "400 Bad Request", r#"{"error":"bad request"}"#);
+    }
+    let host_ok = head
+        .host
+        .as_deref()
+        .is_some_and(|h| host_matches_local(h, local));
+    if !host_ok {
+        return respond(
+            &mut reader.get_mut().stream,
+            "400 Bad Request",
+            r#"{"error":"invalid Host header"}"#,
+        );
+    }
     if head.target.split('?').next() != Some(PATH) {
         return respond(&mut reader.get_mut().stream, "404 Not Found", r#"{"error":"not found"}"#);
     }
@@ -398,7 +468,8 @@ mod tests {
     #[test]
     fn oversized_body_is_413() {
         let (p, core, url) = serving();
-        let r = raw(&url, "POST /summonr/v1/signed HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n");
+        let host = url.trim_start_matches("http://");
+        let r = raw(&url, &format!("POST /summonr/v1/signed HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2000000\r\n\r\n"));
         assert!(r.starts_with("HTTP/1.1 413"), "{r}");
         done(&p, &core);
     }
@@ -406,15 +477,17 @@ mod tests {
     #[test]
     fn wrong_path_404_and_wrong_method_405() {
         let (p, core, url) = serving();
-        assert!(raw(&url, "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}").starts_with("HTTP/1.1 404"));
-        assert!(raw(&url, "GET /summonr/v1/signed HTTP/1.1\r\nHost: x\r\n\r\n").starts_with("HTTP/1.1 405"));
+        let host = url.trim_start_matches("http://");
+        assert!(raw(&url, &format!("POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\n\r\n{{}}")).starts_with("HTTP/1.1 404"));
+        assert!(raw(&url, &format!("GET /summonr/v1/signed HTTP/1.1\r\nHost: {host}\r\n\r\n")).starts_with("HTTP/1.1 405"));
         done(&p, &core);
     }
 
     #[test]
     fn origin_refused() {
         let (p, core, url) = serving();
-        let r = raw(&url, "POST /summonr/v1/signed HTTP/1.1\r\nHost: x\r\nOrigin: http://evil\r\nContent-Length: 2\r\n\r\n{}");
+        let host = url.trim_start_matches("http://");
+        let r = raw(&url, &format!("POST /summonr/v1/signed HTTP/1.1\r\nHost: {host}\r\nOrigin: http://evil\r\nContent-Length: 2\r\n\r\n{{}}"));
         assert!(r.starts_with("HTTP/1.1 403"), "{r}");
         done(&p, &core);
     }
@@ -422,8 +495,9 @@ mod tests {
     #[test]
     fn unsigned_body_is_400() {
         let (p, core, url) = serving();
+        let host = url.trim_start_matches("http://");
         let body = r#"{"method":"grant","params":{}}"#;
-        let r = raw(&url, &format!("POST /summonr/v1/signed HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+        let r = raw(&url, &format!("POST /summonr/v1/signed HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
         assert!(r.starts_with("HTTP/1.1 400"), "unsigned requests never reach the core: {r}");
         done(&p, &core);
     }
@@ -431,14 +505,15 @@ mod tests {
     #[test]
     fn header_name_whitespace_is_400() {
         let (p, core, url) = serving();
+        let host = url.trim_start_matches("http://");
         let r = raw(
             &url,
-            "POST /summonr/v1/signed HTTP/1.1\r\nHost: x\r\nContent-Length : 2\r\n\r\n{}",
+            &format!("POST /summonr/v1/signed HTTP/1.1\r\nHost: {host}\r\nContent-Length : 2\r\n\r\n{{}}"),
         );
         assert!(r.starts_with("HTTP/1.1 400"), "whitespace in header name must be 400: {r}");
         let r2 = raw(
             &url,
-            "POST /summonr/v1/signed HTTP/1.1\r\nHost: x\r\nX Bad: 1\r\nContent-Length: 2\r\n\r\n{}",
+            &format!("POST /summonr/v1/signed HTTP/1.1\r\nHost: {host}\r\nX Bad: 1\r\nContent-Length: 2\r\n\r\n{{}}"),
         );
         assert!(r2.starts_with("HTTP/1.1 400"), "whitespace in any header name must be 400: {r2}");
         done(&p, &core);
@@ -512,10 +587,60 @@ mod tests {
         // Another IP still gets slots up to the global limit.
         let q1 = limiter.try_acquire(b).unwrap();
         let q2 = limiter.try_acquire(b).unwrap();
-        assert!(limiter.try_acquire("127.0.0.3".parse().unwrap()).is_none(), "global cap enforced");
+        assert!(limiter.try_acquire("127.0.0.3".parse().unwrap()).is_none());
         drop(p1);
         let p3 = limiter.try_acquire(a).unwrap();
         drop((p2, p3, q1, q2));
+    }
+
+    #[test]
+    fn bb_r8_0006_http11_rejects_obs_fold_colonless_version_and_bad_host() {
+        let (p, core, url) = serving();
+        let host = url.trim_start_matches("http://");
+
+        // 1. Missing HTTP/1.1 version -> 400
+        let r_no_ver = raw(
+            &url,
+            &format!("POST /summonr/v1/signed\r\nHost: {host}\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert!(r_no_ver.starts_with("HTTP/1.1 400"), "missing HTTP/1.1 must be 400: {r_no_ver}");
+
+        // 2. Wrong HTTP version -> 400
+        let r_bad_ver = raw(
+            &url,
+            &format!("POST /summonr/v1/signed HTTP/1.0\r\nHost: {host}\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert!(r_bad_ver.starts_with("HTTP/1.1 400"), "non-HTTP/1.1 must be 400: {r_bad_ver}");
+
+        // 3. Colon-less header line -> 400
+        let r_colonless = raw(
+            &url,
+            &format!("POST /summonr/v1/signed HTTP/1.1\r\nHost: {host}\r\nMalformedLineWithoutColon\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert!(r_colonless.starts_with("HTTP/1.1 400"), "colon-less header must be 400: {r_colonless}");
+
+        // 4. obs-fold header continuation -> 400
+        let r_obsfold = raw(
+            &url,
+            &format!("POST /summonr/v1/signed HTTP/1.1\r\nHost: {host}\r\n Content-Length: 999\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert!(r_obsfold.starts_with("HTTP/1.1 400"), "obs-fold header must be 400: {r_obsfold}");
+
+        // 5. Missing Host header -> 400
+        let r_no_host = raw(
+            &url,
+            "POST /summonr/v1/signed HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_no_host.starts_with("HTTP/1.1 400"), "missing Host must be 400: {r_no_host}");
+
+        // 6. Spoofed / non-matching Host header -> 400
+        let r_bad_host = raw(
+            &url,
+            "POST /summonr/v1/signed HTTP/1.1\r\nHost: evil.example:8080\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_bad_host.starts_with("HTTP/1.1 400"), "spoofed Host must be 400: {r_bad_host}");
+
+        done(&p, &core);
     }
 
 }

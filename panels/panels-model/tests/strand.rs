@@ -264,3 +264,81 @@ fn compare_strands_finds_first_divergence_and_draws_bridge() {
     );
     assert!(scene.items.iter().any(|it| it.depth == -1000.0));
 }
+
+#[test]
+fn build_strand_does_not_fabricate_receipt_verified_and_saturates_overflows() {
+    // 1. Epitaph hash present without explicit `verified: true` must NOT report Some(true).
+    let unverified_record = json!({
+        "ok": true,
+        "data": {
+            "id": "s-unverified",
+            "ritual": "check-receipt",
+            "status": "ended",
+            "epitaph": { "hash": "sha256:deadbeef" }
+        }
+    });
+    let logs = json!({
+        "ok": true,
+        "data": [
+            {
+                "seq": 1,
+                "ts": 1000,
+                "kind": "model.attempt",
+                "text": "huge tokens",
+                "data": {
+                    "step": "m",
+                    "prompt_tokens": u64::MAX - 10,
+                    "completion_tokens": 500
+                }
+            }
+        ]
+    });
+    let strand = build_strand(&unverified_record, &logs);
+    assert_eq!(strand.epitaph_hash.as_deref(), Some("sha256:deadbeef"));
+    assert_eq!(
+        strand.receipt_verified, None,
+        "missing verified flag must stay None, never fabricated Some(true)"
+    );
+    assert_eq!(strand.total_tokens, u64::MAX);
+
+    // 2. Explicit `verified: false` stays Some(false); explicit `verified: true` stays Some(true).
+    let failed_record = json!({
+        "ok": true,
+        "data": {
+            "id": "s-bad",
+            "ritual": "check-receipt",
+            "status": "ended",
+            "verified": false,
+            "epitaph": { "hash": "sha256:bad" }
+        }
+    });
+    assert_eq!(
+        build_strand(&failed_record, &json!({"ok": true, "data": []})).receipt_verified,
+        Some(false)
+    );
+    let ok_record = json!({
+        "ok": true,
+        "data": {
+            "id": "s-ok",
+            "ritual": "check-receipt",
+            "status": "ended",
+            "verified": true,
+            "epitaph": { "hash": "sha256:good" }
+        }
+    });
+    assert_eq!(
+        build_strand(&ok_record, &json!({"ok": true, "data": []})).receipt_verified,
+        Some(true)
+    );
+
+    // 3. diff_strands saturates u64 differences cleanly instead of overflowing/wrapping.
+    let mut big = demo_strand();
+    let mut small = demo_baseline_strand();
+    big.total_tokens = u64::MAX;
+    small.total_tokens = 0;
+    big.total_duration_ms = 0;
+    small.total_duration_ms = u64::MAX;
+    let diff = diff_strands(&big, &small);
+    assert_eq!(diff.token_delta, i64::MAX);
+    assert_eq!(diff.duration_delta_ms, i64::MIN);
+}

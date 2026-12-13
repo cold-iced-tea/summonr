@@ -199,19 +199,30 @@ fn count_held_steps(def: &Ritual) -> usize {
 }
 
 impl Core {
-    fn observed_stats(&self, name: &str, version: u32) -> Result<ObservedStats, RpcErr> {
+    fn observed_stats(
+        &self,
+        who: &principal::PrincipalId,
+        name: &str,
+        version: u32,
+    ) -> Result<ObservedStats, RpcErr> {
+        let sql_vis = self.sql_visibility(who, false);
+        let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 4);
+        let sql = format!(
+            "SELECT inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended, outcome
+             FROM summons
+             WHERE ritual=?1 AND version=?2 AND status='ended' AND parent IS NULL AND ({vis_clause})
+             ORDER BY ended DESC, id DESC
+             LIMIT ?3"
+        );
+        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + vis_params.len());
+        bind.push(rusqlite::types::Value::Text(name.to_string()));
+        bind.push(rusqlite::types::Value::Integer(version as i64));
+        bind.push(rusqlite::types::Value::Integer(MAX_SAMPLE_RUNS));
+        bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
         let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare(
-                "SELECT inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended, outcome
-                 FROM summons
-                 WHERE ritual=?1 AND version=?2 AND status='ended' AND parent IS NULL
-                 ORDER BY ended DESC, id DESC
-                 LIMIT ?3",
-            )
-            .map_err(storage_error)?;
+        let mut st = db.prepare(&sql).map_err(storage_error)?;
         let rows = st
-            .query_map(params![name, version, MAX_SAMPLE_RUNS], |r| {
+            .query_map(rusqlite::params_from_iter(bind.iter()), |r| {
                 let started: i64 = r.get(6)?;
                 let ended: Option<i64> = r.get(7)?;
                 let duration_ms = ended
@@ -289,18 +300,59 @@ impl Core {
         })
     }
 
-    fn petition_streak(&self, name: &str) -> Result<(usize, usize), RpcErr> {
+    fn petition_streak(
+        &self,
+        who: &principal::PrincipalId,
+        name: &str,
+    ) -> Result<(usize, usize), RpcErr> {
+        let sql_vis = self.sql_visibility(who, false);
+        let (vis_clause, vis_params) = match &sql_vis {
+            principal::SqlVisibility::All => ("1=1".to_string(), Vec::new()),
+            principal::SqlVisibility::None => ("0=1".to_string(), Vec::new()),
+            principal::SqlVisibility::Principals {
+                familiar_name: Some(_),
+                ..
+            } => {
+                let (s_clause, s_params) = sql_vis.summon_sql_clause("s.", 2);
+                (
+                    format!("(p.principal_id = ?2 OR p.on_behalf = ?2 OR {s_clause})"),
+                    s_params,
+                )
+            }
+            principal::SqlVisibility::Principals {
+                ids,
+                familiar_name: None,
+            } => {
+                if ids.is_empty() {
+                    ("0=1".to_string(), Vec::new())
+                } else {
+                    let placeholders: Vec<String> =
+                        (0..ids.len()).map(|i| format!("?{}", 2 + i)).collect();
+                    let list = placeholders.join(", ");
+                    (
+                        format!(
+                            "(p.principal_id IN ({list}) OR (p.principal_id IS NULL AND (s.principal_id IN ({list}) OR (s.principal_id IS NULL AND s.familiar IN ({list})))))"
+                        ),
+                        ids.clone(),
+                    )
+                }
+            }
+        };
+        let sql = format!(
+            "SELECT p.status, p.correction
+             FROM petitions p
+             LEFT JOIN summons s ON s.id = p.summon
+             WHERE p.ritual=?1 AND p.status IN ('permitted', 'denied') AND ({vis_clause})
+             ORDER BY p.decided DESC, p.created DESC
+             LIMIT 64"
+        );
+        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + vis_params.len());
+        bind.push(rusqlite::types::Value::Text(name.to_string()));
+        bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
         let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare(
-                "SELECT status, correction FROM petitions
-                 WHERE ritual=?1 AND status IN ('permitted', 'denied')
-                 ORDER BY decided DESC, created DESC
-                 LIMIT 64",
-            )
-            .map_err(storage_error)?;
+        let mut st = db.prepare(&sql).map_err(storage_error)?;
         let rows = st
-            .query_map([name], |r| {
+            .query_map(rusqlite::params_from_iter(bind.iter()), |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
             })
             .map_err(storage_error)?;
@@ -380,7 +432,7 @@ impl Core {
                 continue;
             };
             let exec_class = ritual::execution_class(&report.effects);
-            let stats = self.observed_stats(&name, version)?;
+            let stats = self.observed_stats(&who, &name, version)?;
             let has_baseline = self.baseline(&name, version)?.is_some();
 
             let mut signals: Vec<&'static str> = Vec::new();
@@ -422,7 +474,7 @@ impl Core {
 
             let held_steps = count_held_steps(&def);
             let (permitted_streak, denied_count) = if held_steps > 0 {
-                self.petition_streak(&name)?
+                self.petition_streak(&who, &name)?
             } else {
                 (0, 0)
             };
@@ -501,7 +553,7 @@ impl Core {
                 "no ritual `{ritual}` in the grimoire"
             )));
         };
-        let stats = self.observed_stats(&ritual, version)?;
+        let stats = self.observed_stats(&who, &ritual, version)?;
         if stats.eligible < min_runs {
             return Err(RpcErr::conflict(format!(
                 "ritual `{ritual}` v{version} has only {} returned or held run(s); need at least {min_runs} to propose mana tightening",
@@ -549,7 +601,7 @@ impl Core {
                 "no ritual `{ritual}` in the grimoire"
             )));
         };
-        let stats = self.observed_stats(&ritual, version)?;
+        let stats = self.observed_stats(&who, &ritual, version)?;
         if stats.eligible < min_runs {
             return Err(RpcErr::conflict(format!(
                 "ritual `{ritual}` v{version} has only {} returned or held run(s); need at least {min_runs} to propose model step-down",

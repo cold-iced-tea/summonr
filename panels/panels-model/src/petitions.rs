@@ -1,7 +1,37 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const CLI_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ENTITY_ID_LEN: usize = 128;
+
+/// Validate a petition or proposal identifier before passing it to the CLI.
+/// Rejects empty strings, leading `-` flags, wildcard `"all"`, whitespace,
+/// control characters, path separators, or overlong values.
+pub fn validate_entity_id(id: &str) -> Result<&str, String> {
+    if id.is_empty() || id.len() > MAX_ENTITY_ID_LEN {
+        return Err("invalid id: must be 1..=128 characters".into());
+    }
+    if id.starts_with('-') {
+        return Err(format!("invalid id `{id}`: must not start with '-'"));
+    }
+    if id.eq_ignore_ascii_case("all") {
+        return Err("invalid id `all`: wildcard mass-approval is not allowed".into());
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(format!(
+            "invalid id `{id}`: contains disallowed characters"
+        ));
+    }
+    Ok(id)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PetitionsEnvelopes {
@@ -167,11 +197,30 @@ fn build_proposal_summary(item: &Value, detail: Option<&Value>) -> (Vec<String>,
             }
             lines.push(format!("revision kind: {kind}"));
         }
-        if let Some(removed) = rev_diff["removed_model_steps"].as_array() {
+        // Core schema: review.revision_diff.model.removed_model_sites
+        // Fallback: legacy review.revision_diff.removed_model_steps
+        let removed_sites = rev_diff
+            .get("model")
+            .and_then(|m| m.get("removed_model_sites"))
+            .and_then(Value::as_array)
+            .or_else(|| rev_diff["removed_model_steps"].as_array());
+        if let Some(removed) = removed_sites {
             if !removed.is_empty() {
                 crystallized = true;
                 let names: Vec<&str> = removed.iter().filter_map(Value::as_str).collect();
-                lines.push(format!("crystallized model steps: {}", names.join(", ")));
+                if !names.is_empty() {
+                    lines.push(format!("crystallized model sites: {}", names.join(", ")));
+                }
+            }
+        }
+        if let Some(added_sites) = rev_diff
+            .get("model")
+            .and_then(|m| m.get("added_model_sites"))
+            .and_then(Value::as_array)
+        {
+            let names: Vec<&str> = added_sites.iter().filter_map(Value::as_str).collect();
+            if !names.is_empty() {
+                lines.push(format!("added model sites: {}", names.join(", ")));
             }
         }
         if let Some(added) = rev_diff["added_ops"].as_array() {
@@ -181,13 +230,44 @@ fn build_proposal_summary(item: &Value, detail: Option<&Value>) -> (Vec<String>,
                 lines.push(format!("new operations (confirm): {}", names.join(", ")));
             }
         }
+        if let Some(flags) = rev_diff["risk_flags"].as_array() {
+            let names: Vec<&str> = flags.iter().filter_map(Value::as_str).collect();
+            if !names.is_empty() {
+                lines.push(format!("risk flags: {}", names.join(", ")));
+            }
+        }
+        if rev_diff["requires_confirm"].as_bool() == Some(true) {
+            needs_confirm = true;
+        }
     }
 
+    if let Some(grants) = review.and_then(|r| r.get("grant_impact")) {
+        let reactivated = grants["reactivated_grants"].as_u64().unwrap_or(0);
+        if reactivated > 0 {
+            needs_confirm = true;
+            lines.push(format!(
+                "reactivates {reactivated} standing grant(s) (confirm)"
+            ));
+        }
+    }
+
+    // Core schema: review.transmutation_proof (offline_executed / baseline_passed / exact_output_matches)
+    // Fallback: review.proof_summary or item.proof_summary
     let proof = review
-        .and_then(|r| r.get("proof_summary"))
+        .and_then(|r| r.get("transmutation_proof"))
+        .or_else(|| review.and_then(|r| r.get("proof_summary")))
         .or_else(|| item.get("proof_summary"));
     if let Some(ps) = proof {
-        if let (Some(passed), Some(total)) = (ps["passed"].as_u64(), ps["total"].as_u64()) {
+        if ps["offline_executed"].as_bool() == Some(true) {
+            let b_pass = ps["baseline_passed"].as_u64().unwrap_or(0);
+            let b_tot = ps["baseline_cases_checked"].as_u64().unwrap_or(0);
+            let h_match = ps["exact_output_matches"].as_u64().unwrap_or(0);
+            let h_tot = ps["historical_runs_checked"].as_u64().unwrap_or(0);
+            let schema_ok = ps["schema_valid"].as_bool().unwrap_or(false);
+            lines.push(format!(
+                "evidence replay: baseline {b_pass}/{b_tot}, historical {h_match}/{h_tot}, schema_valid={schema_ok}"
+            ));
+        } else if let (Some(passed), Some(total)) = (ps["passed"].as_u64(), ps["total"].as_u64()) {
             lines.push(format!("evidence replay: {passed}/{total} passed"));
         }
     }
@@ -212,12 +292,40 @@ fn parse_proposals(v: &Value, details: &HashMap<String, Value>) -> Vec<ProposalC
             let hash = item["hash"].as_str().unwrap_or("").to_string();
             let submitter = item["submitter"].as_str().unwrap_or("unknown").to_string();
             let created_ms = item["created"].as_i64().unwrap_or(0);
-            let revises_version = item["revises_version"].as_u64().map(|n| n as u32);
-            let revises_hash = item["revises_hash"].as_str().map(String::from);
-            let kind = item["kind"].as_str().map(String::from);
             let detail = details.get(&id);
-            let definition = detail
-                .and_then(|d| d["data"]["definition"].as_str())
+            let detail_data = detail.and_then(|d| d.get("data"));
+            // Core schema: item["revises"]["version"] / ["hash"] (also in detail["data"]["revises"])
+            // Fallback: legacy top-level revises_version / revises_hash
+            let revises_version = item
+                .get("revises")
+                .and_then(|r| r.get("version"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    detail_data
+                        .and_then(|d| d.get("revises"))
+                        .and_then(|r| r.get("version"))
+                        .and_then(Value::as_u64)
+                })
+                .or_else(|| item["revises_version"].as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let revises_hash = item
+                .get("revises")
+                .and_then(|r| r.get("hash"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    detail_data
+                        .and_then(|d| d.get("revises"))
+                        .and_then(|r| r.get("hash"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| item["revises_hash"].as_str())
+                .map(String::from);
+            let kind = item["kind"]
+                .as_str()
+                .or_else(|| detail_data.and_then(|d| d["kind"].as_str()))
+                .map(String::from);
+            let definition = detail_data
+                .and_then(|d| d["definition"].as_str())
                 .map(String::from);
             let (summary_lines, mut crystallized, needs_confirm) =
                 build_proposal_summary(item, detail);
@@ -376,9 +484,27 @@ pub fn format_age(created_ms: i64, now_ms: i64) -> String {
     }
 }
 
-fn run_cli(bin: &OsStr, args: &[&str]) -> Value {
-    let out = match Command::new(bin).args(args).output() {
-        Ok(o) => o,
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let cap = (limit as u64).saturating_add(1);
+    let _ = reader.by_ref().take(cap).read_to_end(&mut buf);
+    if buf.len() > limit {
+        buf.truncate(limit);
+        (buf, true)
+    } else {
+        (buf, false)
+    }
+}
+
+fn run_cli_with_limits(bin: &OsStr, args: &[&str], timeout: Duration, max_bytes: usize) -> Value {
+    let mut child = match Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
         Err(e) => {
             return json!({
                 "ok": false,
@@ -386,16 +512,67 @@ fn run_cli(bin: &OsStr, args: &[&str]) -> Value {
             })
         }
     };
-    if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|r| read_bounded(r, max_bytes))
+            .unwrap_or_else(|| (Vec::new(), false))
+    });
+    let err_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|r| read_bounded(r, max_bytes))
+            .unwrap_or_else(|| (Vec::new(), false))
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return json!({
+                        "ok": false,
+                        "error": { "code": "timeout", "message": format!("summonr timed out after {}s", timeout.as_secs()) }
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => break Err(e),
+        }
+    };
+
+    let (stdout_bytes, stdout_truncated) = out_handle.join().unwrap_or_else(|_| (Vec::new(), false));
+    let (stderr_bytes, _) = err_handle.join().unwrap_or_else(|_| (Vec::new(), false));
+
+    if stdout_truncated {
+        return json!({
+            "ok": false,
+            "error": { "code": "output_too_large", "message": format!("summonr output exceeded {max_bytes} bytes") }
+        });
+    }
+
+    if let Ok(v) = serde_json::from_slice::<Value>(&stdout_bytes) {
         return v;
     }
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let msg = if stderr.is_empty() {
-        format!("summonr exited with status {}", out.status)
-    } else {
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    let msg = if !stderr.is_empty() {
         stderr
+    } else if let Ok(st) = status {
+        format!("summonr exited with status {st}")
+    } else {
+        "summonr failed to exit cleanly".to_string()
     };
     json!({ "ok": false, "error": { "code": "bad_output", "message": msg } })
+}
+
+fn run_cli(bin: &OsStr, args: &[&str]) -> Value {
+    run_cli_with_limits(bin, args, CLI_TIMEOUT, MAX_CLI_OUTPUT_BYTES)
 }
 
 pub fn fetch_inbox_envelopes(bin: &OsStr) -> PetitionsEnvelopes {
@@ -405,8 +582,10 @@ pub fn fetch_inbox_envelopes(bin: &OsStr) -> PetitionsEnvelopes {
     if let Some(arr) = proposals["data"].as_array() {
         for item in arr.iter().take(25) {
             if let Some(id) = item["id"].as_str() {
-                let detail = run_cli(bin, &["proposal", "show", id, "--json"]);
-                proposal_details.insert(id.to_string(), detail);
+                if validate_entity_id(id).is_ok() {
+                    let detail = run_cli(bin, &["proposal", "show", "--json", "--", id]);
+                    proposal_details.insert(id.to_string(), detail);
+                }
             }
         }
     }
@@ -418,8 +597,9 @@ pub fn fetch_inbox_envelopes(bin: &OsStr) -> PetitionsEnvelopes {
 }
 
 pub fn decide_petition(bin: &OsStr, id: &str, permit: bool) -> Result<String, String> {
+    let id = validate_entity_id(id)?;
     let verb = if permit { "permit" } else { "deny" };
-    let v = run_cli(bin, &["petition", verb, id, "--json"]);
+    let v = run_cli(bin, &["petition", verb, "--json", "--", id]);
     if let Some(err) = envelope_error(&v) {
         Err(err)
     } else {
@@ -436,12 +616,13 @@ pub fn decide_proposal(
     accept: bool,
     confirm: bool,
 ) -> Result<String, String> {
+    let id = validate_entity_id(id)?;
     let v = if accept && confirm {
-        run_cli(bin, &["proposal", "accept", id, "--confirm", "--json"])
+        run_cli(bin, &["proposal", "accept", "--confirm", "--json", "--", id])
     } else if accept {
-        run_cli(bin, &["proposal", "accept", id, "--json"])
+        run_cli(bin, &["proposal", "accept", "--json", "--", id])
     } else {
-        run_cli(bin, &["proposal", "reject", id, "--json"])
+        run_cli(bin, &["proposal", "reject", "--json", "--", id])
     };
     if let Some(err) = envelope_error(&v) {
         Err(err)

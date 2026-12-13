@@ -5,12 +5,13 @@ use crate::reagent::Fail;
 use crate::util::canonical_sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const CASSETTE_VERSION_V1: u32 = 1;
 pub const CASSETTE_VERSION_CURRENT: u32 = 2;
+pub const MAX_CASSETTE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
@@ -160,18 +161,72 @@ pub fn tool_hash(operation: &str, args: &Value) -> String {
     canonical_sha256(&json!({"operation": operation, "arguments": args}))
 }
 
+/// Hash a tool call bound to its workspace `root` when present, preventing
+/// cross-workspace cassette replay while staying identical to `tool_hash`
+/// when `root` is `None`.
+pub fn tool_hash_with_root(root: Option<&str>, operation: &str, args: &Value) -> String {
+    match root {
+        Some(r) => canonical_sha256(&json!({"root": r, "operation": operation, "arguments": args})),
+        None => tool_hash(operation, args),
+    }
+}
+
 pub fn load(path: &Path) -> Result<Cassette, LoadError> {
-    let text = std::fs::read_to_string(path)
+    let meta = std::fs::symlink_metadata(path)
         .map_err(|e| LoadError::Unreadable(format!("{}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(LoadError::Invalid(format!(
+            "{}: refusing to read symlink",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(LoadError::Invalid(format!(
+            "{}: refusing to read non-regular file",
+            path.display()
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .map_err(|e| LoadError::Unreadable(format!("{}: {e}", path.display())))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| LoadError::Unreadable(format!("{}: {e}", path.display())))?;
+    if !fd_meta.is_file() {
+        return Err(LoadError::Invalid(format!(
+            "{}: refusing to read non-regular file",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_CASSETTE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| LoadError::Unreadable(format!("{}: {e}", path.display())))?;
+    if buf.len() as u64 > MAX_CASSETTE_BYTES {
+        return Err(LoadError::Invalid(format!(
+            "{}: exceeds maximum cassette size ({MAX_CASSETTE_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|e| LoadError::Invalid(format!("{}: invalid UTF-8: {e}", path.display())))?;
+    parse_str(path, &text)
+}
+
+pub fn parse_str(path: &Path, text: &str) -> Result<Cassette, LoadError> {
     let invalid = |e: String| LoadError::Invalid(format!("{}: {e}", path.display()));
     let yaml = matches!(
         path.extension().and_then(|e| e.to_str()),
         Some("yaml" | "yml")
     );
     let c: Cassette = if yaml {
-        serde_yaml::from_str(&text).map_err(|e| invalid(e.to_string()))?
+        serde_yaml::from_str(text).map_err(|e| invalid(e.to_string()))?
     } else {
-        serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?
+        serde_json::from_str(text).map_err(|e| invalid(e.to_string()))?
     };
     if !matches!(c.cassette_version, CASSETTE_VERSION_V1 | CASSETTE_VERSION_CURRENT) {
         return Err(invalid(format!(
@@ -211,18 +266,29 @@ pub fn load(path: &Path) -> Result<Cassette, LoadError> {
     Ok(c)
 }
 
-/// Write `path.tmp` (mode 0600 from creation), fsync, rename over `path`.
+/// Write a unique temp file (mode 0600 from creation, `O_CREAT | O_EXCL | O_NOFOLLOW`),
+/// fsync, and rename over `path`.
 pub fn save(path: &Path, c: &Cassette) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "{}: refusing to overwrite symlink or non-regular file",
+                path.display()
+            ));
+        }
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp: PathBuf = path.as_os_str().to_owned().into();
-    tmp.as_mut_os_string().push(".tmp");
+    tmp.as_mut_os_string()
+        .push(format!(".tmp.{}.{seq}", std::process::id()));
     let body = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
     let write = || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let mut f = opts.open(&tmp)?;
         f.write_all(&body)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -457,5 +523,98 @@ mod tests {
             Err(LoadError::Invalid(ref m)) if m.contains("cassette_version 1")
         ));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_and_save_refuse_symlinks_and_fifos() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("cas-sec-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.json");
+        save(&target, &Cassette::default()).unwrap();
+
+        let link = dir.join("link.json");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(
+            load(&link),
+            Err(LoadError::Invalid(ref m)) if m.contains("symlink")
+        ));
+        let save_err = save(&link, &Cassette::default()).unwrap_err();
+        assert!(save_err.contains("symlink"), "{save_err}");
+
+        let fifo = dir.join("pipe.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            load(&fifo),
+            Err(LoadError::Invalid(ref m)) if m.contains("non-regular")
+        ));
+        let save_fifo_err = save(&fifo, &Cassette::default()).unwrap_err();
+        assert!(save_fifo_err.contains("non-regular"), "{save_fifo_err}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn whet_r31_cassette_max_bytes_exact_and_plus_one_boundaries() {
+        // Kills foil-summonr-a1611255 (L199: buf.len() as u64 > MAX_CASSETTE_BYTES -> >=)
+        // Kills foil-summonr-0e8de0cc (L196: file.take(MAX_CASSETTE_BYTES + 1) -> + 0)
+        let dir = std::env::temp_dir().join(format!("cas-whet-r31-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let prefix = r#"{"cassette_version":2,"entries":[]}"#;
+        let max = MAX_CASSETTE_BYTES as usize;
+        let mut exact_bytes = Vec::with_capacity(max + 1);
+        exact_bytes.extend_from_slice(prefix.as_bytes());
+        exact_bytes.resize(max, b' ');
+
+        let exact_path = dir.join("exact.json");
+        std::fs::write(&exact_path, &exact_bytes).unwrap();
+        let loaded = load(&exact_path).expect("cassette of exact MAX_CASSETTE_BYTES must load");
+        assert_eq!(loaded.cassette_version, CASSETTE_VERSION_CURRENT);
+
+        exact_bytes.push(b' ');
+        let over_path = dir.join("over.json");
+        std::fs::write(&over_path, &exact_bytes).unwrap();
+        assert!(matches!(
+            load(&over_path),
+            Err(LoadError::Invalid(ref m)) if m.contains("exceeds maximum cassette size")
+        ));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn whet_r33_v1_model_status_only_and_read_digest_exact_premise_limit() {
+        // Kills foil-summonr-72170c4a (L240: status.is_some() || error.is_some() -> &&)
+        let v1_status_only = r#"{
+            "cassette_version": 1,
+            "entries": [
+                {
+                    "kind": "model",
+                    "step": "s1",
+                    "model": "mock/keyword",
+                    "request_hash": "abc",
+                    "content": "hello",
+                    "status": "ok"
+                }
+            ]
+        }"#;
+        let err = parse_str(Path::new("v1.json"), v1_status_only).unwrap_err();
+        assert!(
+            matches!(err, LoadError::Invalid(ref m) if m.contains("cannot contain v2 model status/error fields")),
+            "unexpected error: {err:?}"
+        );
+
+        // Kills foil-summonr-b8d59a46 (L312: n > limit -> n >= limit)
+        let limit = summonr_reagents::file_reagent::PREMISE_LIMIT;
+        let digest = "a".repeat(64);
+        let out = serde_json::json!({
+            "bytes": limit,
+            "sha256": digest,
+        });
+        assert_eq!(read_digest("file.stat", &out), Some(digest));
     }
 }

@@ -324,6 +324,83 @@ fn author_login(v: &Value) -> String {
         .to_string()
 }
 
+/// Strictly validate `since` as an ISO-8601 date (`YYYY-MM-DD`) or RFC-3339
+/// timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|[+-]HH:MM)`) so raw GitHub search
+/// qualifiers (such as `2026-01-01..*`) cannot be injected into `--search`.
+fn is_valid_iso8601_since(s: &str) -> bool {
+    let b = s.as_bytes();
+    let parse_2 = |slice: &[u8]| -> Option<u32> {
+        if slice.len() == 2 && slice[0].is_ascii_digit() && slice[1].is_ascii_digit() {
+            Some(((slice[0] - b'0') as u32) * 10 + (slice[1] - b'0') as u32)
+        } else {
+            None
+        }
+    };
+    if b.len() < 10 {
+        return false;
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit) || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let Some(month) = parse_2(&b[5..7]) else {
+        return false;
+    };
+    let Some(day) = parse_2(&b[8..10]) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return false;
+    }
+    if b.len() == 10 {
+        return true;
+    }
+    // RFC-3339 time component: T HH:MM:SS [.frac] (Z | [+-]HH:MM)
+    if b.len() < 20 || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let (Some(hour), Some(min), Some(sec)) = (
+        parse_2(&b[11..13]),
+        parse_2(&b[14..16]),
+        parse_2(&b[17..19]),
+    ) else {
+        return false;
+    };
+    if hour > 23 || min > 59 || sec > 60 {
+        return false;
+    }
+    let mut rest = &b[19..];
+    if rest.first() == Some(&b'.') {
+        rest = &rest[1..];
+        let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 || digits > 9 {
+            return false;
+        }
+        rest = &rest[digits..];
+    }
+    match rest {
+        [b'Z'] => true,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let _ = sign;
+            let (Some(th), Some(tm)) = (parse_2(&[*h1, *h2]), parse_2(&[*m1, *m2])) else {
+                return false;
+            };
+            th <= 23 && tm <= 59
+        }
+        _ => false,
+    }
+}
+
+fn authenticated_login(auth: &Authority, main: &Path) -> Result<String, Fail> {
+    let raw = gh(auth, main, &["api", "user", "--jq=.login"])?;
+    let login = raw.trim();
+    if login.is_empty() || login.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Fail::Failed(
+            "gh api user: could not determine authenticated GitHub login".into(),
+        ));
+    }
+    Ok(login.to_string())
+}
+
 fn issue_list(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
     let state = args["state"].as_str().unwrap_or("open");
     if !matches!(state, "open" | "closed" | "all") {
@@ -357,8 +434,11 @@ fn issue_list(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail
     }
     let since = args["since"].as_str().filter(|s| !s.is_empty());
     if let Some(s) = since {
-        if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(Fail::Invalid("gh.issue_list: `since` must be an ISO-8601 date or timestamp with no whitespace".into()));
+        if !is_valid_iso8601_since(s) {
+            return Err(Fail::Invalid(
+                "gh.issue_list: `since` must be an ISO-8601 date (YYYY-MM-DD) or RFC-3339 timestamp"
+                    .into(),
+            ));
         }
         owned_args.push(format!("--search=updated:>={s}"));
     }
@@ -441,10 +521,15 @@ fn issue_comment(auth: &Authority, main: &Path, args: &Value) -> Result<Value, F
     let key = crate::util::short_hash(&digest, 16);
     let marker = format!("<!-- summonr-key:{key} -->");
 
+    let actor = authenticated_login(auth, main)?;
     let raw = gh(auth, main, &["issue", "view", &num_s, "--json=comments"])?;
     let view: Value = serde_json::from_str(raw.trim())
         .map_err(|_| Fail::Failed("gh issue view: unexpected output".into()))?;
     if let Some(existing) = view["comments"].as_array().into_iter().flatten().find(|c| {
+        let author = author_login(&c["author"]);
+        if !author.eq_ignore_ascii_case(&actor) {
+            return false;
+        }
         let cb = c["body"].as_str().unwrap_or("");
         cb.contains(&marker) || cb.trim() == body
     }) {
@@ -1038,13 +1123,17 @@ esac
             &format!(
                 "#!/bin/sh\n\
                  printf '%s %s\\n' \"$1\" \"$2\" >> '{}'\n\
+                 if [ \"$1\" = \"api\" ] && [ \"$2\" = \"user\" ]; then\n\
+                   echo 'alice'\n\
+                   exit 0\n\
+                 fi\n\
                  if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"view\" ]; then\n\
                    cat '{}'\n\
                    exit 0\n\
                  fi\n\
                  if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"comment\" ]; then\n\
                    body=\"${{4#--body=}}\"\n\
-                   python3 -c 'import json,sys; p=sys.argv[1]; b=sys.argv[2]; d=json.load(open(p)); d[\"comments\"].append({{\"url\":\"https://github.com/o/r/issues/7#issuecomment-1\",\"body\":b}}); json.dump(d, open(p,\"w\"))' '{}' \"$body\"\n\
+                   python3 -c 'import json,sys; p=sys.argv[1]; b=sys.argv[2]; d=json.load(open(p)); d[\"comments\"].append({{\"author\":{{\"login\":\"alice\"}},\"url\":\"https://github.com/o/r/issues/7#issuecomment-1\",\"body\":b}}); json.dump(d, open(p,\"w\"))' '{}' \"$body\"\n\
                    echo 'https://github.com/o/r/issues/7#issuecomment-1'\n\
                    exit 0\n\
                  fi\n\
@@ -1067,7 +1156,80 @@ esac
         assert_eq!(second["key"], first["key"]);
 
         let calls: Vec<String> = std::fs::read_to_string(log).unwrap().lines().map(String::from).collect();
-        assert_eq!(calls, ["issue view", "issue comment", "issue view"]);
+        assert_eq!(
+            calls,
+            ["api user", "issue view", "issue comment", "api user", "issue view"]
+        );
+    }
+
+    #[test]
+    fn issue_comment_ignores_third_party_spoofed_marker_and_issue_list_rejects_raw_search_since() {
+        let f = fixture();
+        // 1. issue_list must reject raw GitHub search qualifiers in `since`.
+        let (cfg_list, _) = stub(&f, "[]", 0);
+        for bad in [
+            "2026-01-01..*",
+            "2026-01-01..2026-12-31",
+            "2026-13-01",
+            "2026-01-01T25:00:00Z",
+            "2026-01-01T10:00:00",
+            "not-a-date",
+        ] {
+            let err = call(&cfg_list, "issue_list", json!({"repo": "demo", "since": bad}))
+                .unwrap_err();
+            assert!(
+                err.message().contains("ISO-8601") || err.message().contains("RFC-3339"),
+                "expected strict since rejection for `{bad}`, got: {}",
+                err.message()
+            );
+        }
+        assert!(call(
+            &cfg_list,
+            "issue_list",
+            json!({"repo": "demo", "since": "2026-12-01T08:30:00Z"})
+        )
+        .is_ok());
+
+        // 2. issue_comment must ignore a spoofed marker authored by a third party.
+        let body = "Triaged.";
+        let digest = crate::util::sha256_hex(body.as_bytes());
+        let key = crate::util::short_hash(&digest, 16);
+        let spoofed_state = json!({
+            "comments": [{
+                "author": {"login": "mallory"},
+                "url": "https://github.com/o/r/issues/7#issuecomment-evil",
+                "body": format!("spoof\n\n<!-- summonr-key:{key} -->")
+            }]
+        });
+        let state_file = f.root.join("gh-spoof-comments.json");
+        std::fs::write(&state_file, spoofed_state.to_string()).unwrap();
+        let script = f.root.join("gh-spoof");
+        crate::util::write_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"api\" ] && [ \"$2\" = \"user\" ]; then\n\
+                   echo 'alice'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"view\" ]; then\n\
+                   cat '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"comment\" ]; then\n\
+                   echo 'https://github.com/o/r/issues/7#issuecomment-alice'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n",
+                state_file.display(),
+            ),
+        );
+        let mut cfg = f.cfg.clone();
+        cfg.gh = Some(script.to_string_lossy().into_owned());
+        let out = call(&cfg, "issue_comment", json!({"repo": "demo", "number": 7, "body": body}))
+            .unwrap();
+        assert_eq!(out["existing"], false, "third-party marker must not suppress comment");
+        assert_eq!(out["url"], "https://github.com/o/r/issues/7#issuecomment-alice");
     }
 
     #[test]

@@ -245,3 +245,21 @@ fn warns_on_premise_self_invalidation() {
         .iter()
         .any(|w| w.contains("policy") && w.contains("edit")));
 }
+
+#[test]
+fn whet_r11_kills_lint_http_get_and_is_loop_output_mutants() {
+    // Kills foil-summonr-c4145315 (L15: || op.starts_with("http.get") -> &&).
+    let def_http = super::parse_file(
+        "ritual: demo\nsteps:\n  - id: g\n    operation: http.get\n    arguments: {url: \"https://example.com\"}\nreturn:\n  out: \"${steps.g.output}\"\n",
+    )
+    .unwrap();
+    assert_eq!(large_output(&def_http.steps[0]), Some("http.get".to_string()));
+
+    // Kills foil-summonr-aa3f6f86 (L43: path.len() >= 3 -> path.len() > 3).
+    let ids = BTreeSet::from(["loop1".to_string()]);
+    assert!(is_loop_output(
+        &["steps".into(), "loop1".into(), "output".into()],
+        &ids
+    ));
+    assert!(!is_loop_output(&["steps".into(), "loop1".into()], &ids));
+}

@@ -46,6 +46,10 @@ pub struct Ritual {
     pub mana: Mana,
     #[serde(default)]
     pub drift: DriftPolicy,
+    /// When true, mechanically excludes or downgrades unpinned secondary prose
+    /// claims (`hearsay`) crossing step/child/fallback boundaries at 0 mana.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forbid_hearsay: bool,
     pub steps: Vec<Step>,
     /// Cleanup that runs once `steps` end, whatever the outcome; see
     /// `Run::run_finally`. Absent from the stored form when empty, so
@@ -191,19 +195,20 @@ impl<'de> serde::Deserialize<'de> for InputDecl {
                         schema: r.schema,
                     });
                 }
-                let user_only = if is_schema_obj {
-                    match m.remove("user_only") {
-                        Some(Value::Bool(b)) => b,
-                        Some(_) => {
-                            return Err(serde::de::Error::custom(
-                                "input `user_only` must be a boolean",
-                            ))
+                let user_only =
+                    if is_schema_obj || matches!(m.get("user_only"), Some(Value::Bool(_))) {
+                        match m.remove("user_only") {
+                            Some(Value::Bool(b)) => b,
+                            Some(_) => {
+                                return Err(serde::de::Error::custom(
+                                    "input `user_only` must be a boolean",
+                                ))
+                            }
+                            None => false,
                         }
-                        None => false,
-                    }
-                } else {
-                    false
-                };
+                    } else {
+                        false
+                    };
                 let default = if is_schema_obj {
                     m.get("default").cloned()
                 } else {
@@ -300,6 +305,7 @@ fn is_false(b: &bool) -> bool {
 
 /// One indivisible permission: a tool, a resource scope, a destination scope.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Grant {
     pub reagent: String,
     pub action: String,
@@ -373,6 +379,24 @@ pub fn root_is_under(root: &str, dir: &str) -> bool {
     }
 }
 
+/// Whether `v` is a pure unrendered template placeholder such as
+/// `${inputs.target}` used during static ritual validation (before runtime
+/// rendering). Any path separator, `..`, backslash, or control character
+/// disqualifies it so traversal strings can never masquerade as placeholders.
+fn is_static_template_placeholder(v: &str) -> bool {
+    v.starts_with("${")
+        && v.ends_with('}')
+        && v.len() > 3
+        && !v.contains('/')
+        && !v.contains('\\')
+        && !v.contains("..")
+        && !v.chars().any(char::is_control)
+}
+
+fn is_valid_dir_scope_value(v: &str) -> bool {
+    is_static_template_placeholder(v) || summonr_proto::util::validate_root(v).is_ok()
+}
+
 /// Greatest lower bound (intersection) of two `on` or `into` scope maps, or
 /// `None` when they are disjoint (or contain an invalid directory `under`
 /// constraint on a directory-rooted `on` map).
@@ -400,6 +424,9 @@ pub fn meet_scope_maps(
             for key in ["root", "under"] {
                 if let Some(val) = map.get_mut(key) {
                     *val = normalize_grant_path(val);
+                    if !is_valid_dir_scope_value(val) {
+                        return None;
+                    }
                 }
             }
         }
@@ -473,6 +500,23 @@ impl Grant {
     /// keys in `into` are compared by normalized equality only.
     pub fn covers(&self, need: &Grant) -> bool {
         let dir_roots = has_directory_roots(&self.reagent);
+        if dir_roots {
+            let paths_valid = |m: &BTreeMap<String, String>| {
+                ["root", "under"].iter().all(|k| {
+                    m.get(*k).is_none_or(|v| {
+                        let norm = normalize_grant_path(v);
+                        is_valid_dir_scope_value(&norm)
+                    })
+                })
+            };
+            if !paths_valid(&self.on)
+                || !paths_valid(&self.into)
+                || !paths_valid(&need.on)
+                || !paths_valid(&need.into)
+            {
+                return false;
+            }
+        }
         let scope_ok = |have: &BTreeMap<String, String>, want: &BTreeMap<String, String>| {
             have.iter().all(|(k, v)| {
                 if dir_roots && (k == "root" || k == "under") {
@@ -553,8 +597,15 @@ fn want_under(need: &Grant, dir: &str) -> bool {
     }
 }
 
+/// Maximum number of grant atoms a single `Requirement` may expand into
+/// via cartesian product over `into` list scopes (prevents OOM DoS).
+pub const MAX_REQUIREMENT_ATOMS: usize = 1024;
+
 impl Requirement {
-    pub fn atoms(&self) -> Vec<Grant> {
+    /// Checked expansion of a `Requirement` into atomic `Grant`s.
+    /// Fails closed on empty `into` list scopes (`[]`) and caps cartesian
+    /// product cardinality at [`MAX_REQUIREMENT_ATOMS`].
+    pub fn atoms_checked(&self) -> Result<Vec<Grant>, String> {
         let mut out = vec![Grant {
             reagent: self.reagent.clone(),
             action: self.action.clone(),
@@ -564,10 +615,25 @@ impl Requirement {
         }];
         for (k, v) in &self.into {
             let values: Vec<String> = match v {
-                Value::Array(a) => a.iter().map(plain_string).collect(),
+                Value::Array(a) => {
+                    if a.is_empty() {
+                        return Err(format!(
+                            "requirement `{}.{}` has empty `into.{k}` scope list",
+                            self.reagent, self.action
+                        ));
+                    }
+                    a.iter().map(plain_string).collect()
+                }
                 other => vec![plain_string(other)],
             };
-            let mut next = Vec::new();
+            let next_len = out.len().saturating_mul(values.len());
+            if next_len > MAX_REQUIREMENT_ATOMS {
+                return Err(format!(
+                    "requirement `{}.{}` cartesian scope expansion exceeds {MAX_REQUIREMENT_ATOMS} atoms",
+                    self.reagent, self.action
+                ));
+            }
+            let mut next = Vec::with_capacity(next_len);
             for g in &out {
                 for val in &values {
                     let mut g2 = g.clone();
@@ -577,7 +643,18 @@ impl Requirement {
             }
             out = next;
         }
-        out
+        Ok(out)
+    }
+
+    pub fn atoms(&self) -> Vec<Grant> {
+        match self.atoms_checked() {
+            Ok(atoms) => atoms,
+            Err(reason) => vec![Grant {
+                reagent: format!("\0invalid-requirement:{reason}"),
+                action: "\0denied".into(),
+                ..Default::default()
+            }],
+        }
     }
 }
 
@@ -707,6 +784,10 @@ pub struct Step {
     pub retry: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Vec<Step>>,
+    /// Mechanically exclude/downgrade unpinned `hearsay` claims in this step's
+    /// output (including fallback and child ritual outputs) at 0 mana.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forbid_hearsay: bool,
 }
 
 /// A read-back that turns "the tool said it worked" into "the runtime
@@ -949,7 +1030,7 @@ pub use inputs::{
 pub use parse::{
     canonical_json, canonical_value, collect_schema_orders, content_hash, decode_stored,
     decode_stored_value, definition_error, legacy_content_hash, parse_definition, parse_file,
-    prepare_with_reader, Resolved, Resolver,
+    parse_yaml_value, prepare_with_reader, Resolved, Resolver,
 };
 pub use template::{render_template, render_value, render_value_sharing, template_refs, RenderBudget, TEMPLATE_REPEAT_BYTES};
 pub use types::{closed_obj, image_handle_type, nullable, Effect, Ty};
@@ -967,5 +1048,139 @@ pub fn contract_message(errors: &[String]) -> String {
             "definition does not satisfy its contract: {first} (and {} more in data.diagnostics)",
             rest.len()
         ),
+    }
+}
+
+#[cfg(test)]
+mod whet_p14_tests {
+    use super::*;
+
+    /// Tycho Phase 14 whet (`foil-summonr-63c910b4`, `foil-summonr-118fea57`):
+    /// Verify `InputDecl` deserialization for `list<T>`/`array<T>` strings
+    /// (requiring BOTH prefix and trailing `>`) and compact `[T]` sequences
+    /// (requiring `arr.len() == 1`).
+    #[test]
+    fn whet_p14_kills_input_decl_list_angle_and_compact_array_mutants() {
+        // Kills `foil-summonr-63c910b4` (`&& t.ends_with('>')` -> `|| t.ends_with('>')`).
+        let ok_list: InputDecl = serde_yaml::from_str("\"list<string>\"").unwrap();
+        assert_eq!(ok_list.ty, "array");
+        assert_eq!(ok_list.schema, Some(json!("list<string>")));
+
+        let ok_array: InputDecl = serde_yaml::from_str("\"array<integer>\"").unwrap();
+        assert_eq!(ok_array.ty, "array");
+        assert_eq!(ok_array.schema, Some(json!("array<integer>")));
+
+        let missing_close: InputDecl = serde_yaml::from_str("\"list<string\"").unwrap();
+        assert_eq!(missing_close.ty, "list<string");
+        assert_eq!(missing_close.schema, None);
+
+        let stray_close: InputDecl = serde_yaml::from_str("\"foo>\"").unwrap();
+        assert_eq!(stray_close.ty, "foo>");
+        assert_eq!(stray_close.schema, None);
+
+        // Kills `foil-summonr-118fea57` (`arr.len() != 1` -> `arr.len() == 1`).
+        let compact_ok: InputDecl = serde_yaml::from_str("[string]").unwrap();
+        assert_eq!(compact_ok.ty, "array");
+        assert_eq!(
+            compact_ok.schema,
+            Some(json!({"type": "array", "items": "string"}))
+        );
+        assert!(serde_yaml::from_str::<InputDecl>("[]").is_err());
+        assert!(serde_yaml::from_str::<InputDecl>("[string, integer]").is_err());
+    }
+
+    #[test]
+    fn r20_0003_input_decl_preserves_user_only_on_all_schema_forms() {
+        let raw_obj: InputDecl =
+            serde_json::from_str(r#"{"type":"object","user_only":true}"#).unwrap();
+        assert!(raw_obj.user_only, "raw object schema must preserve user_only");
+
+        let compact_obj: InputDecl =
+            serde_json::from_str(r#"{"a":"string","user_only":true}"#).unwrap();
+        assert!(
+            compact_obj.user_only,
+            "compact object schema must preserve user_only"
+        );
+        assert_eq!(compact_obj.schema, Some(json!({"a": "string"})));
+
+        let full_schema: InputDecl = serde_json::from_str(
+            r#"{"type":"object","properties":{"a":{"type":"string"}},"user_only":true}"#,
+        )
+        .unwrap();
+        assert!(full_schema.user_only);
+    }
+
+    #[test]
+    fn r20_0003_requirement_atoms_fails_closed_on_empty_and_caps_cartesian() {
+        let empty_req = Requirement {
+            reagent: "mail".into(),
+            action: "move".into(),
+            on: BTreeMap::new(),
+            into: BTreeMap::from([("folder".into(), json!([]))]),
+        };
+        assert!(empty_req.atoms_checked().is_err());
+        let atoms = empty_req.atoms();
+        assert_eq!(atoms.len(), 1, "must not collapse to 0 grants");
+        let wildcard = Grant {
+            reagent: "mail".into(),
+            action: "move".into(),
+            ..Default::default()
+        };
+        assert!(
+            !wildcard.covers(&atoms[0]),
+            "sentinel grant must never be covered by any real grant"
+        );
+
+        // 6 keys x 20 values = 64,000,000 -> must fail closed without OOM.
+        let mut big_into = BTreeMap::new();
+        let twenty: Vec<Value> = (0..20).map(|i| json!(format!("v{i}"))).collect();
+        for k in 0..6 {
+            big_into.insert(format!("k{k}"), Value::Array(twenty.clone()));
+        }
+        let big_req = Requirement {
+            reagent: "mail".into(),
+            action: "move".into(),
+            on: BTreeMap::new(),
+            into: big_into,
+        };
+        assert!(big_req.atoms_checked().is_err());
+        let big_atoms = big_req.atoms();
+        assert_eq!(big_atoms.len(), 1);
+        assert!(!wildcard.covers(&big_atoms[0]));
+    }
+
+    #[test]
+    fn r20_0003_grant_denies_unknown_fields_and_rejects_traversal() {
+        let unknown_json = r#"{"reagent":"file","action":"read","on":{},"into":{},"unknown_policy":true}"#;
+        assert!(serde_json::from_str::<Grant>(unknown_json).is_err());
+
+        let bad_on = BTreeMap::from([("root".into(), "/work/../escape".into())]);
+        assert!(
+            meet_scope_maps("file", true, &bad_on, &bad_on).is_none(),
+            "meet_scope_maps must reject .. even when dirs is empty"
+        );
+        assert!(
+            meet_scope_maps("file", false, &bad_on, &bad_on).is_none(),
+            "meet_scope_maps must reject .. in into map"
+        );
+
+        let wildcard_file = Grant {
+            reagent: "file".into(),
+            action: "read".into(),
+            on: BTreeMap::new(),
+            into: BTreeMap::new(),
+            ..Default::default()
+        };
+        let traversal_need = Grant {
+            reagent: "file".into(),
+            action: "read".into(),
+            on: BTreeMap::from([("root".into(), "/work/../escape".into())]),
+            into: BTreeMap::new(),
+            ..Default::default()
+        };
+        assert!(
+            !wildcard_file.covers(&traversal_need),
+            "empty grant.on must never cover invalid .. traversal paths"
+        );
     }
 }

@@ -6,11 +6,26 @@ use std::path::PathBuf;
 pub(crate) use summonr_proto::config::*;
 pub(crate) use summonr_proto::util::*;
 
-/// `SUMMONR_HOME` keeps everything under one directory (used by tests and
-/// the demo). Otherwise the XDG locations apply. There is no shared /tmp
-/// fallback for the socket.
-pub fn resolve_paths() -> Result<Paths, crate::rpc::RpcErr> {
-    if let Some(home) = std::env::var_os("SUMMONR_HOME") {
+/// Per XDG Base Directory Specification, an `XDG_*` value is valid only if it
+/// is non-empty and an absolute path; empty or relative values are ignored.
+fn xdg_abs_path(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let val = raw?;
+    let path = PathBuf::from(val);
+    (!path.as_os_str().is_empty() && path.is_absolute()).then_some(path)
+}
+
+fn xdg_abs_env(var: &str) -> Option<PathBuf> {
+    xdg_abs_path(std::env::var_os(var))
+}
+
+fn resolve_paths_from_env(
+    summonr_home: Option<std::ffi::OsString>,
+    home_env: Option<std::ffi::OsString>,
+    xdg_state: Option<std::ffi::OsString>,
+    xdg_config: Option<std::ffi::OsString>,
+    xdg_runtime: Option<std::ffi::OsString>,
+) -> Result<Paths, crate::rpc::RpcErr> {
+    if let Some(home) = summonr_home {
         let text = home.to_string_lossy();
         if text.trim().is_empty() {
             return Err(crate::rpc::RpcErr::invalid(
@@ -23,8 +38,8 @@ pub fn resolve_paths() -> Result<Paths, crate::rpc::RpcErr> {
         // a name derived from the home so two homes never share a core.
         let mut runtime = h.join("run");
         if runtime.join("core.sock").as_os_str().len() > 100 {
-            if let Ok(r) = std::env::var("XDG_RUNTIME_DIR") {
-                runtime = PathBuf::from(r).join(format!(
+            if let Some(r) = xdg_abs_path(xdg_runtime) {
+                runtime = r.join(format!(
                     "summonr-{}",
                     short_hash(&sha256_hex(h.to_string_lossy().as_bytes()), 12)
                 ));
@@ -36,23 +51,35 @@ pub fn resolve_paths() -> Result<Paths, crate::rpc::RpcErr> {
             config: h.join("config"),
         });
     }
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
-    let xdg = |var: &str, fallback: &str| {
-        std::env::var(var)
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join(fallback))
-            .join("summonr")
-    };
-    let state = xdg("XDG_STATE_HOME", ".local/state");
-    let runtime = match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(r) => PathBuf::from(r).join("summonr"),
-        Err(_) => state.join("run"),
+    let home = xdg_abs_path(home_env).unwrap_or_else(|| PathBuf::from("."));
+    let state = xdg_abs_path(xdg_state)
+        .unwrap_or_else(|| home.join(".local/state"))
+        .join("summonr");
+    let config = xdg_abs_path(xdg_config)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("summonr");
+    let runtime = match xdg_abs_path(xdg_runtime) {
+        Some(r) => r.join("summonr"),
+        None => state.join("run"),
     };
     Ok(Paths {
         runtime,
         state,
-        config: xdg("XDG_CONFIG_HOME", ".config"),
+        config,
     })
+}
+
+/// `SUMMONR_HOME` keeps everything under one directory (used by tests and
+/// the demo). Otherwise the XDG locations apply. There is no shared /tmp
+/// fallback for the socket.
+pub fn resolve_paths() -> Result<Paths, crate::rpc::RpcErr> {
+    resolve_paths_from_env(
+        std::env::var_os("SUMMONR_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
 }
 
 /// Why a client may miss a core that is running: the core was started in a
@@ -62,7 +89,7 @@ pub fn resolve_paths() -> Result<Paths, crate::rpc::RpcErr> {
 /// unless the session socket is there to be named.
 pub fn runtime_dir_hint() -> Option<String> {
     let home_set = std::env::var_os("SUMMONR_HOME").is_some();
-    let xdg_set = std::env::var_os("XDG_RUNTIME_DIR").is_some();
+    let xdg_set = xdg_abs_env("XDG_RUNTIME_DIR").is_some();
     let uid = unsafe { libc::getuid() };
     runtime_dir_hint_for(home_set, xdg_set, &PathBuf::from(format!("/run/user/{uid}")))
 }
@@ -91,48 +118,64 @@ pub fn with_runtime_dir_hint(message: String) -> String {
 
 /// Create `path` with mode `0o700` if absent, or tighten an existing directory
 /// to `0o700` when group/other bits are set. Returns `Ok(true)` when an
-/// existing directory had looser permissions and was tightened.
+/// existing directory had looser permissions and was tightened. Refuses symlinks.
 pub fn ensure_private_dir(path: &std::path::Path) -> Result<bool, String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if !path.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-        return Ok(false);
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+            Ok(false)
+        }
+        Err(e) => Err(format!("cannot stat {}: {e}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to use symlink at {}", path.display()));
+            }
+            if !meta.is_dir() {
+                return Err(format!("{} is not a directory", path.display()));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("cannot chmod {}: {e}", path.display()))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
     }
-    let mode = std::fs::metadata(path)
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
-        .permissions()
-        .mode()
-        & 0o777;
-    if mode & 0o077 != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot chmod {}: {e}", path.display()))?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 /// Tighten an existing file to `0o600` if group/other bits are set. Returns
 /// `Ok(true)` when the file existed with looser permissions and was tightened.
+/// Refuses symlinks and non-regular files.
 pub fn tighten_private_file(path: &std::path::Path) -> Result<bool, String> {
     use std::os::unix::fs::PermissionsExt;
-    if !path.exists() {
-        return Ok(false);
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot stat {}: {e}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to tighten symlink at {}", path.display()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing to tighten non-regular file at {}",
+                    path.display()
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("cannot chmod {}: {e}", path.display()))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
     }
-    let mode = std::fs::metadata(path)
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
-        .permissions()
-        .mode()
-        & 0o777;
-    if mode & 0o077 != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("cannot chmod {}: {e}", path.display()))?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 /// Entry returned by [`lookup_passwd`].
@@ -214,9 +257,13 @@ pub fn try_lock_file(
             .read(true)
             .write(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)?
     } else {
-        std::fs::File::open(path)?
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
     };
     // SAFETY: `file.as_raw_fd()` is a live open file descriptor owned by `file`.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -230,13 +277,110 @@ pub fn try_lock_file(
     }
 }
 
+/// Maximum size in bytes allowed for `config.yaml` and sibling config/state files (1 MiB).
+pub const MAX_CONFIG_BYTES: u64 = 1_048_576;
+
+/// Read a bounded regular file without following symlinks (`O_NOFOLLOW`) or
+/// blocking on FIFOs/devices (`O_NONBLOCK`). Returns `Ok(None)` when the file
+/// does not exist.
+pub fn read_bounded_regular_bytes(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to read symlink: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to read non-regular file: {}",
+            path.display()
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if !fd_meta.is_file() {
+        return Err(format!(
+            "refusing to read non-regular file: {}",
+            path.display()
+        ));
+    }
+    if fd_meta.len() > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    Ok(Some(buf))
+}
+
+/// Read a bounded UTF-8 regular file without following symlinks or blocking on FIFOs.
+pub fn read_bounded_regular_string(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<Option<String>, String> {
+    let Some(bytes) = read_bounded_regular_bytes(path, max_bytes)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
+}
+
+/// Open an existing directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+/// refusing symlinks and non-directories.
+#[cfg(unix)]
+pub fn open_dir_nofollow(dir: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing to use non-directory or symlink at {}",
+            dir.display()
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| format!("cannot open directory {}: {e}", dir.display()))
+}
+
 pub fn load_config(paths: &Paths) -> Result<Config, String> {
     let p = paths.config.join("config.yaml");
-    let cfg: Config = match std::fs::read_to_string(&p) {
-        Ok(s) if s.trim().is_empty() => Config::default(),
-        Ok(s) => serde_yaml::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-        Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
+    let cfg: Config = match read_bounded_regular_string(&p, MAX_CONFIG_BYTES)? {
+        None => Config::default(),
+        Some(s) if s.trim().is_empty() => Config::default(),
+        Some(s) => serde_yaml::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?,
     };
     cfg.petition_expires(now_ms())
         .map_err(|e| format!("{}: {e}", p.display()))?;
@@ -1249,6 +1393,127 @@ commands:
                 .worktree_root
                 .as_deref(),
             Some(wt_root.to_str().unwrap())
+        );
+    }
+
+    /// Diogenes R42 (`summonr-wave3-diogenes-0021`):
+    /// `load_config` must refuse FIFOs immediately (zero hang), refuse symlinks,
+    /// and reject oversized `config.yaml` files exceeding `MAX_CONFIG_BYTES`.
+    #[cfg(unix)]
+    #[test]
+    fn diogenes_r42_0021_load_config_refuses_fifo_symlink_and_oversized() {
+        let dir = crate::store::test_support::TempDir::new("summonr-cfg-fifo");
+        let paths = Paths {
+            config: dir.join("config"),
+            state: dir.join("state"),
+            runtime: dir.join("run"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let cfg_path = paths.config.join("config.yaml");
+
+        // 1. Named FIFO at config.yaml must fail immediately without blocking.
+        let cpath = std::ffi::CString::new(cfg_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let err = load_config(&paths).unwrap_err();
+        assert!(err.contains("non-regular"), "{err}");
+        std::fs::remove_file(&cfg_path).unwrap();
+
+        // 2. Symlink at config.yaml must be refused.
+        let target = dir.join("real.yaml");
+        std::fs::write(&target, "style: flag\n").unwrap();
+        std::os::unix::fs::symlink(&target, &cfg_path).unwrap();
+        let err = load_config(&paths).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        std::fs::remove_file(&cfg_path).unwrap();
+
+        // 3. Oversized config.yaml (> 1 MiB) must be rejected.
+        let big = format!("# {}\n", "a".repeat((MAX_CONFIG_BYTES as usize) + 64));
+        std::fs::write(&cfg_path, big).unwrap();
+        let err = load_config(&paths).unwrap_err();
+        assert!(err.contains("exceeds maximum allowed size"), "{err}");
+    }
+
+    #[test]
+    fn resolve_paths_ignores_empty_and_relative_xdg_vars() {
+        let home = std::ffi::OsString::from("/work/alice");
+        // Empty XDG_* values must fall back to absolute $HOME defaults, never relative ./summonr.
+        let empty = resolve_paths_from_env(
+            None,
+            Some(home.clone()),
+            Some("".into()),
+            Some("".into()),
+            Some("".into()),
+        )
+        .unwrap();
+        assert_eq!(empty.state, PathBuf::from("/work/alice/.local/state/summonr"));
+        assert_eq!(empty.config, PathBuf::from("/work/alice/.config/summonr"));
+        assert_eq!(
+            empty.runtime,
+            PathBuf::from("/work/alice/.local/state/summonr/run")
+        );
+
+        // Relative XDG_* values must also be ignored per XDG Base Directory Specification.
+        let relative = resolve_paths_from_env(
+            None,
+            Some(home.clone()),
+            Some("rel/state".into()),
+            Some("./rel/config".into()),
+            Some("rel/run".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            relative.state,
+            PathBuf::from("/work/alice/.local/state/summonr")
+        );
+        assert_eq!(
+            relative.config,
+            PathBuf::from("/work/alice/.config/summonr")
+        );
+        assert_eq!(
+            relative.runtime,
+            PathBuf::from("/work/alice/.local/state/summonr/run")
+        );
+
+        // Valid absolute XDG_* values are honored.
+        let valid = resolve_paths_from_env(
+            None,
+            Some(home),
+            Some("/var/lib/alice-state".into()),
+            Some("/etc/alice-config".into()),
+            Some("/run/user/1000".into()),
+        )
+        .unwrap();
+        assert_eq!(valid.state, PathBuf::from("/var/lib/alice-state/summonr"));
+        assert_eq!(valid.config, PathBuf::from("/etc/alice-config/summonr"));
+        assert_eq!(valid.runtime, PathBuf::from("/run/user/1000/summonr"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_helpers_and_lock_file_refuse_symlinks() {
+        let dir = crate::store::test_support::TempDir::new("summonr-priv-sym");
+        let real_dir = dir.join("real_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let dir_link = dir.join("dir_link");
+        std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+        let err = ensure_private_dir(&dir_link).unwrap_err();
+        assert!(err.contains("symlink"), "expected symlink error, got: {err}");
+
+        let real_file = dir.join("real_file");
+        std::fs::write(&real_file, "secret").unwrap();
+        let file_link = dir.join("file_link");
+        std::os::unix::fs::symlink(&real_file, &file_link).unwrap();
+        let err = tighten_private_file(&file_link).unwrap_err();
+        assert!(err.contains("symlink"), "expected symlink error, got: {err}");
+
+        assert!(
+            try_lock_file(&file_link, true).is_err(),
+            "try_lock_file(create=true) must refuse symlink via O_NOFOLLOW"
+        );
+        assert!(
+            try_lock_file(&file_link, false).is_err(),
+            "try_lock_file(create=false) must refuse symlink via O_NOFOLLOW"
         );
     }
 }

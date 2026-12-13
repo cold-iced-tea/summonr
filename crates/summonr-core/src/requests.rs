@@ -109,14 +109,10 @@ impl Validate for Invoke {
             return Err("model must not be empty".into());
         }
         if let Some(r) = &self.record {
-            if !std::path::Path::new(r).is_absolute() {
-                return Err("recording path must be absolute".into());
-            }
+            validate_cassette_path(r, "recording path")?;
         }
         if let Some(r) = &self.replay {
-            if !std::path::Path::new(r).is_absolute() {
-                return Err("replay path must be absolute".into());
-            }
+            validate_cassette_path(r, "replay path")?;
             if self.record.is_some() {
                 return Err("replaying cannot be combined with recording".into());
             }
@@ -170,6 +166,70 @@ pub struct Peer {
     pub peer: String,
 }
 pub const MAX_PROPOSAL_DEFINITION_BYTES: usize = 128 * 1024;
+/// Maximum total trials (`models * settings * cases`) allowed in one sweep request.
+pub const MAX_SWEEP_TRIALS: usize = 1024;
+
+fn validate_cassette_path(raw: &str, what: &str) -> Result<(), String> {
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return Err(format!("{what} must not be empty or contain control characters"));
+    }
+    let path = std::path::Path::new(raw);
+    if !path.is_absolute() {
+        return Err(format!("{what} must be absolute"));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{what} must not contain `..` traversal components"));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("{what} must not be a symlink"));
+        }
+    }
+    Ok(())
+}
+
+/// Counts serialized JSON bytes without allocating the output string, failing
+/// immediately once `limit` is exceeded.
+struct BoundedSizeWriter {
+    written: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedSizeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len());
+        if self.written > self.limit {
+            return Err(std::io::Error::other("size limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_object_or_string_size(value: &Value, max_bytes: usize, what: &str, kind_err: &str) -> Result<(), String> {
+    match value {
+        Value::String(s) => {
+            if s.len() > max_bytes {
+                return Err(format!("{what} must be at most {max_bytes} bytes"));
+            }
+            Ok(())
+        }
+        Value::Object(_) => {
+            let mut w = BoundedSizeWriter {
+                written: 0,
+                limit: max_bytes,
+            };
+            serde_json::to_writer(&mut w, value)
+                .map_err(|_| format!("{what} must be at most {max_bytes} bytes"))
+        }
+        _ => Err(kind_err.into()),
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -178,10 +238,12 @@ pub struct Compile {
 }
 impl Validate for Compile {
     fn validate(&self) -> Result<(), String> {
-        if !(self.definition.is_object() || self.definition.is_string()) {
-            return Err("definition must be a ritual object or YAML/JSON string".into());
-        }
-        Ok(())
+        check_object_or_string_size(
+            &self.definition,
+            MAX_PROPOSAL_DEFINITION_BYTES,
+            "definition",
+            "definition must be a ritual object or YAML/JSON string",
+        )
     }
 }
 #[derive(Deserialize)]
@@ -199,10 +261,12 @@ impl Validate for DrillInline {
         if self.version == Some(0) {
             return Err("version must be positive".into());
         }
-        if !(self.cases.is_object() || self.cases.is_string()) {
-            return Err("cases must be a drill object or YAML/JSON string".into());
-        }
-        Ok(())
+        check_object_or_string_size(
+            &self.cases,
+            MAX_PROPOSAL_DEFINITION_BYTES,
+            "cases",
+            "cases must be a drill object or YAML/JSON string",
+        )
     }
 }
 /// The most cases one draft drill may run.
@@ -223,15 +287,12 @@ impl Validate for DrillDraft {
                 "definition must be nonempty and at most {MAX_PROPOSAL_DEFINITION_BYTES} bytes"
             ));
         }
-        let cases_len = match &self.cases {
-            Value::String(s) => s.len(),
-            Value::Object(_) => self.cases.to_string().len(),
-            _ => return Err("cases must be a drill object or YAML/JSON string".into()),
-        };
-        if cases_len > MAX_PROPOSAL_DEFINITION_BYTES {
-            return Err(format!("cases must be at most {MAX_PROPOSAL_DEFINITION_BYTES} bytes"));
-        }
-        Ok(())
+        check_object_or_string_size(
+            &self.cases,
+            MAX_PROPOSAL_DEFINITION_BYTES,
+            "cases",
+            "cases must be a drill object or YAML/JSON string",
+        )
     }
 }
 #[derive(Deserialize)]
@@ -288,7 +349,14 @@ pub struct SessionImbue {
     pub settings: BTreeMap<String, String>,
     pub mana: Option<Mana>,
 }
-impl Validate for SessionImbue {}
+impl Validate for SessionImbue {
+    fn validate(&self) -> Result<(), String> {
+        if self.model.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("model must not be empty".into());
+        }
+        Ok(())
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionBid {
@@ -349,6 +417,21 @@ impl Validate for Sweep {
     fn validate(&self) -> Result<(), String> {
         if self.version == Some(0) {
             return Err("version must be positive".into());
+        }
+        if self.models.iter().any(|m| m.trim().is_empty()) {
+            return Err("model must not be empty".into());
+        }
+        let trials = self
+            .models
+            .len()
+            .max(1)
+            .checked_mul(self.settings.len().max(1))
+            .and_then(|n| n.checked_mul(self.cases.len().max(1)))
+            .unwrap_or(usize::MAX);
+        if trials > MAX_SWEEP_TRIALS {
+            return Err(format!(
+                "sweep matrix exceeds maximum of {MAX_SWEEP_TRIALS} trials"
+            ));
         }
         if let Some(c) = &self.max_cost {
             crate::util::parse_cost_microusd(c).map_err(|e| format!("max_cost: {e}"))?;
@@ -709,10 +792,12 @@ pub struct Assay {
 impl Validate for Assay {
     fn validate(&self) -> Result<(), String> {
         if self.version == Some(0) {
-            Err("version must be positive".into())
-        } else {
-            Ok(())
+            return Err("version must be positive".into());
         }
+        if self.model.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("model must not be empty".into());
+        }
+        Ok(())
     }
 }
 #[derive(Deserialize)]
@@ -933,5 +1018,92 @@ mod tests {
         let bad: Result<PetitionRequest, _> =
             serde_json::from_value(json!({"ritual": "tidy", "args": {}, "cwd": "/tmp"}));
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn bb_r17_0005_request_validation_hardening() {
+        // 1. Invoke rejects traversal, control bytes, and symlinks in record/replay paths.
+        let mut inv = Invoke {
+            target: "r".into(),
+            record: Some("/work/alice/../escape.json".into()),
+            ..Default::default()
+        };
+        assert!(inv.validate().unwrap_err().contains(".."));
+        inv.record = Some("/work/alice/bad\nname.json".into());
+        assert!(inv.validate().unwrap_err().contains("control"));
+
+        let dir = crate::store::test_support::TempDir::new("summonr-bb-r17-0005");
+        let real = dir.join("real.json");
+        let link = dir.join("link.json");
+        std::fs::write(&real, "{}").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            inv.record = Some(link.to_string_lossy().into_owned());
+            assert!(inv.validate().unwrap_err().contains("symlink"));
+            inv.record = None;
+            inv.replay = Some(link.to_string_lossy().into_owned());
+            assert!(inv.validate().unwrap_err().contains("symlink"));
+        }
+
+        // 2. Compile, DrillInline, and DrillDraft cap payload sizes.
+        let oversized_str = "a".repeat(MAX_PROPOSAL_DEFINITION_BYTES + 16);
+        let c = Compile {
+            definition: Value::String(oversized_str.clone()),
+        };
+        assert!(c.validate().is_err());
+        let di = DrillInline {
+            ritual: "r".into(),
+            version: None,
+            cases: json!({"blob": oversized_str}),
+            caller: None,
+        };
+        assert!(di.validate().is_err());
+        let dd = DrillDraft {
+            definition: "ritual: r".into(),
+            cases: json!({"blob": oversized_str}),
+        };
+        assert!(dd.validate().is_err());
+
+        // 3. Sweep caps matrix product and rejects blank models.
+        let sw_blank = Sweep {
+            ritual: "r".into(),
+            version: None,
+            models: vec!["   ".into()],
+            settings: vec![],
+            cases: vec![],
+            live: false,
+            max_cost: None,
+        };
+        assert!(sw_blank.validate().is_err());
+        let sw_huge = Sweep {
+            ritual: "r".into(),
+            version: None,
+            models: (0..20).map(|i| format!("m{i}")).collect(),
+            settings: (0..10).map(|_| BTreeMap::new()).collect(),
+            cases: (0..10).map(|_| SweepCase::default()).collect(),
+            live: false,
+            max_cost: None,
+        };
+        assert!(sw_huge.validate().unwrap_err().contains("trials"));
+
+        // 4. SessionImbue and Assay reject blank model names.
+        let imbue = SessionImbue {
+            session: "s1".into(),
+            model: Some("  ".into()),
+            settings: BTreeMap::new(),
+            mana: None,
+        };
+        assert!(imbue.validate().is_err());
+        let assay = Assay {
+            ritual: "r".into(),
+            version: None,
+            baseline: false,
+            model: Some("\t".into()),
+            against: None,
+            cwd: ".".into(),
+            live: false,
+        };
+        assert!(assay.validate().is_err());
     }
 }
