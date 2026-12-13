@@ -3559,7 +3559,11 @@ impl Run {
         });
         let next_prefix = format!("{}{each_site}[{i}]/", self.fence_prefix);
         let prev_prefix = std::mem::replace(&mut self.fence_prefix, next_prefix);
+        // What one item's conditions read is no premise of the next item:
+        // each starts from what the loop itself had.
+        let before = self.flow.deps.clone();
         let ran = self.run_steps(body, scope);
+        self.flow.deps = before;
         self.fence_prefix = prev_prefix;
         let frame = scope.frames.pop().unwrap();
         // A withheld read ends an item that abstained as abstained. Its

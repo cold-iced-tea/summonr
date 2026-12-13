@@ -1654,6 +1654,35 @@ fn a_loop_that_rewrites_what_it_read_does_not_make_a_later_write_stale() {
     assert_eq!(res["decided"][0]["status"], "applied", "{res}");
 }
 
+/// What one loop item's conditions read is no premise of the next item's
+/// write.
+#[test]
+fn one_items_condition_is_not_a_premise_of_the_next_items_write() {
+    let h = Home::new("");
+    let root = h.path("item-premise");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/a"), "old").unwrap();
+    std::fs::write(format!("{root}/b"), "data").unwrap();
+    h.inscribe_def(json!({"ritual":"item-premise","steps":[
+        {"id":"items","each":"x in [\"a\", \"b\"]","steps":[
+            {"if":"x == 'a'","then":[
+                {"id":"read_a","operation":"file.read_text","arguments":{"root":root,"path":"a"}},
+                {"assert":"steps.read_a.output.text == 'old'"},
+                {"id":"rewrite","operation":"file.write_text","arguments":{"root":root,"path":"a","text":"new"}}],
+             "else":[
+                {"id":"read_b","operation":"file.read_text","arguments":{"root":root,"path":"b"}},
+                {"id":"write","operation":"file.write_text","hold":true,
+                 "arguments":{"root":root,"path":"out","text":"${steps.read_b.output.text}"}}]}]}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"item-premise","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    let run = h.run(json!({"target":"item-premise"}));
+    assert_eq!(run["outcome"], "held", "{run}");
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "applied", "{res}");
+}
+
 #[test]
 fn a_child_that_rewrites_what_it_read_does_not_make_a_later_write_stale() {
     let h = Home::new("");
