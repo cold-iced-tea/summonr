@@ -148,7 +148,10 @@ impl RenderBudget {
         let (whole, spent) = self.roots.entry(root.to_vec()).or_insert_with(|| {
             // A root the ritual may not read whole (an abstained step, whose
             // status alone is readable) is not read to be measured either.
-            let whole = if root.len() == r.len() || env.withheld(root) {
+            // Measured the same way however the first reference is used:
+            // as text it costs less than as a value, and the order of a
+            // template's fields must not decide whether it renders.
+            let whole = if env.withheld(root) {
                 bytes
             } else {
                 env.lookup(root).map(|v| value_bytes(&v)).unwrap_or(0).max(bytes)
@@ -290,6 +293,18 @@ mod budget_tests {
             "c": {"output": {"text": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}}));
         let grown = json!("${stages.a.output.tag}${stages.b.output.tag}${stages.c.output.text}${stages.c.output.text}");
         assert!(render_value(&grown, &env).is_err());
+    }
+
+    /// The same references in either order render alike.
+    #[test]
+    fn the_order_of_fields_does_not_decide_the_outcome() {
+        let env = Tree(json!({"inputs": {"big": "x".repeat(TEMPLATE_REPEAT_BYTES)}}));
+        let mut budget = RenderBudget::new();
+        render_value_sharing(&json!("prefix ${inputs.big}"), &env, &mut budget).unwrap();
+        render_value_sharing(&json!("${inputs.big}"), &env, &mut budget).unwrap();
+        let mut budget = RenderBudget::new();
+        render_value_sharing(&json!("${inputs.big}"), &env, &mut budget).unwrap();
+        render_value_sharing(&json!("prefix ${inputs.big}"), &env, &mut budget).unwrap();
     }
 
     /// A root that may not be read whole is not read to be measured.
