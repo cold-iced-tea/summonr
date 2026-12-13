@@ -123,7 +123,10 @@ pub(crate) fn inscribe_command(op: &Op, client: &mut rpc::Client) -> i32 {
                         row("grants", &format!("authority changed; confirm with `{cmd}`"));
                     }
                     if let Some(why) = d["grants_confirm_error"].as_str() {
-                        row("grants", &format!("saved, but not confirmed: {why}"));
+                        row(
+                            "grants",
+                            &format!("saved; the confirmation did not complete ({why}). See what is in force with `summonr allow list {}`", s(d, "ritual")),
+                        );
                     }
                     effects(&d["effects"]);
                     print_warnings(&d["warnings"]);
