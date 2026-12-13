@@ -1180,6 +1180,24 @@ impl Run {
         Ok(())
     }
 
+    /// The most any enclosing pure loop has recorded so far.
+    fn pure_loops_held(&self) -> u64 {
+        self.pure_loops.iter().map(|l| l.bytes.load(Ordering::SeqCst)).max().unwrap_or(0)
+    }
+
+    /// `charge_pure_loops` for every enclosing pure loop but the innermost.
+    fn charge_pure_loops_outside(&self, bytes: u64) -> Result<(), Fail> {
+        let limit = self.core.cfg.data_bytes() as u64;
+        let outer = &self.pure_loops[..self.pure_loops.len().saturating_sub(1)];
+        for l in outer {
+            let total = l.bytes.fetch_add(bytes, Ordering::SeqCst).saturating_add(bytes);
+            if total > limit {
+                return Err(pure_loop_over(&l.site, limit));
+            }
+        }
+        Ok(())
+    }
+
     fn pure_loops_over(&self) -> Result<(), Fail> {
         let limit = self.core.cfg.data_bytes() as u64;
         match self.pure_loops.iter().find(|l| l.bytes.load(Ordering::SeqCst) > limit) {
@@ -3640,10 +3658,20 @@ impl Run {
         // not how much it keeps.
         let bounded_as_data = pure_body;
         if bounded_as_data {
+            // Items restored on revive are held as much as new ones are.
+            let restored: u64 = items
+                .iter()
+                .map(|i| serde_json::to_string(i).map_or(0, |t| t.len() as u64 + 1))
+                .sum();
             self.pure_loops.push(Arc::new(PureLoop {
                 site: spender_site(&loop_site),
-                bytes: AtomicU64::new(0),
+                bytes: AtomicU64::new(restored),
             }));
+            // And count against the loops this one is inside.
+            if let Err(f) = self.charge_pure_loops_outside(restored) {
+                self.pure_loops.pop();
+                return Err(f);
+            }
         }
         // In a loop that stops on failure an item runs only because the ones
         // before it got through. Once one of them got through on a partial
@@ -3710,20 +3738,27 @@ impl Run {
                 let slots: Mutex<Vec<ParallelSlot>> =
                     Mutex::new((0..rem_len).map(|_| None).collect());
                 let pre_stop: Mutex<Option<(usize, Fail)>> = Mutex::new(None);
-                // What the finished items of a pure loop hold before they
-                // are recorded and charged, so the workers stop when it
-                // passes the limit instead of producing every item first.
-                // Never more than the records will come to.
+                // A pure loop's items are produced in rounds. Roughly what
+                // the finished items of a round hold before they are
+                // recorded and charged; once it (with what the enclosing
+                // pure loops already hold) passes the data limit the
+                // workers take no more items, the round is recorded and
+                // charged in order, and only that exact charge can stop
+                // the loop. Otherwise every item would be produced, and
+                // held, before the first was charged.
                 let waiting = AtomicU64::new(0);
+                let full = AtomicBool::new(false);
                 let data_limit = self.core.cfg.data_bytes() as u64;
                 let keep = s.keep.as_deref();
+                let mut drained = 0usize;
+                loop {
                 std::thread::scope(|sc| {
                     for _ in 0..workers {
                         sc.spawn(|| {
                             let mut worker = self.fork_worker();
                             let _cancel = crate::cancel::enter(worker.cancel.clone());
                             loop {
-                                if aborted.load(Ordering::SeqCst) {
+                                if aborted.load(Ordering::SeqCst) || full.load(Ordering::SeqCst) {
                                     break;
                                 }
                                 let pos = next_idx.fetch_add(1, Ordering::SeqCst);
@@ -3734,13 +3769,6 @@ impl Run {
                                 if let Err(f) = worker
                                     .check_live()
                                     .and_then(|_| worker.pure_loops_over())
-                                    .and_then(|_| {
-                                        if waiting.load(Ordering::SeqCst) > data_limit {
-                                            Err(pure_loop_over(&spender_site(&loop_site), data_limit))
-                                        } else {
-                                            Ok(())
-                                        }
-                                    })
                                     .and_then(|_| worker.admit_loop_item(pure_body, &loop_site))
                                 {
                                     let mut ps = pre_stop.lock().unwrap();
@@ -3754,7 +3782,7 @@ impl Run {
                                 if items_behind_pf.load(Ordering::SeqCst) {
                                     wscope.frames.last_mut().unwrap().partial_failure_control = true;
                                 }
-                                let (label, frame, ran) = worker.run_each_item(
+                                let (label, mut frame, ran) = worker.run_each_item(
                                     &each_site,
                                     var,
                                     body,
@@ -3769,21 +3797,29 @@ impl Run {
                                     items_behind_pf.store(true, Ordering::SeqCst);
                                 }
                                 if bounded_as_data {
-                                    waiting.fetch_add(kept_output_bytes(&frame, keep), Ordering::SeqCst);
+                                    // Only what the record keeps waits to
+                                    // be recorded: the rest is let go now.
+                                    drop_unkept_outputs(&mut frame, keep);
+                                    let held = waiting
+                                        .fetch_add(kept_output_bytes(&frame, keep), Ordering::SeqCst)
+                                        .saturating_add(kept_output_bytes(&frame, keep));
+                                    if held.saturating_add(worker.pure_loops_held()) > data_limit {
+                                        full.store(true, Ordering::SeqCst);
+                                    }
                                 }
                                 slots.lock().unwrap()[pos] = Some((label, frame, ran));
                             }
                         });
                     }
                 });
-                let mut pre = pre_stop.into_inner().unwrap();
-                let mut results = slots.into_inner().unwrap();
-                for (pos, slot) in results.iter_mut().enumerate() {
+                let claimed = next_idx.load(Ordering::SeqCst).min(rem_len);
+                let mut pre = pre_stop.lock().unwrap();
+                for pos in drained..claimed {
                     if pre.as_ref().is_some_and(|(pi, _)| pos == *pi) {
                         stop = pre.take().map(|(_, f)| f);
                         break;
                     }
-                    let Some((label, frame, ran)) = slot.take() else {
+                    let Some((label, frame, ran)) = slots.lock().unwrap()[pos].take() else {
                         continue;
                     };
                     if !frame.model_tainted_steps.is_empty() || self.model_work_count() != work_before {
@@ -3812,10 +3848,18 @@ impl Run {
                         break;
                     }
                 }
-                if stop.is_none() {
-                    if let Some((_, f)) = pre {
-                        stop = Some(f);
+                drained = claimed;
+                if stop.is_some() || pre.is_some() || aborted.load(Ordering::SeqCst) || drained >= rem_len {
+                    if stop.is_none() {
+                        if let Some((_, f)) = pre.take() {
+                            stop = Some(f);
+                        }
                     }
+                    break;
+                }
+                drop(pre);
+                waiting.store(0, Ordering::SeqCst);
+                full.store(false, Ordering::SeqCst);
                 }
             }
         }
@@ -3891,16 +3935,30 @@ impl Run {
     }
 }
 
-/// The encoded size of what an item's record will keep of `frame`: the
-/// outputs `record_batch_item` copies, and so never more than the record.
+/// Whether an item's record keeps the output of step `id`, as
+/// `record_batch_item` decides it.
+fn record_keeps(id: &str, v: &StepRecord, keep: Option<&[String]>) -> bool {
+    v.kind.produces_result() && keep.is_none_or(|ks| ks.iter().any(|x| x == id))
+}
+
+/// Roughly the encoded size of an item's record: the outputs it keeps and
+/// a little for the record around them.
 fn kept_output_bytes(frame: &Frame, keep: Option<&[String]>) -> u64 {
     frame
         .steps
         .iter()
-        .filter(|(_, v)| v.kind.produces_result())
-        .filter(|(k, _)| keep.is_none_or(|ks| ks.iter().any(|x| x == *k)))
+        .filter(|(k, v)| record_keeps(k, v, keep))
         .map(|(_, v)| serde_json::to_string(&v.output).map_or(0, |t| t.len() as u64))
-        .sum()
+        .fold(128, u64::saturating_add)
+}
+
+/// Let go of the outputs an item's record will not keep.
+fn drop_unkept_outputs(frame: &mut Frame, keep: Option<&[String]>) {
+    for (k, v) in frame.steps.iter_mut() {
+        if !record_keeps(k, v, keep) {
+            v.output = Value::Null;
+        }
+    }
 }
 
 fn pure_loop_over(site: &str, limit: u64) -> Fail {

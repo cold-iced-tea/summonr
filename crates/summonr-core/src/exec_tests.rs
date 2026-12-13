@@ -2268,7 +2268,7 @@ return:
         let list: Vec<u64> = (0..10_000).collect();
         let each = |var: &str| format!("{var} in {}", serde_json::to_string(&list).unwrap());
         let def = definition(json!({
-            "ritual": "pure-timed", "mana": {"requests": 0, "time": "200ms"},
+            "ritual": "pure-timed", "mana": {"requests": 0, "time": "5ms"},
             "steps": [{"id": "outer", "each": each("x"), "keep": [], "steps": [
                 {"id": "inner", "each": each("y"), "keep": [], "steps": [
                     {"id": "add", "operation": "data.arithmetic", "arguments": {"left": "${x}", "right": "${y}", "operator": "add"}}]}]}],

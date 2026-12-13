@@ -241,6 +241,35 @@ fn a_parallel_pure_loop_stops_before_it_has_produced_every_item() {
 }
 
 #[test]
+fn a_parallel_pure_loop_under_the_limit_finishes_across_rounds() {
+    // Each item makes 600 KiB and keeps none of it, so the records stay
+    // small and the loop is within the limit; the outer loop's second item
+    // starts with the first's records already counted. Every item runs.
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "rounds",
+            "reagents": {"data": {"select": ["range", "value"]}},
+            "inputs": {"text": {"type": "string"}},
+            "mana": {"requests": 0, "time": "120s"},
+            "steps": [
+                {"id": "nums", "operation": "data.range", "arguments": {"start": 0, "end": 40}},
+                {"id": "outer", "each": "m in [0, 1]", "steps": [
+                    {"id": "copies", "each": "n in steps.nums.output", "parallel": 4, "keep": [], "steps": [
+                        {"id": "copy", "operation": "data.value", "arguments": {"value": "${inputs.text}"}}
+                    ]}
+                ]}
+            ],
+            "return": {"n": "${steps.outer.counts.returned}"}
+        }),
+        false,
+    );
+    let run = h.run(json!({"target": "rounds", "args": {"text": "x".repeat(600 * 1024)}}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    assert_eq!(run["result"]["n"], 2, "{run}");
+}
+
+#[test]
 fn a_priced_pure_operation_draws_nothing() {
     let h = Home::new("costs:\n  data.arithmetic: \"$1\"\n");
     h.inscribe_def(
