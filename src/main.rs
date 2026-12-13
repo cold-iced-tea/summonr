@@ -305,6 +305,18 @@ pub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOn
                         eprintln!("    {}", c.as_str().unwrap_or(""));
                     }
                 }
+                // What was saved before the failure stays saved, and so
+                // does anything those saves had to warn about.
+                for saved in e.data["inscribed"].as_array().into_iter().flatten() {
+                    for w in saved["warnings"].as_array().into_iter().flatten() {
+                        eprintln!(
+                            "  {} {} (saved): {}",
+                            paint(Ink::Gold, "!"),
+                            s(saved, "ritual"),
+                            w.as_str().unwrap_or("")
+                        );
+                    }
+                }
             }
             e.exit
         }
