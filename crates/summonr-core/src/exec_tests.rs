@@ -2264,7 +2264,8 @@ return:
 
     #[test]
     fn pure_loops_stop_at_the_time_limit() {
-        let f = Fixture::new();
+        // A data limit far enough away that time is what ends it.
+        let f = Fixture::with_config("limits:\n  data_bytes: 16777216\n");
         let list: Vec<u64> = (0..10_000).collect();
         let each = |var: &str| format!("{var} in {}", serde_json::to_string(&list).unwrap());
         let def = definition(json!({

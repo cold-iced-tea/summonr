@@ -195,20 +195,109 @@ fn nested_pure_loops_are_stopped_by_the_data_limit() {
     let started = std::time::Instant::now();
     let run = h.run(json!({"target": "nested"}));
     assert_eq!(run["outcome"], "invalid", "{run}");
-    assert!(error(&run).contains("passed 1048576 bytes (limits.data_bytes); set mana.time"), "{run}");
+    assert!(error(&run).contains("passed 1048576 bytes (limits.data_bytes); raise limits.data_bytes"), "{run}");
     assert!(started.elapsed() < std::time::Duration::from_secs(120));
     assert_eq!(spent(&h, &run), (Some(0), 0));
 }
 
 #[test]
-fn nested_pure_loops_are_stopped_by_time() {
-    // With a time ceiling, time alone bounds pure loops; the data limit on
-    // their results does not apply.
+fn a_time_ceiling_does_not_lift_the_data_limit_on_pure_loops() {
+    // Time bounds how long a pure loop works, not how much it keeps.
     let h = Home::new("");
-    nested_pure_loops(&h, Some("1s"));
+    nested_pure_loops(&h, Some("120s"));
     let run = h.run(json!({"target": "nested"}));
-    assert_eq!(run["outcome"], "exhausted", "{run}");
-    assert!(error(&run).contains("time limit reached"), "{run}");
+    assert_eq!(run["outcome"], "invalid", "{run}");
+    assert!(error(&run).contains("passed 1048576 bytes (limits.data_bytes)"), "{run}");
+}
+
+#[test]
+fn a_parallel_pure_loop_stops_before_it_has_produced_every_item() {
+    // Each item keeps about 100 KiB; ten thousand of them would be a
+    // gigabyte if every item were produced before the first was charged.
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "wide",
+            "reagents": {"data": {"select": ["range", "value"]}},
+            "inputs": {"text": {"type": "string"}},
+            "mana": {"requests": 0, "time": "120s"},
+            "steps": [
+                {"id": "nums", "operation": "data.range", "arguments": {"start": 0, "end": 10000}},
+                {"id": "copies", "each": "n in steps.nums.output", "parallel": 4, "steps": [
+                    {"id": "copy", "operation": "data.value", "arguments": {"value": "${inputs.text}"}}
+                ]}
+            ],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let started = std::time::Instant::now();
+    let run = h.run(json!({"target": "wide", "args": {"text": "x".repeat(100 * 1024)}}));
+    assert_eq!(run["outcome"], "invalid", "{run}");
+    assert!(error(&run).contains("passed 1048576 bytes (limits.data_bytes)"), "{run}");
+    // A dozen items pass the limit; four workers may each finish one more.
+    assert!(run["done"].as_u64().unwrap_or(0) < 100, "{run}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}
+
+#[test]
+fn a_parallel_pure_loop_under_the_limit_finishes_across_rounds() {
+    // Each item makes 20 KiB and keeps none of it. The workers' rough
+    // count passes the 64 KiB limit before every item is done, so the loop
+    // pauses and is recorded more than once; the records themselves stay
+    // within the limit, and every item runs exactly once, in order.
+    let h = Home::new("limits:\n  data_bytes: 65536\n");
+    h.inscribe_def(
+        json!({
+            "ritual": "rounds",
+            "reagents": {"data": {"select": ["range", "value"]}},
+            "inputs": {"text": {"type": "string"}},
+            "mana": {"requests": 0, "time": "120s"},
+            "steps": [
+                {"id": "nums", "operation": "data.range", "arguments": {"start": 0, "end": 500}},
+                {"id": "copies", "each": "n in steps.nums.output", "parallel": 4, "keep": [], "steps": [
+                    {"id": "copy", "operation": "data.value", "arguments": {"value": "${inputs.text}"}}
+                ]}
+            ],
+            "return": {"n": "${steps.copies.counts.returned}", "labels": "${steps.copies.output}"}
+        }),
+        false,
+    );
+    let run = h.run(json!({"target": "rounds", "args": {"text": "x".repeat(20 * 1024)}}));
+    assert_eq!(run["outcome"], "returned", "{}", error(&run));
+    assert_eq!(run["result"]["n"], 500, "{}", error(&run));
+    let labels: Vec<String> = run["result"]["labels"].as_array().unwrap().iter().map(|i| i["item"].as_str().unwrap().to_string()).collect();
+    let expected: Vec<String> = (0..500).map(|i| i.to_string()).collect();
+    assert_eq!(labels, expected, "every item once, in order");
+}
+
+/// A failed item's error waits to be recorded as much as an output does,
+/// and is recorded whole: a loop of large failures passes the limit after
+/// a few items, not after all of them have run.
+#[test]
+fn a_parallel_pure_loop_of_large_failures_stops_early() {
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "loud",
+            "reagents": {"data": {"select": ["range", "choose"]}},
+            "inputs": {"text": {"type": "string"}},
+            "mana": {"requests": 0, "time": "120s"},
+            "steps": [
+                {"id": "nums", "operation": "data.range", "arguments": {"start": 0, "end": 10000}},
+                {"id": "fails", "each": "n in steps.nums.output", "parallel": 4, "on_failure": "continue", "steps": [
+                    {"id": "no", "operation": "data.choose", "arguments": {"from": {}, "key": "${inputs.text}"}}
+                ]}
+            ],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let started = std::time::Instant::now();
+    let run = h.run(json!({"target": "loud", "args": {"text": "x".repeat(200 * 1024)}}));
+    assert_eq!(run["outcome"], "invalid", "{}", error(&run).chars().take(300).collect::<String>());
+    assert!(error(&run).contains("(limits.data_bytes)"), "{}", error(&run).chars().take(300).collect::<String>());
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
 }
 
 #[test]

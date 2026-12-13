@@ -165,7 +165,7 @@ pub(crate) use crate::ritual::validate_distinct_by;
 struct ItemEnv(Value);
 impl Env for ItemEnv {
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
-        ritual::descend(self.0.clone(), path, path)
+        ritual::descend(&self.0, path, path)
     }
 }
 

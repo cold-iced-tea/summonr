@@ -870,7 +870,7 @@ fn path_parts(path: &str) -> Result<Value, String> {
 struct ItemEnv(Value, usize);
 impl Env for ItemEnv {
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
-        ritual::descend(self.0.clone(), path, path)
+        ritual::descend(&self.0, path, path)
     }
     fn render_allowance(&self) -> usize {
         self.1

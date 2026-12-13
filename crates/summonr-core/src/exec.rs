@@ -544,7 +544,7 @@ impl Env for Scope {
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
         let shown = || path.join(".");
         match path[0].as_str() {
-            "inputs" => ritual::descend(self.inputs.clone(), &path[1..], path),
+            "inputs" => ritual::descend(&self.inputs, &path[1..], path),
             "steps" => {
                 let id = path
                     .get(1)
@@ -563,7 +563,7 @@ impl Env for Scope {
                         if v.kind == StepKind::Each
                             && path.get(2).map(String::as_str) == Some("values")
                         {
-                            let unwrapped: Vec<Value> = v
+                            let returned: Vec<&Value> = v
                                 .output
                                 .as_array()
                                 .into_iter()
@@ -571,17 +571,41 @@ impl Env for Scope {
                                 .filter(|item| {
                                     item.get("status").and_then(Value::as_str) == Some("returned")
                                 })
-                                .map(|item| {
-                                    item.get("outputs").cloned().unwrap_or(Value::Null)
-                                })
+                                .map(|item| item.get("outputs").unwrap_or(&Value::Null))
                                 .collect();
-                            return ritual::descend(Value::Array(unwrapped), &path[3..], path);
+                            // One item's part is taken from that item; only
+                            // the list asked for whole is copied whole.
+                            let Some(seg) = path.get(3) else {
+                                return Ok(Value::Array(returned.into_iter().cloned().collect()));
+                            };
+                            let i: usize = seg
+                                .parse()
+                                .map_err(|_| format!("`{}`: `{seg}` is not a list index", shown()))?;
+                            let item = returned
+                                .get(i)
+                                .ok_or_else(|| format!("`{}`: index {i} is out of range", shown()))?;
+                            return ritual::descend(item, &path[4..], path);
                         }
-                        ritual::descend(
-                            serde_json::to_value(v).expect("step record serializes"),
-                            &path[2..],
-                            path,
-                        )
+                        // The output is read where it is; the record's other
+                        // fields are small, and are read without it.
+                        match path.get(2).map(String::as_str) {
+                            Some("output") => ritual::descend(&v.output, &path[3..], path),
+                            None => Ok(serde_json::to_value(v).expect("step record serializes")),
+                            Some(_) => {
+                                let rest = StepRecord {
+                                    status: v.status,
+                                    kind: v.kind,
+                                    output: Value::Null,
+                                    counts: v.counts.clone(),
+                                    direct: v.direct,
+                                };
+                                ritual::descend(
+                                    &serde_json::to_value(&rest).expect("step record serializes"),
+                                    &path[2..],
+                                    path,
+                                )
+                            }
+                        }
                     }
                     None => Err(format!(
                         "`{}`: step `{id}` has not produced a value",
@@ -590,7 +614,7 @@ impl Env for Scope {
                 }
             }
             var => match self.frames.iter().rev().find_map(|f| f.vars.get(var)) {
-                Some(v) => ritual::descend(v.clone(), &path[1..], path),
+                Some(v) => ritual::descend(v, &path[1..], path),
                 None => Err(format!("`{}` is not a known reference", shown())),
             },
         }
@@ -699,8 +723,8 @@ pub struct Run {
     /// Set during `finish_main` when this run's returned result depended on a
     /// model step (directly or via tainted inputs/control flow).
     pub output_model_tainted: bool,
-    /// The loops with a pure body this work runs inside, innermost last,
-    /// when the run has no time ceiling. Their iterations spend no items, so
+    /// The loops with a pure body this work runs inside, innermost last.
+    /// Their iterations spend no items, so
     /// what they record is bounded as data: see `Run::charge_pure_loops`.
     pub pure_loops: Vec<Arc<PureLoop>>,
     /// A step in this run's body abstained, whatever the run's outcome.
@@ -1172,6 +1196,11 @@ impl Run {
             }
         }
         Ok(())
+    }
+
+    /// The most any enclosing pure loop has recorded so far.
+    fn pure_loops_held(&self) -> u64 {
+        self.pure_loops.iter().map(|l| l.bytes.load(Ordering::SeqCst)).max().unwrap_or(0)
     }
 
     fn pure_loops_over(&self) -> Result<(), Fail> {
@@ -3337,7 +3366,7 @@ impl Run {
         meters.extend(self.meters.iter().cloned());
         // The child's own requirements, rendered with its inputs, so a root
         // it takes as an input narrows to the directory it was given.
-        let child_requires = crate::core::Core::render_requires(&def.requires, &inputs).map_err(|e| Fail::Invalid(e.message))?;
+        let child_requires = crate::core::Core::render_requires(&def.requires, &inputs, self.core.cfg.data_bytes()).map_err(|e| Fail::Invalid(e.message))?;
         let child_grants = ritual::narrow_grants(&self.grants, &child_requires);
         let mut child_input_tainted = HashSet::new();
         for (k, raw_v) in &s.arguments {
@@ -3697,15 +3726,25 @@ impl Run {
         // that is not pure; a pure body is bounded by time and data instead.
         let loop_site = self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:each"));
         let pure_body = self.steps_pure(body, 0);
-        // A pure loop is bounded by the ritual's own `mana.time`; with only
-        // the owner's `limits.run_time`, what it records is bounded as data too.
-        let bounded_as_data = pure_body
-            && self.meters.iter().all(|m| m.deadline.is_none() || m.deadline_is_default);
+        // A pure loop spends no items, so what it records is bounded as
+        // data, whatever time the run has: time bounds how long it works,
+        // not how much it keeps.
+        let bounded_as_data = pure_body;
         if bounded_as_data {
+            // Items restored on revive are held as much as new ones are.
+            let restored: u64 = items
+                .iter()
+                .map(|i| serde_json::to_string(i).map_or(0, |t| t.len() as u64 + 1))
+                .sum();
             self.pure_loops.push(Arc::new(PureLoop {
                 site: spender_site(&loop_site),
                 bytes: AtomicU64::new(0),
             }));
+            // Against this loop and the loops it is inside, at once.
+            if let Err(f) = self.charge_pure_loops(restored) {
+                self.pure_loops.pop();
+                return Err(f);
+            }
         }
         // In a loop that stops on failure an item runs only because the ones
         // before it got through. Once one of them got through on a partial
@@ -3772,13 +3811,27 @@ impl Run {
                 let slots: Mutex<Vec<ParallelSlot>> =
                     Mutex::new((0..rem_len).map(|_| None).collect());
                 let pre_stop: Mutex<Option<(usize, Fail)>> = Mutex::new(None);
+                // A pure loop's items are produced in rounds. Roughly what
+                // the finished items of a round hold before they are
+                // recorded and charged; once it (with what the enclosing
+                // pure loops already hold) passes the data limit the
+                // workers take no more items, the round is recorded and
+                // charged in order, and only that exact charge can stop
+                // the loop. Otherwise every item would be produced, and
+                // held, before the first was charged.
+                let waiting = AtomicU64::new(0);
+                let full = AtomicBool::new(false);
+                let data_limit = self.core.cfg.data_bytes() as u64;
+                let keep = s.keep.as_deref();
+                let mut drained = 0usize;
+                loop {
                 std::thread::scope(|sc| {
                     for _ in 0..workers {
                         sc.spawn(|| {
                             let mut worker = self.fork_worker();
                             let _cancel = crate::cancel::enter(worker.cancel.clone());
                             loop {
-                                if aborted.load(Ordering::SeqCst) {
+                                if aborted.load(Ordering::SeqCst) || full.load(Ordering::SeqCst) {
                                     break;
                                 }
                                 let pos = next_idx.fetch_add(1, Ordering::SeqCst);
@@ -3802,7 +3855,7 @@ impl Run {
                                 if items_behind_pf.load(Ordering::SeqCst) {
                                     wscope.frames.last_mut().unwrap().partial_failure_control = true;
                                 }
-                                let (label, frame, ran) = worker.run_each_item(
+                                let (label, mut frame, ran) = worker.run_each_item(
                                     &each_site,
                                     var,
                                     body,
@@ -3816,20 +3869,29 @@ impl Run {
                                 if !keep_going && frame.partial_failure_sticky {
                                     items_behind_pf.store(true, Ordering::SeqCst);
                                 }
+                                if bounded_as_data {
+                                    // Only what the record keeps waits to
+                                    // be recorded: the rest is let go now.
+                                    drop_unkept_outputs(&mut frame, keep);
+                                    let bytes = waiting_item_bytes(&label, &frame, &ran, keep);
+                                    let held = waiting.fetch_add(bytes, Ordering::SeqCst).saturating_add(bytes);
+                                    if held.saturating_add(worker.pure_loops_held()) > data_limit {
+                                        full.store(true, Ordering::SeqCst);
+                                    }
+                                }
                                 slots.lock().unwrap()[pos] = Some((label, frame, ran));
                             }
                         });
                     }
                 });
-
-                let mut pre = pre_stop.into_inner().unwrap();
-                let mut results = slots.into_inner().unwrap();
-                for (pos, slot) in results.iter_mut().enumerate() {
+                let claimed = next_idx.load(Ordering::SeqCst).min(rem_len);
+                let mut pre = pre_stop.lock().unwrap();
+                for pos in drained..claimed {
                     if pre.as_ref().is_some_and(|(pi, _)| pos == *pi) {
                         stop = pre.take().map(|(_, f)| f);
                         break;
                     }
-                    let Some((label, frame, ran)) = slot.take() else {
+                    let Some((label, frame, ran)) = slots.lock().unwrap()[pos].take() else {
                         continue;
                     };
                     if !frame.model_tainted_steps.is_empty() || self.model_work_count() != work_before {
@@ -3858,10 +3920,18 @@ impl Run {
                         break;
                     }
                 }
-                if stop.is_none() {
-                    if let Some((_, f)) = pre {
-                        stop = Some(f);
+                drained = claimed;
+                if stop.is_some() || pre.is_some() || aborted.load(Ordering::SeqCst) || drained >= rem_len {
+                    if stop.is_none() {
+                        if let Some((_, f)) = pre.take() {
+                            stop = Some(f);
+                        }
                     }
+                    break;
+                }
+                drop(pre);
+                waiting.store(0, Ordering::SeqCst);
+                full.store(false, Ordering::SeqCst);
                 }
             }
         }
@@ -3937,9 +4007,42 @@ impl Run {
     }
 }
 
+/// Whether an item's record keeps the output of step `id`, as
+/// `record_batch_item` decides it.
+fn record_keeps(id: &str, v: &StepRecord, keep: Option<&[String]>) -> bool {
+    v.kind.produces_result() && keep.is_none_or(|ks| ks.iter().any(|x| x == id))
+}
+
+/// Roughly what a finished item holds while it waits to be recorded, and
+/// what its record will come to: its label, its error if it failed, the
+/// names of its steps, the outputs the record keeps, and a little for the
+/// record around them.
+fn waiting_item_bytes(label: &str, frame: &Frame, ran: &Result<(), Fail>, keep: Option<&[String]>) -> u64 {
+    let error = ran.as_ref().err().map_or(0, |f| f.message().len());
+    let steps: usize = frame.steps.keys().map(|k| k.len() + 16).sum();
+    let kept: u64 = frame
+        .steps
+        .iter()
+        .filter(|(k, v)| record_keeps(k, v, keep))
+        .map(|(_, v)| serde_json::to_string(&v.output).map_or(0, |t| t.len() as u64))
+        .sum();
+    kept.saturating_add((128 + label.len() + error + steps) as u64)
+}
+
+/// Let go of what an item's record will not keep.
+fn drop_unkept_outputs(frame: &mut Frame, keep: Option<&[String]>) {
+    // The item's own variable is not read again once it has run.
+    frame.vars.clear();
+    for (k, v) in frame.steps.iter_mut() {
+        if !record_keeps(k, v, keep) {
+            v.output = Value::Null;
+        }
+    }
+}
+
 fn pure_loop_over(site: &str, limit: u64) -> Fail {
     Fail::Invalid(format!(
-        "each {site}: a loop with a pure body spends no items, so with no mana.time its results are bounded by the data limit, and they passed {limit} bytes (limits.data_bytes); set mana.time to bound it by time instead, raise limits.data_bytes in config.yaml, or narrow the list first"
+        "each {site}: a loop with a pure body spends no items, so its results are bounded by the data limit, and they passed {limit} bytes (limits.data_bytes); raise limits.data_bytes in config.yaml, keep less of each item (`keep:`), or narrow the list first"
     ))
 }
 
@@ -3985,7 +4088,7 @@ struct AbstainEnv<'a> {
 impl Env for AbstainEnv<'_> {
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
         if path[0] == "output" {
-            ritual::descend(self.output.clone(), &path[1..], path)
+            ritual::descend(self.output, &path[1..], path)
         } else {
             self.inner.lookup(path)
         }

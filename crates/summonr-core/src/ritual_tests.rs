@@ -52,7 +52,7 @@ mod core_tests {
                     }
                 }
             }
-            descend(self.0.clone(), path, path)
+            descend(&self.0, path, path)
         }
     }
 
@@ -840,13 +840,13 @@ steps:
     fn descend_into_null_is_error() {
         let v = json!({"inputs": {"o": null}});
         let path: Vec<String> = ["inputs", "o", "score"].iter().map(std::string::ToString::to_string).collect();
-        let err = descend(v.clone(), &path, &path).unwrap_err();
+        let err = descend(&v, &path, &path).unwrap_err();
         assert!(err.contains("inputs.o.score"), "{err}");
         assert!(err.contains("null"), "{err}");
 
         // Leaf null itself is still allowed.
         let leaf: Vec<String> = ["inputs", "o"].iter().map(std::string::ToString::to_string).collect();
-        assert_eq!(descend(v, &leaf, &leaf).unwrap(), Value::Null);
+        assert_eq!(descend(&v, &leaf, &leaf).unwrap(), Value::Null);
     }
 
     #[test]
@@ -2286,7 +2286,7 @@ return:
         struct MapEnv(Value);
         impl Env for MapEnv {
             fn lookup(&self, path: &[String]) -> Result<Value, String> {
-                descend(self.0.clone(), path, path)
+                descend(&self.0, path, path)
             }
         }
         let env = MapEnv(json!({"inputs": {"n": 7}}));
@@ -4020,7 +4020,7 @@ return:
         struct ValueEnv(serde_json::Value);
         impl crate::ritual::Env for ValueEnv {
             fn lookup(&self, path: &[String]) -> Result<serde_json::Value, String> {
-                crate::ritual::descend(self.0.clone(), path, path)
+                crate::ritual::descend(&self.0, path, path)
             }
         }
         let scope = ValueEnv(json!({"steps": {"a": {"output": "hi"}}}));
