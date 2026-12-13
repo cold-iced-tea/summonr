@@ -1185,19 +1185,6 @@ impl Run {
         self.pure_loops.iter().map(|l| l.bytes.load(Ordering::SeqCst)).max().unwrap_or(0)
     }
 
-    /// `charge_pure_loops` for every enclosing pure loop but the innermost.
-    fn charge_pure_loops_outside(&self, bytes: u64) -> Result<(), Fail> {
-        let limit = self.core.cfg.data_bytes() as u64;
-        let outer = &self.pure_loops[..self.pure_loops.len().saturating_sub(1)];
-        for l in outer {
-            let total = l.bytes.fetch_add(bytes, Ordering::SeqCst).saturating_add(bytes);
-            if total > limit {
-                return Err(pure_loop_over(&l.site, limit));
-            }
-        }
-        Ok(())
-    }
-
     fn pure_loops_over(&self) -> Result<(), Fail> {
         let limit = self.core.cfg.data_bytes() as u64;
         match self.pure_loops.iter().find(|l| l.bytes.load(Ordering::SeqCst) > limit) {
@@ -3665,10 +3652,10 @@ impl Run {
                 .sum();
             self.pure_loops.push(Arc::new(PureLoop {
                 site: spender_site(&loop_site),
-                bytes: AtomicU64::new(restored),
+                bytes: AtomicU64::new(0),
             }));
-            // And count against the loops this one is inside.
-            if let Err(f) = self.charge_pure_loops_outside(restored) {
+            // Against this loop and the loops it is inside, at once.
+            if let Err(f) = self.charge_pure_loops(restored) {
                 self.pure_loops.pop();
                 return Err(f);
             }
@@ -3800,9 +3787,8 @@ impl Run {
                                     // Only what the record keeps waits to
                                     // be recorded: the rest is let go now.
                                     drop_unkept_outputs(&mut frame, keep);
-                                    let held = waiting
-                                        .fetch_add(kept_output_bytes(&frame, keep), Ordering::SeqCst)
-                                        .saturating_add(kept_output_bytes(&frame, keep));
+                                    let bytes = waiting_item_bytes(&label, &frame, &ran, keep);
+                                    let held = waiting.fetch_add(bytes, Ordering::SeqCst).saturating_add(bytes);
                                     if held.saturating_add(worker.pure_loops_held()) > data_limit {
                                         full.store(true, Ordering::SeqCst);
                                     }
@@ -3941,15 +3927,20 @@ fn record_keeps(id: &str, v: &StepRecord, keep: Option<&[String]>) -> bool {
     v.kind.produces_result() && keep.is_none_or(|ks| ks.iter().any(|x| x == id))
 }
 
-/// Roughly the encoded size of an item's record: the outputs it keeps and
-/// a little for the record around them.
-fn kept_output_bytes(frame: &Frame, keep: Option<&[String]>) -> u64 {
-    frame
+/// Roughly what a finished item holds while it waits to be recorded, and
+/// what its record will come to: its label, its error if it failed, the
+/// names of its steps, the outputs the record keeps, and a little for the
+/// record around them.
+fn waiting_item_bytes(label: &str, frame: &Frame, ran: &Result<(), Fail>, keep: Option<&[String]>) -> u64 {
+    let error = ran.as_ref().err().map_or(0, |f| f.message().len());
+    let steps: usize = frame.steps.keys().map(|k| k.len() + 16).sum();
+    let kept: u64 = frame
         .steps
         .iter()
         .filter(|(k, v)| record_keeps(k, v, keep))
         .map(|(_, v)| serde_json::to_string(&v.output).map_or(0, |t| t.len() as u64))
-        .fold(128, u64::saturating_add)
+        .sum();
+    kept.saturating_add((128 + label.len() + error + steps) as u64)
 }
 
 /// Let go of the outputs an item's record will not keep.

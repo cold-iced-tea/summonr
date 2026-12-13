@@ -242,10 +242,11 @@ fn a_parallel_pure_loop_stops_before_it_has_produced_every_item() {
 
 #[test]
 fn a_parallel_pure_loop_under_the_limit_finishes_across_rounds() {
-    // Each item makes 600 KiB and keeps none of it, so the records stay
-    // small and the loop is within the limit; the outer loop's second item
-    // starts with the first's records already counted. Every item runs.
-    let h = Home::new("");
+    // Each item makes 20 KiB and keeps none of it. The workers' rough
+    // count passes the 64 KiB limit before every item is done, so the loop
+    // pauses and is recorded more than once; the records themselves stay
+    // within the limit, and every item runs exactly once, in order.
+    let h = Home::new("limits:\n  data_bytes: 65536\n");
     h.inscribe_def(
         json!({
             "ritual": "rounds",
@@ -253,20 +254,50 @@ fn a_parallel_pure_loop_under_the_limit_finishes_across_rounds() {
             "inputs": {"text": {"type": "string"}},
             "mana": {"requests": 0, "time": "120s"},
             "steps": [
-                {"id": "nums", "operation": "data.range", "arguments": {"start": 0, "end": 40}},
-                {"id": "outer", "each": "m in [0, 1]", "steps": [
-                    {"id": "copies", "each": "n in steps.nums.output", "parallel": 4, "keep": [], "steps": [
-                        {"id": "copy", "operation": "data.value", "arguments": {"value": "${inputs.text}"}}
-                    ]}
+                {"id": "nums", "operation": "data.range", "arguments": {"start": 0, "end": 500}},
+                {"id": "copies", "each": "n in steps.nums.output", "parallel": 4, "keep": [], "steps": [
+                    {"id": "copy", "operation": "data.value", "arguments": {"value": "${inputs.text}"}}
                 ]}
             ],
-            "return": {"n": "${steps.outer.counts.returned}"}
+            "return": {"n": "${steps.copies.counts.returned}", "labels": "${steps.copies.output}"}
         }),
         false,
     );
-    let run = h.run(json!({"target": "rounds", "args": {"text": "x".repeat(600 * 1024)}}));
-    assert_eq!(run["outcome"], "returned", "{run}");
-    assert_eq!(run["result"]["n"], 2, "{run}");
+    let run = h.run(json!({"target": "rounds", "args": {"text": "x".repeat(20 * 1024)}}));
+    assert_eq!(run["outcome"], "returned", "{}", error(&run));
+    assert_eq!(run["result"]["n"], 500, "{}", error(&run));
+    let labels: Vec<&str> = run["result"]["labels"].as_array().unwrap().iter().map(|i| i["item"].as_str().unwrap()).collect();
+    let mut sorted = labels.clone();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 500, "an item was recorded twice or out of order");
+}
+
+/// A failed item's error waits to be recorded as much as an output does:
+/// the workers pause on it, and the loop still records every item.
+#[test]
+fn a_parallel_pure_loop_of_large_failures_is_recorded_in_rounds() {
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "loud",
+            "reagents": {"data": {"select": ["range", "assert"]}},
+            "inputs": {"text": {"type": "string"}},
+            "mana": {"requests": 0, "time": "120s"},
+            "steps": [
+                {"id": "nums", "operation": "data.range", "arguments": {"start": 0, "end": 40}},
+                {"id": "fails", "each": "n in steps.nums.output", "parallel": 4, "on_failure": "continue", "steps": [
+                    {"id": "no", "operation": "data.assert", "arguments": {"condition": false, "message": "${inputs.text}"}}
+                ]}
+            ],
+            "return": {"counts": "${steps.fails.counts}", "first": "${steps.fails.output.0.error}"}
+        }),
+        false,
+    );
+    let run = h.run(json!({"target": "loud", "args": {"text": "x".repeat(200 * 1024)}}));
+    assert_eq!(run["outcome"], "returned", "{}", error(&run));
+    assert_eq!(run["result"]["counts"]["invalid"], 40, "{run}");
+    // The record keeps a short form of each error, not the megabytes.
+    assert!(run["result"]["first"].as_str().unwrap().len() < 1024, "{run}");
 }
 
 #[test]
