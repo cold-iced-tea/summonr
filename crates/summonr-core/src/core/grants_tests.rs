@@ -4364,6 +4364,34 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
         .unwrap();
     compile(json!({"items": "${steps.scan.values}", "counts": "${steps.scan.counts}"})).unwrap();
 
+    // An `/error` read from something other than the loop's items handles nothing.
+    let mut def = bad.clone();
+    def["ritual"] = json!("unrelated-error");
+    def["steps"].as_array_mut().unwrap().push(json!({"id": "e", "operation": "data.get",
+        "arguments": {"value": {"error": "${steps.scan.counts.failed}"}, "path": "/error"}}));
+    def["return"] = json!({"items": "${steps.scan.values}", "failed": "${steps.e.output}"});
+    let err = home.call("compile", json!({"definition": serde_json::to_string(&def).unwrap()})).unwrap_err().message;
+    assert!(err.contains("but not `steps.scan.counts.invalid`"), "{err}");
+
+    // Two loops with one id in different scopes cannot handle each other's counts.
+    let inner = |id: &str, count: &str| json!({"id": id, "each": "g in inputs.rows", "steps": [
+        {"id": "scan", "each": "r in inputs.rows", "on_failure": "continue", "steps": [
+            {"id": "a", "operation": "data.get", "arguments": {"value": "${r}", "path": "/a"}}]},
+        {"assert": format!("steps.scan.counts.{count} == 0"), "message": "some items were dropped"},
+        {"id": "w", "operation": "file.write_text",
+         "arguments": {"root": root, "path": "out.txt", "text": "kept ${steps.scan.counts.returned}"}},
+    ]});
+    let shared = json!({
+        "ritual": "shared-id",
+        "inputs": {"rows": {"type": "list"}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "reagents": {"file": {"select": ["write_text"]}},
+        "steps": [inner("left", "failed"), inner("right", "invalid")],
+    });
+    let err = home.call("compile", json!({"definition": serde_json::to_string(&shared).unwrap()})).unwrap_err();
+    let err = format!("{} {}", err.message, err.data);
+    assert!(err.contains("give the loop an id no other step has"), "{err}");
+
     // 2. Runtime safety net: when `on_failure: continue` records failed > 0, a downstream write
     //    depending on that loop under a `never` grant floor is HELD (`partial_failure`).
     //    When failed == 0, the write runs unheld.

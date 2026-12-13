@@ -2915,7 +2915,21 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
             if s.operation.as_deref() == Some("data.get") {
                 if let Some(path) = s.arguments.as_ref().and_then(|a| a.get("path")).and_then(Value::as_str) {
                     if path == "/error" || path.ends_with("/error") {
-                        st.handled.extend(step_deps.iter().cloned());
+                        // Only an error read out of a loop's own items says
+                        // anything about that loop.
+                        let mut from = Vec::new();
+                        if let Some(value) = s.arguments.as_ref().and_then(|a| a.get("value")) {
+                            collect_value_refs(value, &mut from);
+                        }
+                        for p in &from {
+                            if p.first().map(String::as_str) == Some("steps")
+                                && p.get(2).map(String::as_str) == Some("output")
+                            {
+                                if let Some(target) = p.get(1) {
+                                    st.handled.insert(target.clone());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3000,8 +3014,42 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
             st.account(handled_id, what);
         }
     }
+    // What handles a loop is found by the loop's id. Two steps may share an
+    // id in different scopes, and then a reference to one would count for
+    // the other.
+    fn count_ids(steps: &[Step], seen: &mut BTreeMap<String, usize>) {
+        for s in steps {
+            if let Some(id) = &s.id {
+                *seen.entry(id.clone()).or_default() += 1;
+            }
+            for block in [&s.then, &s.otherwise, &s.unknown, &s.steps, &s.fallback]
+                .into_iter()
+                .flatten()
+            {
+                count_ids(block, seen);
+            }
+            for block in s.cases.iter().flat_map(BTreeMap::values) {
+                count_ids(block, seen);
+            }
+        }
+    }
+    let mut id_uses = BTreeMap::new();
+    count_ids(&def.steps, &mut id_uses);
+    count_ids(&def.finally, &mut id_uses);
+    let mut reported = std::collections::BTreeSet::new();
     for loop_id in &st.continue_loops {
-        if !st.consumed.contains(loop_id) || st.handled.contains(loop_id) {
+        if !st.consumed.contains(loop_id) {
+            continue;
+        }
+        if id_uses.get(loop_id).copied().unwrap_or(0) > 1 {
+            if reported.insert(loop_id.clone()) {
+                errors.push(format!(
+                    "step {loop_id}: loop `{loop_id}` uses `on_failure: continue` and feeds a write or the return, and another step in this ritual is also called `{loop_id}`; give the loop an id no other step has, so that what handles its failed and invalid items can be told apart"
+                ));
+            }
+            continue;
+        }
+        if st.handled.contains(loop_id) {
             continue;
         }
         let missing = match (st.handled_failed.contains(loop_id), st.handled_invalid.contains(loop_id)) {
