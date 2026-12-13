@@ -10,6 +10,8 @@ use rand_core::{OsRng, RngCore};
 
 /// Challenge validity window: 120 seconds.
 const CHALLENGE_TTL_MS: i64 = 120_000;
+/// Hard ceiling on simultaneously pending presence challenges in memory.
+pub(crate) const MAX_PENDING_CHALLENGES: usize = 256;
 const META_ENROLLED_KEY: &str = "presence_enrolled";
 
 /// Classification of a core RPC method under owner presence.
@@ -92,9 +94,9 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("scope_show", RpcGate::Open),
     ("scope_set", RpcGate::Conditional),
     ("owner_key_init", RpcGate::Gated),
-    // Pacts: agreement & delivery acceptance (both paths) are gated; decline/reject/end/unadmit/read/call are open
+    // Pacts: admit, offer, agreement & delivery acceptance are gated; decline/reject/end/unadmit/read/call are open
     ("pact_admit", RpcGate::Gated),
-    ("pact_offer", RpcGate::Open),
+    ("pact_offer", RpcGate::Gated),
     ("pact_fetch", RpcGate::Open),
     ("pact_agree", RpcGate::Gated),
     ("pact_decline", RpcGate::Open),
@@ -160,6 +162,31 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("cantrip_forget", RpcGate::Open),
     ("cantrip_stage_cutover", RpcGate::Open),
     ("familiar_arbitrate", RpcGate::Open),
+    // Wave 3: Adaptive Immunity (Thymic Cantrips) & Chancery of Precedent
+    ("bane_record", RpcGate::Gated),
+    ("bane_list", RpcGate::Open),
+    ("temper_candidate", RpcGate::Gated),
+    ("cantrip_activate", RpcGate::Gated),
+    ("cantrip_emend", RpcGate::Gated),
+    ("cantrip_match", RpcGate::Open),
+    ("cantrip_guard_list", RpcGate::Open),
+    ("writ_record", RpcGate::Gated),
+    ("writ_match", RpcGate::Open),
+    ("writ_list", RpcGate::Open),
+    ("inquest_petition", RpcGate::Open),
+    ("hearsay_check", RpcGate::Open),
+    ("tremor_detect", RpcGate::Open),
+    ("tremor_list", RpcGate::Open),
+    ("brace_fault", RpcGate::Gated),
+    ("actuarial_observe", RpcGate::Gated),
+    ("actuarial_snapshot", RpcGate::Open),
+    ("actuarial_review_reset", RpcGate::Gated),
+    ("apert_open", RpcGate::Gated),
+    ("apert_close", RpcGate::Gated),
+    ("apert_status", RpcGate::Open),
+    ("feint_run", RpcGate::Open),
+    ("lapse_list", RpcGate::Open),
+    ("whet_lapse", RpcGate::Gated),
     ("drill", RpcGate::Open),
     ("drill_inline", RpcGate::Open),
     ("drill_draft", RpcGate::Open),
@@ -186,8 +213,8 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("petition_decide", RpcGate::Conditional),
     ("petition_request", RpcGate::Open),
     // Possessions, gleaning, contracts, tools, shutdown
-    ("possession_start", RpcGate::Open),
-    ("possession_end", RpcGate::Open),
+    ("possession_start", RpcGate::Gated),
+    ("possession_end", RpcGate::Gated),
     ("possession_list", RpcGate::Open),
     ("glean", RpcGate::Open),
     ("contract", RpcGate::Open),
@@ -410,11 +437,39 @@ impl Core {
         method: &str,
         params: &Value,
     ) -> Result<(Value, String, String), RpcErr> {
+        let who = principal::require_principal()?;
+        let eff = if matches!(who, principal::PrincipalId::Owner) {
+            None
+        } else {
+            Some(self.effective_principal(&who)?)
+        };
         let (summary, details) = match method {
             "grant" => {
                 let ritual = params["ritual"].as_str().unwrap_or("");
+                if let Some(ref eff) = eff {
+                    if !eff.scope.allows_ritual(ritual) {
+                        return Err(RpcErr::new(
+                            "not_authorized",
+                            4,
+                            format!("ritual `{ritual}` is outside your scope"),
+                        ));
+                    }
+                }
                 let scopes = params["scopes"].as_array().map(Vec::len).unwrap_or(0);
                 let (ritual_hash, pinned_children) = self.ritual_manifest_binding(ritual)?;
+                if let Some(ref eff) = eff {
+                    for child in &pinned_children {
+                        if let Some(cname) = child["name"].as_str() {
+                            if !eff.scope.allows_ritual(cname) {
+                                return Err(RpcErr::new(
+                                    "not_authorized",
+                                    4,
+                                    format!("child ritual `{cname}` is outside your scope"),
+                                ));
+                            }
+                        }
+                    }
+                }
                 let hash_tag = ritual_hash
                     .as_deref()
                     .map(|h| format!(" (hash {}…)", &h[..h.len().min(12)]))
@@ -431,7 +486,29 @@ impl Core {
             }
             "grant_confirm" => {
                 let ritual = params["ritual"].as_str().unwrap_or("");
+                if let Some(ref eff) = eff {
+                    if !eff.scope.allows_ritual(ritual) {
+                        return Err(RpcErr::new(
+                            "not_authorized",
+                            4,
+                            format!("ritual `{ritual}` is outside your scope"),
+                        ));
+                    }
+                }
                 let (ritual_hash, pinned_children) = self.ritual_manifest_binding(ritual)?;
+                if let Some(ref eff) = eff {
+                    for child in &pinned_children {
+                        if let Some(cname) = child["name"].as_str() {
+                            if !eff.scope.allows_ritual(cname) {
+                                return Err(RpcErr::new(
+                                    "not_authorized",
+                                    4,
+                                    format!("child ritual `{cname}` is outside your scope"),
+                                ));
+                            }
+                        }
+                    }
+                }
                 let hash_shown = ritual_hash
                     .as_deref()
                     .map(|h| format!("{}…", &h[..h.len().min(12)]))
@@ -461,6 +538,15 @@ impl Core {
                     )
                     .optional()
                     .map_err(storage_error)?;
+                if let (Some(ref eff), Some((ref name, ..))) = (&eff, &row) {
+                    if !eff.scope.allows_ritual(name) {
+                        return Err(RpcErr::new(
+                            "not_authorized",
+                            4,
+                            format!("proposal `{id}` is outside your scope"),
+                        ));
+                    }
+                }
                 let (summary, details) = match row {
                     Some((name, hash, Some(rv), Some(rh))) => {
                         let conf_tag = if confirm { " [confirmed]" } else { "" };
@@ -493,29 +579,95 @@ impl Core {
                     .flatten()
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect();
+                let sql_vis = self.sql_visibility(&who, true);
+                let (vis_clause, vis_params) = match &sql_vis {
+                    principal::SqlVisibility::All => ("1=1".to_string(), Vec::new()),
+                    principal::SqlVisibility::None => ("0=1".to_string(), Vec::new()),
+                    principal::SqlVisibility::Principals {
+                        familiar_name: Some(_),
+                        ..
+                    } => {
+                        let (s_clause, s_params) = sql_vis.summon_sql_clause("s.", 2);
+                        (
+                            format!("(p.principal_id = ?2 OR p.on_behalf = ?2 OR {s_clause})"),
+                            s_params,
+                        )
+                    }
+                    principal::SqlVisibility::Principals {
+                        ids: pids,
+                        familiar_name: None,
+                    } => {
+                        if pids.is_empty() {
+                            ("0=1".to_string(), Vec::new())
+                        } else {
+                            let placeholders: Vec<String> =
+                                (0..pids.len()).map(|i| format!("?{}", 2 + i)).collect();
+                            let list = placeholders.join(", ");
+                            (
+                                format!(
+                                    "(p.principal_id IN ({list}) OR p.on_behalf IN ({list}) OR (p.principal_id IS NULL AND (s.principal_id IN ({list}) OR s.on_behalf IN ({list}) OR (s.principal_id IS NULL AND s.familiar IN ({list})))))"
+                                ),
+                                pids.clone(),
+                            )
+                        }
+                    }
+                };
                 let mut items = Vec::new();
                 {
                     let db = self.db.lock().unwrap();
+                    let vis_sql = format!(
+                        "SELECT p.ritual, p.operation, p.arguments, p.digest
+                         FROM petitions p LEFT JOIN summons s ON s.id = p.summon
+                         WHERE p.id = ?1 AND ({vis_clause})"
+                    );
+                    let mut vis_stmt = db.prepare(&vis_sql).map_err(storage_error)?;
                     for id in &ids {
-                        let row: Option<(String, String, String, Option<String>)> = db
+                        let exists: bool = db
                             .query_row(
-                                "SELECT ritual, operation, arguments, digest FROM petitions WHERE id = ?1",
+                                "SELECT 1 FROM petitions WHERE id = ?1",
                                 params![id],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                                |_| Ok(true),
                             )
                             .optional()
-                            .map_err(storage_error)?;
-                        if let Some((ritual, operation, arguments, digest)) = row {
-                            items.push(json!({
-                                "id": id,
-                                "ritual": ritual,
-                                "operation": operation,
-                                "arguments": parse_json(Some(arguments)).unwrap_or(Value::Null),
-                                "digest": digest,
-                            }));
-                        } else {
+                            .map_err(storage_error)?
+                            .unwrap_or(false);
+                        if !exists {
                             items.push(json!({"id": id}));
+                            continue;
                         }
+                        let mut bind: Vec<rusqlite::types::Value> =
+                            Vec::with_capacity(1 + vis_params.len());
+                        bind.push(rusqlite::types::Value::Text(id.clone()));
+                        bind.extend(vis_params.iter().cloned().map(rusqlite::types::Value::Text));
+                        let row: Option<(String, String, String, Option<String>)> = vis_stmt
+                            .query_row(rusqlite::params_from_iter(bind), |r| {
+                                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                            })
+                            .optional()
+                            .map_err(storage_error)?;
+                        let Some((ritual, operation, arguments, digest)) = row else {
+                            return Err(RpcErr::new(
+                                "not_authorized",
+                                4,
+                                format!("petition `{id}` is outside your scope"),
+                            ));
+                        };
+                        if let Some(ref eff) = eff {
+                            if !eff.scope.allows_ritual(&ritual) {
+                                return Err(RpcErr::new(
+                                    "not_authorized",
+                                    4,
+                                    format!("petition `{id}` is outside your scope"),
+                                ));
+                            }
+                        }
+                        items.push(json!({
+                            "id": id,
+                            "ritual": ritual,
+                            "operation": operation,
+                            "arguments": parse_json(Some(arguments)).unwrap_or(Value::Null),
+                            "digest": digest,
+                        }));
                     }
                 }
                 let summary = if items.len() == 1 {
@@ -559,10 +711,11 @@ impl Core {
                     params.clone(),
                 )
             }
-            "pact_agree" | "pact_accept" | "pact_admit" => {
+            "pact_agree" | "pact_accept" | "pact_admit" | "pact_offer" => {
                 let name = params["pact"]
                     .as_str()
                     .or_else(|| params["name"].as_str())
+                    .or_else(|| params["peer"].as_str())
                     .unwrap_or("");
                 (format!("Authorize `{method}` on pact `{name}`"), params.clone())
             }
@@ -639,8 +792,13 @@ impl Core {
         let core_id = self.key.public().id();
 
         let mut challenges = self.presence_challenges.lock().unwrap();
-        // Prune expired challenges opportunistically.
+        // Prune expired challenges opportunistically, then enforce hard cap.
         challenges.retain(|_, c| c.expires_at > now);
+        if challenges.len() >= MAX_PENDING_CHALLENGES {
+            return Err(RpcErr::conflict(format!(
+                "too many pending presence challenges (limit {MAX_PENDING_CHALLENGES}); wait for existing challenges to be used or expire"
+            )));
+        }
         challenges.insert(
             nonce.clone(),
             PendingChallenge {

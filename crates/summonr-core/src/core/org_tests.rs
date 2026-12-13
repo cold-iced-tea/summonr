@@ -671,6 +671,7 @@ fn narrowed_parent_stops_running_familiar() {
         finished.outcome
     );
 
+    let _owner = super::principal::PrincipalGuard::enter(super::principal::PrincipalId::Owner);
     let entries = org.home.core.audit_list(json!({})).unwrap();
     assert!(
         entries
@@ -1345,4 +1346,89 @@ fn org_mode_refuses_operator_add_and_cross_table_summoner_key_collision() {
         .call("org_admit", json!({"charter": colliding}))
         .unwrap_err();
     assert_eq!(err2.exit, 5);
+}
+
+#[test]
+fn org_admit_recharter_summoner_preserves_narrowed_pacts_and_providers() {
+    let h = Home::new("");
+    let root = keys::generate();
+    let admin = keys::generate();
+    let ops = keys::generate();
+
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    admit_root_summoner(&h, &root, "admin", &admin, template("admin").unwrap(), 1);
+    admit_root_summoner(&h, &root, "ops", &ops, template("admin").unwrap(), 1);
+
+    // Narrow operator:ops local_scope.pacts and local_scope.providers.
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "operator:ops",
+            "local_scope": {
+                "pacts": ["readonly"],
+                "providers": ["local"],
+            },
+        }),
+    )
+    .unwrap();
+    let before = h
+        .call("scope_show", json!({"principal": "operator:ops"}))
+        .unwrap();
+    assert_eq!(before["local_scope"]["pacts"], json!(["readonly"]));
+    assert_eq!(before["local_scope"]["providers"], json!(["local"]));
+
+    // Re-chartering ops at seq 2 with admin template must NOT escalate pacts/providers to ["*"].
+    admit_root_summoner(&h, &root, "ops", &ops, template("admin").unwrap(), 2);
+    let after = h
+        .call("scope_show", json!({"principal": "operator:ops"}))
+        .unwrap();
+    assert_eq!(
+        after["local_scope"]["pacts"],
+        json!(["readonly"]),
+        "re-chartering summoner must preserve narrowed pacts"
+    );
+    assert_eq!(
+        after["local_scope"]["providers"],
+        json!(["local"]),
+        "re-chartering summoner must preserve narrowed providers"
+    );
+
+    // Narrowing pacts to empty [] must also stay empty across re-charter.
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "operator:ops",
+            "local_scope": {
+                "pacts": [],
+                "providers": [],
+            },
+        }),
+    )
+    .unwrap();
+    admit_root_summoner(&h, &root, "ops", &ops, template("admin").unwrap(), 3);
+    let after_empty = h
+        .call("scope_show", json!({"principal": "operator:ops"}))
+        .unwrap();
+    assert_eq!(after_empty["local_scope"]["pacts"], json!([]));
+    assert_eq!(after_empty["local_scope"]["providers"], json!([]));
+
+    // Re-chartering with a charter that revokes pact_call and attune.probe clears them.
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "operator:ops",
+            "local_scope": {
+                "pacts": ["readonly"],
+                "providers": ["local"],
+            },
+        }),
+    )
+    .unwrap();
+    admit_root_summoner(&h, &root, "ops", &ops, template("auditor").unwrap(), 4);
+    let after_revoke = h
+        .call("scope_show", json!({"principal": "operator:ops"}))
+        .unwrap();
+    assert_eq!(after_revoke["local_scope"]["pacts"], json!([]));
+    assert_eq!(after_revoke["local_scope"]["providers"], json!([]));
 }

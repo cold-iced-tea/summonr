@@ -128,27 +128,24 @@ pub fn probe_with_context(
     observed_context: Option<u64>,
     send: &mut dyn FnMut(&ProbeReq) -> Result<String, ProbeErr>,
 ) -> AttuneReport {
-    let mut first = true;
     let mut unreachable = false;
     let mut exhausted = false;
     let mut request = |req: &ProbeReq| {
         if unreachable || exhausted {
             return None;
         }
-        let reply = match send(req) {
+        match send(req) {
             Ok(reply) => Some(Ok(reply)),
             Err(ProbeErr::Failed(message)) => Some(Err(message)),
             Err(ProbeErr::Unreachable(_)) => {
-                unreachable = first;
+                unreachable = true;
                 None
             }
             Err(ProbeErr::Exhausted) => {
                 exhausted = true;
                 None
             }
-        };
-        first = false;
-        reply
+        }
     };
 
     let mut capabilities = Vec::with_capacity(3);
@@ -174,11 +171,10 @@ pub fn probe_with_context(
         });
     }
 
-    let mut reply_text = |req: &ProbeReq| request(req).and_then(Result::ok);
     let schema = compare(
         "schema",
         declared.and_then(|level| level.schema),
-        probe_schema(&mut reply_text),
+        probe_schema(&mut request),
         |mode| match mode {
             SchemaMode::Enforced => "enforced",
             SchemaMode::Prompt => "prompt",
@@ -188,7 +184,7 @@ pub fn probe_with_context(
     let seed = compare(
         "seed",
         declared.and_then(|level| level.seed),
-        probe_seed(&mut reply_text),
+        probe_seed(&mut request),
         |mode| match mode {
             SeedMode::Honored => "honored",
             SeedMode::Ignored => "ignored",
@@ -277,7 +273,24 @@ fn marker_schema() -> Value {
     })
 }
 
-fn probe_schema(send: &mut impl FnMut(&ProbeReq) -> Option<String>) -> Option<SchemaMode> {
+/// Whether a provider rejection message indicates an unsupported request
+/// parameter/feature (e.g. HTTP 400/422 rejecting native `response_format` or
+/// `seed`) rather than a transient server/transport error (HTTP 500, timeout).
+fn is_unsupported_feature_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("http 400")
+        || lower.contains("status 400")
+        || lower.contains("400 bad request")
+        || lower.contains("http 422")
+        || lower.contains("status 422")
+        || lower.contains("unsupported")
+        || lower.contains("not supported")
+        || lower.trim() == "400"
+}
+
+fn probe_schema(
+    send: &mut impl FnMut(&ProbeReq) -> Option<Result<String, String>>,
+) -> Option<SchemaMode> {
     let schema = marker_schema();
     let mut req = ProbeReq {
         user: SCHEMA_PROMPT.into(),
@@ -295,15 +308,29 @@ fn probe_schema(send: &mut impl FnMut(&ProbeReq) -> Option<String>) -> Option<Sc
     };
     let mut trial = || {
         req.schema_in_prompt = false;
-        if matches_schema(&send(&req)?) {
-            return Some(SchemaMode::Enforced);
+        match send(&req)? {
+            Ok(reply) => {
+                if matches_schema(&reply) {
+                    return Some(SchemaMode::Enforced);
+                }
+            }
+            Err(msg) if is_unsupported_feature_error(&msg) => {
+                // Provider rejected native response_format; fall back to prompt schema.
+            }
+            Err(_) => return None,
         }
 
         req.schema_in_prompt = true;
-        if matches_schema(&send(&req)?) {
-            Some(SchemaMode::Prompt)
-        } else {
-            Some(SchemaMode::None)
+        match send(&req)? {
+            Ok(reply) => {
+                if matches_schema(&reply) {
+                    Some(SchemaMode::Prompt)
+                } else {
+                    Some(SchemaMode::None)
+                }
+            }
+            Err(msg) if is_unsupported_feature_error(&msg) => Some(SchemaMode::None),
+            Err(_) => None,
         }
     };
 
@@ -315,7 +342,9 @@ fn probe_schema(send: &mut impl FnMut(&ProbeReq) -> Option<String>) -> Option<Sc
     consistent.then_some(first)
 }
 
-fn probe_seed(send: &mut impl FnMut(&ProbeReq) -> Option<String>) -> Option<SeedMode> {
+fn probe_seed(
+    send: &mut impl FnMut(&ProbeReq) -> Option<Result<String, String>>,
+) -> Option<SeedMode> {
     let mut req = ProbeReq {
         user: SEED_PROMPT.into(),
         schema: None,
@@ -329,9 +358,15 @@ fn probe_seed(send: &mut impl FnMut(&ProbeReq) -> Option<String>) -> Option<Seed
         send(&req)
     };
     let [seed, repeated_seed, different_seed] = SEEDS;
-    let first = sample(seed)?;
-    let repeated = sample(repeated_seed)?;
-    let different = sample(different_seed)?;
+    let mut samples = Vec::with_capacity(3);
+    for s in [seed, repeated_seed, different_seed] {
+        match sample(s)? {
+            Ok(reply) => samples.push(reply),
+            Err(msg) if is_unsupported_feature_error(&msg) => return Some(SeedMode::Ignored),
+            Err(_) => return None,
+        }
+    }
+    let [first, repeated, different]: [String; 3] = samples.try_into().ok()?;
 
     if first != repeated {
         Some(SeedMode::Ignored)
@@ -647,7 +682,8 @@ mod tests {
     }
 
     #[test]
-    fn unreachable_after_first_request_is_isolated() {
+    fn r20_0004_unreachable_mid_run_marks_unreachable_exit_8() {
+        // Probe #1 (output_cap) succeeds, then provider drops connectivity on probe #2 (schema).
         let report = probe(
             Some(&declared(SchemaMode::Enforced, SeedMode::Honored)),
             Some(1024),
@@ -658,10 +694,49 @@ mod tests {
                 enforcing_reply(req)
             },
         );
-        assert!(!report.unreachable);
+        assert!(report.unreachable);
         assert_eq!(capability(&report, "output_cap").verdict, Verdict::Match);
         assert_eq!(capability(&report, "schema").verdict, Verdict::Inconclusive);
-        assert_eq!(capability(&report, "seed").verdict, Verdict::Match);
-        assert_eq!(report.exit_code(), 13);
+        assert_eq!(capability(&report, "seed").verdict, Verdict::Inconclusive);
+        assert_eq!(report.exit_code(), 8);
+
+        // Even with undeclared capabilities (declared = None), mid-run outage must return exit 8 (not 0).
+        let undeclared_report = probe(None, Some(1024), &mut |req| {
+            if req.schema.is_some() {
+                return Err(ProbeErr::Unreachable("connection refused".into()));
+            }
+            enforcing_reply(req)
+        });
+        assert!(undeclared_report.unreachable);
+        assert_eq!(undeclared_report.exit_code(), 8);
+    }
+
+    #[test]
+    fn r20_0004_http_400_unsupported_feature_falls_back_cleanly() {
+        // Provider rejects native response_format with HTTP 400, supports schema_in_prompt,
+        // and rejects seed with HTTP 400.
+        let report = probe(
+            Some(&declared(SchemaMode::Enforced, SeedMode::Honored)),
+            None,
+            &mut |req| {
+                if req.schema.is_some() && !req.schema_in_prompt {
+                    return Err(ProbeErr::Failed(
+                        "HTTP 400: response_format json_schema unsupported".into(),
+                    ));
+                }
+                if req.seed.is_some() {
+                    return Err(ProbeErr::Failed("HTTP 400: unknown parameter seed".into()));
+                }
+                enforcing_reply(req)
+            },
+        );
+        assert!(!report.unreachable);
+        let schema = capability(&report, "schema");
+        assert_eq!(schema.observed, "prompt");
+        assert_eq!(schema.verdict, Verdict::Mismatch);
+        let seed = capability(&report, "seed");
+        assert_eq!(seed.observed, "ignored");
+        assert_eq!(seed.verdict, Verdict::Mismatch);
+        assert_eq!(report.exit_code(), 12);
     }
 }

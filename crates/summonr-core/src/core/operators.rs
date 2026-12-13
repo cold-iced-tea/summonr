@@ -215,13 +215,15 @@ impl Core {
     }
 
     pub(super) fn operator_list(&self) -> Result<Value, RpcErr> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT id, template, parent, key, key_id, created, revoked, charter_name
-             FROM principals WHERE kind='operator' ORDER BY id",
-        )?;
-        let rows: Vec<Value> = st
-            .query_map([], |r| {
+        let who = principal::require_principal()?;
+        let see_all = self.can_see_all(&who);
+        let rows: Vec<(String, Value)> = {
+            let db = self.db.lock().unwrap();
+            let mut st = db.prepare(
+                "SELECT id, template, parent, key, key_id, created, revoked, charter_name
+                 FROM principals WHERE kind='operator' ORDER BY id",
+            )?;
+            let mapped = st.query_map([], |r| {
                 let id: String = r.get(0)?;
                 let name = id.strip_prefix("operator:").unwrap_or(&id).to_string();
                 let template: Option<String> = r.get(1)?;
@@ -229,19 +231,32 @@ impl Core {
                 let label = template
                     .clone()
                     .unwrap_or_else(|| if charter.is_some() { "summoner".into() } else { "custom".into() });
-                Ok(json!({
-                    "name": name,
-                    "template": label,
-                    "parent": r.get::<_, Option<String>>(2)?,
-                    "key": r.get::<_, Option<String>>(3)?,
-                    "id": r.get::<_, Option<String>>(4)?,
-                    "created": r.get::<_, i64>(5)?,
-                    "revoked": r.get::<_, Option<i64>>(6)?,
-                    "charter": charter,
-                }))
-            })?
-            .collect::<Result<_, _>>()?;
-        Ok(Value::Array(rows))
+                Ok((
+                    id,
+                    json!({
+                        "name": name,
+                        "template": label,
+                        "parent": r.get::<_, Option<String>>(2)?,
+                        "key": r.get::<_, Option<String>>(3)?,
+                        "id": r.get::<_, Option<String>>(4)?,
+                        "created": r.get::<_, i64>(5)?,
+                        "revoked": r.get::<_, Option<i64>>(6)?,
+                        "charter": charter,
+                    }),
+                ))
+            })?;
+            mapped.collect::<Result<_, _>>()?
+        };
+        let filtered: Vec<Value> = rows
+            .into_iter()
+            .filter(|(id, _)| {
+                see_all
+                    || PrincipalId::parse(id)
+                        .is_some_and(|pid| self.visible_to(&who, &pid))
+            })
+            .map(|(_, row)| row)
+            .collect();
+        Ok(Value::Array(filtered))
     }
 
     pub(super) fn operator_revoke(&self, p: Value) -> Result<Value, RpcErr> {

@@ -56,13 +56,6 @@ pub(super) fn scan_template(s: &str) -> Result<Vec<TemplatePart>, String> {
 pub(super) fn single_template_ref(parts: &[TemplatePart]) -> Option<&[String]> {
     match parts {
         [TemplatePart::Ref(r)] => Some(r.as_slice()),
-        [TemplatePart::Lit(a), TemplatePart::Ref(r)] if a.trim().is_empty() => Some(r.as_slice()),
-        [TemplatePart::Ref(r), TemplatePart::Lit(b)] if b.trim().is_empty() => Some(r.as_slice()),
-        [TemplatePart::Lit(a), TemplatePart::Ref(r), TemplatePart::Lit(b)]
-            if a.trim().is_empty() && b.trim().is_empty() =>
-        {
-            Some(r.as_slice())
-        }
         _ => None,
     }
 }
@@ -142,23 +135,60 @@ impl RenderBudget {
         }
         Ok(())
     }
+
+    fn charge_literal(&mut self, bytes: usize, allowance: usize) -> Result<(), String> {
+        self.total = self.total.saturating_add(bytes);
+        if self.total > self.largest.saturating_add(allowance) {
+            return Err(format!(
+                "this template holds more than {allowance} bytes beyond the largest value it refers to"
+            ));
+        }
+        Ok(())
+    }
 }
+
+/// Maximum nesting depth allowed when sizing or rendering JSON template values.
+pub const MAX_TEMPLATE_DEPTH: usize = 64;
 
 /// What every value costs to hold, whatever is in it: a list of a hundred
 /// thousand empty strings is not free to copy.
 const VALUE_NODE_BYTES: usize = std::mem::size_of::<Value>();
 
 /// Roughly the bytes a copy of a value allocates, without encoding it.
-fn value_bytes(v: &Value) -> usize {
-    match v {
-        Value::Null | Value::Bool(_) | Value::Number(_) => VALUE_NODE_BYTES,
-        Value::String(s) => VALUE_NODE_BYTES.saturating_add(s.len()),
-        Value::Array(a) => a.iter().map(value_bytes).fold(VALUE_NODE_BYTES, usize::saturating_add),
-        Value::Object(m) => m
-            .iter()
-            .map(|(k, v)| k.len().saturating_add(value_bytes(v)))
-            .fold(VALUE_NODE_BYTES, usize::saturating_add),
+/// Uses an explicit stack and enforces `MAX_TEMPLATE_DEPTH` so deeply nested
+/// JSON cannot overflow the Rust call stack.
+fn value_bytes(v: &Value) -> Result<usize, String> {
+    let mut total: usize = 0;
+    let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > MAX_TEMPLATE_DEPTH {
+            return Err(format!(
+                "template value exceeds maximum nesting depth of {MAX_TEMPLATE_DEPTH}"
+            ));
+        }
+        match cur {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {
+                total = total.saturating_add(VALUE_NODE_BYTES);
+            }
+            Value::String(s) => {
+                total = total.saturating_add(VALUE_NODE_BYTES.saturating_add(s.len()));
+            }
+            Value::Array(a) => {
+                total = total.saturating_add(VALUE_NODE_BYTES);
+                for elem in a {
+                    stack.push((elem, depth + 1));
+                }
+            }
+            Value::Object(m) => {
+                total = total.saturating_add(VALUE_NODE_BYTES);
+                for (k, val) in m {
+                    total = total.saturating_add(k.len());
+                    stack.push((val, depth + 1));
+                }
+            }
+        }
     }
+    Ok(total)
 }
 
 /// A string that is exactly one `${ref}` yields the referenced typed value.
@@ -171,13 +201,17 @@ fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> 
     let parts = scan_template(s)?;
     if let Some(r) = single_template_ref(&parts) {
         let val = env.lookup(r)?;
-        budget.charge(r, value_bytes(&val), env.render_allowance())?;
+        let bytes = value_bytes(&val)?;
+        budget.charge(r, bytes, env.render_allowance())?;
         return Ok(val);
     }
     let mut out = String::new();
     for p in parts {
         match p {
-            TemplatePart::Lit(t) => out.push_str(&t),
+            TemplatePart::Lit(t) => {
+                budget.charge_literal(t.len(), env.render_allowance())?;
+                out.push_str(&t);
+            }
             TemplatePart::Ref(r) => {
                 let val = env.lookup(&r)?;
                 // Into text a value costs exactly what it renders as.
@@ -191,26 +225,36 @@ fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> 
 }
 
 pub fn render_value(v: &Value, env: &dyn Env) -> Result<Value, String> {
-    render_value_within(v, env, &mut RenderBudget::new())
+    render_value_within(v, env, &mut RenderBudget::new(), 0)
 }
 
 /// `render_value` against a budget shared with other renderings.
 pub fn render_value_sharing(v: &Value, env: &dyn Env, budget: &mut RenderBudget) -> Result<Value, String> {
-    render_value_within(v, env, budget)
+    render_value_within(v, env, budget, 0)
 }
 
-fn render_value_within(v: &Value, env: &dyn Env, budget: &mut RenderBudget) -> Result<Value, String> {
+fn render_value_within(
+    v: &Value,
+    env: &dyn Env,
+    budget: &mut RenderBudget,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return Err(format!(
+            "template value exceeds maximum nesting depth of {MAX_TEMPLATE_DEPTH}"
+        ));
+    }
     Ok(match v {
         Value::String(s) => render_template_within(s, env, budget)?,
         Value::Array(a) => Value::Array(
             a.iter()
-                .map(|x| render_value_within(x, env, budget))
+                .map(|x| render_value_within(x, env, budget, depth + 1))
                 .collect::<Result<_, _>>()?,
         ),
         Value::Object(m) => {
             let mut out = Map::new();
             for (k, x) in m {
-                out.insert(k.clone(), render_value_within(x, env, budget)?);
+                out.insert(k.clone(), render_value_within(x, env, budget, depth + 1)?);
             }
             Value::Object(out)
         }
@@ -296,7 +340,7 @@ mod budget_tests {
     /// The same references in either order render alike.
     #[test]
     fn the_order_of_fields_does_not_decide_the_outcome() {
-        let env = Tree(json!({"inputs": {"big": "x".repeat(TEMPLATE_REPEAT_BYTES)}}));
+        let env = Tree(json!({"inputs": {"big": "x".repeat(TEMPLATE_REPEAT_BYTES - 16)}}));
         let mut budget = RenderBudget::new();
         render_value_sharing(&json!("prefix ${inputs.big}"), &env, &mut budget).unwrap();
         render_value_sharing(&json!("${inputs.big}"), &env, &mut budget).unwrap();
@@ -420,6 +464,82 @@ mod budget_tests {
         let env = One(json!("ab"));
         let many: Vec<Value> = (0..10_000).map(|_| json!("${v}-${v}")).collect();
         assert_eq!(render_value(&json!(many), &env).unwrap().as_array().unwrap().len(), 10_000);
+    }
+
+    /// Bandit Bob R10 #4 (`summonr-wave3-bb-r10-0004`):
+    /// (1) `TemplatePart::Lit` bytes are charged against `RenderBudget`;
+    /// (2) `value_bytes` and `render_value_within` reject nesting beyond `MAX_TEMPLATE_DEPTH`;
+    /// (3) `"  ${inputs.n}  "` preserves surrounding whitespace as a string instead of coercing to integer.
+    #[test]
+    fn bb_r10_0004_literal_budget_depth_cap_and_whitespace_preservation() {
+        struct TightEnv(Value);
+        impl Env for TightEnv {
+            fn lookup(&self, path: &[String]) -> Result<Value, String> {
+                Tree(self.0.clone()).lookup(path)
+            }
+            fn render_allowance(&self) -> usize {
+                1024
+            }
+        }
+
+        // 1. Large literal exceeding `render_allowance` is rejected even with a tiny ref.
+        let env = TightEnv(json!({"inputs": {"x": "ok", "n": 42}}));
+        let huge_lit = format!("{}${{inputs.x}}", "a".repeat(2048));
+        let err = render_template(&huge_lit, &env).unwrap_err();
+        assert!(err.contains("1024 bytes"), "{err}");
+
+        // 2. Deeply nested JSON array is rejected cleanly instead of overflowing stack.
+        let mut deep = json!("leaf");
+        for _ in 0..(MAX_TEMPLATE_DEPTH + 10) {
+            deep = Value::Array(vec![deep]);
+        }
+        let err = render_value(&deep, &env).unwrap_err();
+        assert!(err.contains("maximum nesting depth"), "{err}");
+        let deep_env = TightEnv(json!({"deep": deep}));
+        let err = render_template("${deep}", &deep_env).unwrap_err();
+        assert!(err.contains("maximum nesting depth"), "{err}");
+
+        // 3. Whitespace around `${inputs.n}` is preserved as string, never coerced to integer.
+        let padded = render_template("  ${inputs.n}  ", &env).unwrap();
+        assert_eq!(padded, json!("  42  "));
+        let exact = render_template("${inputs.n}", &env).unwrap();
+        assert_eq!(exact, json!(42));
+    }
+
+    /// Tycho Phase 14 whet (`foil-summonr-ec298bca`):
+    /// `scan_template` must push non-empty literal prefixes before `${ref}` and
+    /// must NOT push empty `Lit("")` segments when `${ref}` begins at index 0.
+    #[test]
+    fn whet_p14_kills_scan_template_lit_empty_polarity_mutant() {
+        let only_ref = scan_template("${a}").unwrap();
+        assert_eq!(only_ref.len(), 1);
+        assert!(matches!(&only_ref[0], TemplatePart::Ref(r) if r == &["a"]));
+
+        let with_lit = scan_template("hi${a}").unwrap();
+        assert_eq!(with_lit.len(), 2);
+        assert!(matches!(&with_lit[0], TemplatePart::Lit(s) if s == "hi"));
+        assert!(matches!(&with_lit[1], TemplatePart::Ref(r) if r == &["a"]));
+    }
+
+    #[test]
+    fn whet_r35_scan_template_escape_and_bare_dollar_boundaries() {
+        // Kills foil-summonr-8719cd26 (L17: `bytes.get(i + 1) == Some(&b'$')` -> `i + 0`):
+        let non_escape = scan_template("$x{a}").unwrap();
+        assert_eq!(non_escape.len(), 1);
+        assert!(matches!(&non_escape[0], TemplatePart::Lit(s) if s == "$x{a}"));
+
+        let escaped = scan_template("$${a}").unwrap();
+        assert_eq!(escaped.len(), 1);
+        assert!(matches!(&escaped[0], TemplatePart::Lit(s) if s == "${a}"));
+
+        // Kills foil-summonr-ad30cc16 (L22: `bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{')` -> `||`):
+        let bare_dollar = scan_template("$foo").unwrap();
+        assert_eq!(bare_dollar.len(), 1);
+        assert!(matches!(&bare_dollar[0], TemplatePart::Lit(s) if s == "$foo"));
+
+        let bare_brace = scan_template("a{b}").unwrap();
+        assert_eq!(bare_brace.len(), 1);
+        assert!(matches!(&bare_brace[0], TemplatePart::Lit(s) if s == "a{b}"));
     }
 }
 

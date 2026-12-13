@@ -182,6 +182,33 @@ fn compare_u64_axis(
     }
 }
 
+fn compare_parsed_axis(
+    base_res: Result<Option<u64>, String>,
+    cand_res: Result<Option<u64>, String>,
+    base_display: Option<Value>,
+    cand_display: Option<Value>,
+) -> ManaAxisDelta {
+    match (base_res, cand_res) {
+        (Ok(b), Ok(c)) => compare_u64_axis(b, c, base_display, cand_display),
+        // Fail closed: an unparseable candidate (or unparseable base with a changed candidate)
+        // must never be treated as unchanged or tightened.
+        (_, Err(_)) => ManaAxisDelta {
+            status: ManaChange::Widened,
+            base: base_display,
+            candidate: cand_display,
+        },
+        (Err(_), Ok(_)) => ManaAxisDelta {
+            status: if base_display == cand_display {
+                ManaChange::Unchanged
+            } else {
+                ManaChange::Widened
+            },
+            base: base_display,
+            candidate: cand_display,
+        },
+    }
+}
+
 fn diff_mana(base: &Mana, cand: &Mana) -> ManaDelta {
     let requests = compare_u64_axis(
         base.requests,
@@ -195,15 +222,15 @@ fn diff_mana(base: &Mana, cand: &Mana) -> ManaDelta {
         base.tokens.map(|v| json!(v)),
         cand.tokens.map(|v| json!(v)),
     );
-    let cost = compare_u64_axis(
-        base.cost_microusd().ok().flatten(),
-        cand.cost_microusd().ok().flatten(),
+    let cost = compare_parsed_axis(
+        base.cost_microusd(),
+        cand.cost_microusd(),
         base.cost.as_ref().map(|v| json!(v)),
         cand.cost.as_ref().map(|v| json!(v)),
     );
-    let time = compare_u64_axis(
-        base.time_ms().ok().flatten(),
-        cand.time_ms().ok().flatten(),
+    let time = compare_parsed_axis(
+        base.time_ms(),
+        cand.time_ms(),
         base.time.as_ref().map(|v| json!(v)),
         cand.time.as_ref().map(|v| json!(v)),
     );
@@ -235,11 +262,24 @@ fn diff_mana(base: &Mana, cand: &Mana) -> ManaDelta {
 }
 
 fn input_type_label(decl: &InputDecl) -> String {
-    let ty = Ty::from_decl(decl).label();
+    let mut parts = Vec::new();
     if decl.schema.is_some() {
-        format!("{ty} (schema)")
-    } else {
+        parts.push("schema".to_string());
+    }
+    if decl.options.is_some() {
+        parts.push("enum".to_string());
+    }
+    if let Some(min) = decl.min {
+        parts.push(format!("min={min}"));
+    }
+    if let Some(max) = decl.max {
+        parts.push(format!("max={max}"));
+    }
+    let ty = Ty::from_decl(decl).label();
+    if parts.is_empty() {
         ty
+    } else {
+        format!("{ty} ({})", parts.join(", "))
     }
 }
 
@@ -268,9 +308,17 @@ fn diff_contract(
                 }
             }
             Some(b_decl) => {
+                if b_decl.default.is_some() && c_decl.default.is_none() {
+                    added_required_inputs.push(name.clone());
+                }
                 let b_ty = Ty::from_decl(b_decl);
                 let c_ty = Ty::from_decl(c_decl);
-                if b_ty != c_ty || b_decl.schema != c_decl.schema {
+                if b_ty != c_ty
+                    || b_decl.schema != c_decl.schema
+                    || b_decl.options != c_decl.options
+                    || b_decl.min != c_decl.min
+                    || b_decl.max != c_decl.max
+                {
                     changed_input_types.push(InputTypeChange {
                         name: name.clone(),
                         base_type: input_type_label(b_decl),
@@ -368,12 +416,50 @@ fn diff_model(
     }
 }
 
-/// Strength of a step's `hold` modifier: `None`/`false` (0) < conditional (1) < `true` (2).
-fn hold_strength(hold: Option<&Value>) -> u8 {
+/// Normalized classification of a step's `hold` modifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HoldSpec {
+    /// No hold (`None`, `false`, `null`, or literal false expression).
+    None,
+    /// Conditional expression (distinct from `"model"` and literal booleans).
+    Expr(String),
+    /// `"model"` hold (holds when model-tainted).
+    Model,
+    /// Unconditional `hold: true`.
+    Always,
+}
+
+fn parse_hold_spec(hold: Option<&Value>) -> HoldSpec {
     match hold {
-        None | Some(Value::Bool(false) | Value::Null) => 0,
-        Some(Value::Bool(true)) => 2,
-        Some(_) => 1,
+        None | Some(Value::Bool(false) | Value::Null) => HoldSpec::None,
+        Some(Value::Bool(true)) => HoldSpec::Always,
+        Some(Value::String(s)) => match s.trim() {
+            "false" | "${false}" => HoldSpec::None,
+            "true" | "${true}" => HoldSpec::Always,
+            "model" => HoldSpec::Model,
+            other => HoldSpec::Expr(other.to_string()),
+        },
+        Some(other) => HoldSpec::Expr(other.to_string()),
+    }
+}
+
+/// Returns `true` when replacing `base` with `cand` weakens (or may weaken)
+/// the hold guarantee.
+fn hold_is_relaxed(base: &HoldSpec, cand: &HoldSpec) -> bool {
+    match base {
+        HoldSpec::None => false,
+        HoldSpec::Always => !matches!(cand, HoldSpec::Always),
+        HoldSpec::Model => !matches!(cand, HoldSpec::Always | HoldSpec::Model),
+        HoldSpec::Expr(b) => !matches!(cand, HoldSpec::Always) && cand != &HoldSpec::Expr(b.clone()),
+    }
+}
+
+fn hold_rank(h: &HoldSpec) -> u8 {
+    match h {
+        HoldSpec::None => 0,
+        HoldSpec::Expr(_) => 1,
+        HoldSpec::Model => 2,
+        HoldSpec::Always => 3,
     }
 }
 
@@ -411,53 +497,90 @@ fn diff_effects(
         .cloned()
         .collect();
 
-    // Detect step hold relaxations both by step ID and by operation name (so
-    // renaming a held step cannot bypass the relaxation check).
-    let base_ops: Vec<(String, String, u8)> = lint::walk(&base.steps)
+    // Detect step hold relaxations by step ID, by per-op held multiset (so
+    // renaming a held step alongside an unheld sibling cannot bypass), and by
+    // newly unheld invocations of previously always-held operations.
+    let base_ops: Vec<(String, String, HoldSpec)> = lint::walk(&base.steps)
         .chain(lint::walk(&base.finally))
         .enumerate()
         .filter_map(|(i, s)| {
             let op = s.operation.as_ref()?;
-            Some((step_label(s, i), op.clone(), hold_strength(s.hold.as_ref())))
+            Some((step_label(s, i), op.clone(), parse_hold_spec(s.hold.as_ref())))
         })
         .collect();
-    let cand_ops: Vec<(String, String, u8)> = lint::walk(&cand.steps)
+    let cand_ops: Vec<(String, String, HoldSpec)> = lint::walk(&cand.steps)
         .chain(lint::walk(&cand.finally))
         .enumerate()
         .filter_map(|(i, s)| {
             let op = s.operation.as_ref()?;
-            Some((step_label(s, i), op.clone(), hold_strength(s.hold.as_ref())))
+            Some((step_label(s, i), op.clone(), parse_hold_spec(s.hold.as_ref())))
         })
         .collect();
 
     let mut relaxed = BTreeSet::new();
-    // 1. Same step ID with strictly weaker hold.
-    let cand_by_id: BTreeMap<&str, (&str, u8)> = cand_ops
+    // 1. Same step ID with strictly weaker or differently-conditioned hold.
+    let cand_by_id: BTreeMap<&str, (&str, &HoldSpec)> = cand_ops
         .iter()
-        .map(|(id, op, h)| (id.as_str(), (op.as_str(), *h)))
+        .map(|(id, op, h)| (id.as_str(), (op.as_str(), h)))
         .collect();
     for (id, op, b_hold) in &base_ops {
-        if *b_hold > 0 {
-            if let Some((_, c_hold)) = cand_by_id.get(id.as_str()) {
-                if *c_hold < *b_hold {
-                    relaxed.insert(format!("{id} ({op})"));
-                }
+        if let Some((_, c_hold)) = cand_by_id.get(id.as_str()) {
+            if hold_is_relaxed(b_hold, c_hold) {
+                relaxed.insert(format!("{id} ({op})"));
             }
         }
     }
-    // 2. Any operation whose minimum hold strength across base steps was > 0,
-    //    now invoked in candidate with a weaker hold (catches step-rename bypass).
-    let mut base_min_hold: BTreeMap<&str, u8> = BTreeMap::new();
-    for (_, op, h) in &base_ops {
-        base_min_hold
-            .entry(op.as_str())
-            .and_modify(|cur| *cur = (*cur).min(*h))
-            .or_insert(*h);
+
+    // Group ops by operation name for cross-rename multiset comparison.
+    let mut base_by_op: BTreeMap<&str, Vec<(&str, &HoldSpec)>> = BTreeMap::new();
+    for (id, op, h) in &base_ops {
+        base_by_op.entry(op.as_str()).or_default().push((id.as_str(), h));
     }
-    for (id, op, c_hold) in &cand_ops {
-        if let Some(&min_b) = base_min_hold.get(op.as_str()) {
-            if min_b > 0 && *c_hold < min_b {
-                relaxed.insert(format!("{id} ({op})"));
+    let mut cand_by_op: BTreeMap<&str, Vec<(&str, &HoldSpec)>> = BTreeMap::new();
+    for (id, op, h) in &cand_ops {
+        cand_by_op.entry(op.as_str()).or_default().push((id.as_str(), h));
+    }
+
+    for (op, b_list) in &base_by_op {
+        let Some(c_list) = cand_by_op.get(op) else {
+            continue;
+        };
+        // 2. Multiset hold matching: every held base step for `op` must be
+        //    covered by a distinct equal-or-stronger held candidate step for `op`
+        //    (matching strongest base holds first, preferring exact matches).
+        let mut b_held: Vec<(&str, &HoldSpec)> = b_list
+            .iter()
+            .copied()
+            .filter(|(_, h)| !matches!(h, HoldSpec::None))
+            .collect();
+        b_held.sort_by_key(|a| std::cmp::Reverse(hold_rank(a.1)));
+        let mut c_used = vec![false; c_list.len()];
+        for (b_id, b_hold) in b_held {
+            let exact = c_list
+                .iter()
+                .enumerate()
+                .position(|(idx, (_, ch))| !c_used[idx] && *ch == b_hold);
+            let matched = exact.or_else(|| {
+                c_list
+                    .iter()
+                    .enumerate()
+                    .position(|(idx, (_, ch))| !c_used[idx] && !hold_is_relaxed(b_hold, ch))
+            });
+            if let Some(idx) = matched {
+                c_used[idx] = true;
+            } else {
+                relaxed.insert(format!("{b_id} ({op})"));
+            }
+        }
+
+        // 3. If every base call to `op` was held, any candidate call to `op`
+        //    with no hold (or weaker than the weakest base hold) is a relaxation.
+        if b_list.iter().all(|(_, h)| !matches!(h, HoldSpec::None)) {
+            let min_b = b_list.iter().map(|(_, h)| hold_rank(h)).min().unwrap_or(0);
+            for (c_id, c_hold) in c_list {
+                if hold_rank(c_hold) < min_b {
+                    relaxed.insert(format!("{c_id} ({op})"));
+                }
             }
         }
     }
@@ -919,5 +1042,322 @@ steps:
         assert!(diff.mana.any_widened);
         assert!(diff.risk_flags.contains(&"widens_mana".to_string()));
         assert!(diff.risk_flags.contains(&"adds_required_inputs".to_string()));
+    }
+
+    #[test]
+    fn whet_kills_all_11_diff_mutants() {
+        // 1. Kills foil-summonr-r3-d9f7fde5 (L223 any_tightened == -> !=),
+        //    foil-summonr-r3-decb646c (L282 !b_decl.user_only && c_decl.user_only -> ||),
+        //    foil-summonr-r3-ce246eda (L297 output_schema != -> ==).
+        let (same_a, rep_a) = parse_and_validate(
+            r#"
+ritual: identical
+inputs: {x: string}
+mana: {requests: 0, tool_calls: 2}
+steps:
+  - id: t
+    operation: data.trim
+    arguments: {text: "${inputs.x}"}
+return:
+  out: "${steps.t.output}"
+"#,
+        );
+        let diff_same = diff_revisions(&same_a, &rep_a, &same_a, &rep_a, &|_, _| None);
+        assert!(!diff_same.mana.any_tightened);
+        assert!(diff_same.contract.user_only_added.is_empty());
+        assert!(!diff_same.contract.output_schema_changed);
+
+        // Changing output_schema sets output_schema_changed = true; adding user_only to existing input populates user_only_added.
+        let (with_schema, rep_schema) = parse_and_validate(
+            r#"
+ritual: identical
+inputs:
+  x: {type: string, default: "hi", user_only: true}
+mana: {requests: 0, tool_calls: 2}
+output_schema: {type: object}
+steps:
+  - id: t
+    operation: data.trim
+    arguments: {text: "${inputs.x}"}
+return:
+  out: "${steps.t.output}"
+"#,
+        );
+        let diff_schema = diff_revisions(&same_a, &rep_a, &with_schema, &rep_schema, &|_, _| None);
+        assert!(diff_schema.contract.output_schema_changed);
+        assert_eq!(diff_schema.contract.user_only_added, vec!["x"]);
+
+        // 2. Kills foil-summonr-r3-34ba3b40 (L459 min_b > 0 && *c_hold < min_b -> ||):
+        //    preserving hold: true on the same operation must NOT flag relaxed_holds.
+        let (held, rep_held) = parse_and_validate(
+            r#"
+ritual: held-same
+reagents: {file: {select: [write_text]}}
+requires:
+  - {reagent: file, action: write_text, on: {root: /srv/test}}
+inputs: {p: string}
+mana: {requests: 0}
+steps:
+  - id: w
+    operation: file.write_text
+    hold: true
+    arguments: {root: /srv/test, path: "${inputs.p}", text: "hi"}
+"#,
+        );
+        let diff_held = diff_revisions(&held, &rep_held, &held, &rep_held, &|_, _| None);
+        assert!(diff_held.effects.relaxed_holds.is_empty());
+        assert!(!diff_held.requires_confirm);
+
+        // 3. Kills foil-summonr-r3-a0ff6d4e (L521 bv != cv || bh != ch -> bv == cv || bh != ch):
+        //    unchanged pinned child version/hash must NOT appear in changed_children.
+        let (child_def, _) = parse_and_validate(
+            r#"
+ritual: child-m
+model: mock/keyword
+mana: {requests: 1}
+steps:
+  - id: ask
+    model:
+      prompt: "hi"
+      schema:
+        type: object
+        properties: {tag: {type: string}}
+        required: [tag]
+return:
+  out: "${steps.ask.output.tag}"
+"#,
+        );
+        let child_res: crate::ritual::Resolved = (1, "aaaaaaaaaaaaaaaa".into(), child_def);
+        let resolver = |name: &str, _: Option<u32>| -> Option<crate::ritual::Resolved> {
+            if name == "child-m" {
+                Some(child_res.clone())
+            } else {
+                None
+            }
+        };
+        let parent = parse_file(
+            r#"
+ritual: parent-m
+mana: {requests: 1}
+steps:
+  - id: call
+    ritual: child-m
+    version: 1
+"#,
+        )
+        .unwrap();
+        let rep_parent = validate_with_catalog(&parent, &resolver, &TestCatalog, 8).unwrap();
+        let diff_child_same = diff_revisions(&parent, &rep_parent, &parent, &rep_parent, &resolver);
+        assert!(
+            diff_child_same.effects.changed_children.is_empty(),
+            "unchanged child pin must not appear in changed_children"
+        );
+
+        // 4. Kills foil-summonr-r3-6f0bfd63 (L601 !removed_model_sites.is_empty() && false)
+        //    AND foil-summonr-r3-1456becb (L602 || -> &&):
+        //    parent has 0 direct model steps (1 transitive via child-m); replacing child-m with
+        //    data.trim removes the transitive model site while direct count stays 0 == 0.
+        let (parent_cryst, rep_parent_cryst) = parse_and_validate(
+            r#"
+ritual: parent-m
+mana: {requests: 0}
+steps:
+  - id: call
+    operation: data.trim
+    arguments: {text: "ok"}
+"#,
+        );
+        let diff_cryst =
+            diff_revisions(&parent, &rep_parent, &parent_cryst, &rep_parent_cryst, &resolver);
+        assert!(!diff_cryst.model.removed_model_sites.is_empty());
+        assert_eq!(diff_cryst.model.base_model_step_count, 0);
+        assert_eq!(diff_cryst.model.candidate_model_step_count, 0);
+        assert_eq!(diff_cryst.kind, RevisionKind::Crystallization);
+
+        // 5. Kills foil-summonr-r3-ec36782e (L586 !added_effects.is_empty() && false)
+        //    AND foil-summonr-r3-b4b2017a (L592 !changed_input_types.is_empty() && false):
+        let (with_read_and_int, rep_ri) = parse_and_validate(
+            r#"
+ritual: identical
+reagents: {file: {select: [read_text]}}
+requires:
+  - {reagent: file, action: read_text, on: {root: /srv/test}}
+inputs: {x: integer}
+mana: {requests: 0, tool_calls: 2}
+steps:
+  - id: r
+    operation: file.read_text
+    arguments: {root: /srv/test, path: "README.md"}
+return:
+  out: "${steps.r.output}"
+"#,
+        );
+        let diff_ri = diff_revisions(&same_a, &rep_a, &with_read_and_int, &rep_ri, &|_, _| None);
+        assert!(diff_ri.risk_flags.contains(&"adds_effects".to_string()));
+        assert!(diff_ri.risk_flags.contains(&"changes_input_types".to_string()));
+
+        // 6. Kills foil-summonr-r3-59c7a61d (L596 !added_write_effects.is_empty() && false):
+        //    adding ONLY a write effect (no open_target, no user_only removed, no relaxed hold).
+        let (with_write, rep_write) = parse_and_validate(
+            r#"
+ritual: identical
+reagents: {file: {select: [write_text]}}
+requires:
+  - {reagent: file, action: write_text, on: {root: /srv/test}}
+inputs: {x: string}
+mana: {requests: 0, tool_calls: 2}
+steps:
+  - id: w
+    operation: file.write_text
+    arguments: {root: /srv/test, path: "out.txt", text: "${inputs.x}"}
+"#,
+        );
+        let diff_write = diff_revisions(&same_a, &rep_a, &with_write, &rep_write, &|_, _| None);
+        assert!(!diff_write.effects.added_write_effects.is_empty());
+        assert!(diff_write.effects.added_open_targets.is_empty());
+        assert!(diff_write.contract.user_only_removed.is_empty());
+        assert!(diff_write.effects.relaxed_holds.is_empty());
+        assert!(diff_write.requires_confirm);
+
+        // 7. Kills foil-summonr-r3-200e7092 (L597 || !added_open_targets.is_empty() -> &&):
+        //    adding ONLY open_target: true on an existing write step (so added_write_effects is empty).
+        let (with_open, rep_open) = parse_and_validate(
+            r#"
+ritual: identical
+reagents: {file: {select: [write_text]}}
+requires:
+  - {reagent: file, action: write_text, on: {root: /srv/test}}
+inputs: {x: string}
+mana: {requests: 0, tool_calls: 2}
+steps:
+  - id: w
+    operation: file.write_text
+    open_target: true
+    arguments: {root: /srv/test, path: "${inputs.x}", text: "hi"}
+"#,
+        );
+        let diff_open = diff_revisions(&with_write, &rep_write, &with_open, &rep_open, &|_, _| None);
+        assert!(diff_open.effects.added_write_effects.is_empty());
+        assert!(!diff_open.effects.added_open_targets.is_empty());
+        assert!(diff_open.requires_confirm);
+    }
+
+    #[test]
+    fn diff_effects_catches_step_rename_hold_bypass_and_model_vs_false_expr() {
+        // Base has one unheld write_log and one held write_prod to the same op.
+        let (base, rep_base) = parse_and_validate(
+            r#"
+ritual: dual-write
+reagents: {file: {select: [write_text]}}
+requires:
+  - {reagent: file, action: write_text, on: {root: /srv/test}}
+inputs: {p: string}
+mana: {requests: 0}
+steps:
+  - id: write_log
+    operation: file.write_text
+    hold: false
+    arguments: {root: /srv/test, path: "log.txt", text: "ok"}
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {root: /srv/test, path: "${inputs.p}", text: "prod"}
+"#,
+        );
+        // Candidate renames write_prod -> write_prod_v2 and removes hold: true.
+        let (cand, rep_cand) = parse_and_validate(
+            r#"
+ritual: dual-write
+reagents: {file: {select: [write_text]}}
+requires:
+  - {reagent: file, action: write_text, on: {root: /srv/test}}
+inputs: {p: string}
+mana: {requests: 0}
+steps:
+  - id: write_log
+    operation: file.write_text
+    hold: false
+    arguments: {root: /srv/test, path: "log.txt", text: "ok"}
+  - id: write_prod_v2
+    operation: file.write_text
+    arguments: {root: /srv/test, path: "${inputs.p}", text: "prod"}
+"#,
+        );
+        let diff = diff_revisions(&base, &rep_base, &cand, &rep_cand, &|_, _| None);
+        assert!(
+            !diff.effects.relaxed_holds.is_empty(),
+            "renaming held step alongside unheld sibling must still flag relaxed_holds"
+        );
+        assert!(diff.requires_confirm);
+
+        // hold: "model" vs hold: "false" / hold: "${inputs.flag}" must never be equated.
+        assert!(hold_is_relaxed(
+            &parse_hold_spec(Some(&json!("model"))),
+            &parse_hold_spec(Some(&json!("false")))
+        ));
+        assert!(hold_is_relaxed(
+            &parse_hold_spec(Some(&json!("model"))),
+            &parse_hold_spec(Some(&json!("${inputs.flag}")))
+        ));
+        assert!(hold_is_relaxed(
+            &parse_hold_spec(Some(&json!("${inputs.a}"))),
+            &parse_hold_spec(Some(&json!("${inputs.b}")))
+        ));
+        assert!(!hold_is_relaxed(
+            &parse_hold_spec(Some(&json!("model"))),
+            &parse_hold_spec(Some(&json!(true)))
+        ));
+        assert!(!hold_is_relaxed(
+            &parse_hold_spec(Some(&json!("model"))),
+            &parse_hold_spec(Some(&json!("model")))
+        ));
+    }
+
+    #[test]
+    fn diff_contract_and_mana_catch_removed_default_constraint_changes_and_bad_mana() {
+        let (base, rep_base) = parse_and_validate(
+            r#"
+ritual: contract-check
+inputs:
+  mode: {type: string, enum: [fast, safe], default: safe}
+  limit: {type: integer, min: 1, max: 10, default: 5}
+mana: {requests: 0, time: 10s}
+steps:
+  - id: t
+    operation: data.trim
+    arguments: {text: "${inputs.mode}"}
+return:
+  out: "${steps.t.output}"
+"#,
+        );
+        let (cand, rep_cand) = parse_and_validate(
+            r#"
+ritual: contract-check
+inputs:
+  mode: {type: string, enum: [fast, safe, turbo]}
+  limit: {type: integer, min: 1, max: 100, default: 5}
+mana: {requests: 0, time: 10s}
+steps:
+  - id: t
+    operation: data.trim
+    arguments: {text: "${inputs.mode}"}
+return:
+  out: "${steps.t.output}"
+"#,
+        );
+        let diff = diff_revisions(&base, &rep_base, &cand, &rep_cand, &|_, _| None);
+        assert!(
+            diff.contract.added_required_inputs.contains(&"mode".to_string()),
+            "removing default must mark input as added_required"
+        );
+        assert_eq!(diff.contract.changed_input_types.len(), 2);
+        assert!(!diff.contract.compatible);
+
+        // Unparseable candidate mana must fail closed as Widened.
+        let mut bad_mana = base.mana.clone();
+        bad_mana.time = Some("not-a-duration".into());
+        let md = diff_mana(&base.mana, &bad_mana);
+        assert_eq!(md.time.status, ManaChange::Widened);
+        assert!(md.any_widened);
     }
 }

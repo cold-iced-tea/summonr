@@ -407,6 +407,127 @@ const SPECS: &[Spec] = &[
         exits: &[(2, "cantrip is not strictly pure deterministic (`data.*` only, `mana.requests: 0`)"), (3, "no such cantrip")],
     },
     Spec {
+        verb: "temper",
+        usage: "temper CANDIDATE.json [repo PATH | --repo PATH] [--json]\n       Plain twins: bane = antigenic failure signature, temper = thymic selection gate, cantrip = zero-mana deterministic guard, wane = auto-demotion to advisory",
+        flags: &["--repo", "--json"],
+        examples: &[
+            "summonr temper ./candidate.json --repo . --json",
+            "summonr select ./candidate.json --repo . --json",
+        ],
+        data: &[
+            ("verdict", "`proof` (passed all 3 gates; eligible for owner offering) or `gilt` (shattered; fails closed)"),
+            ("gates", "positive_selection (target banes), negative_selection (clean graveyard epitaphs), boundary_equivalence (scry pierce exit 0 clear)"),
+        ],
+        exits: &[(2, "invalid candidate or ungrounded bane provenance"), (4, "owner principal required")],
+    },
+    Spec {
+        verb: "inquest",
+        usage: "inquest PETITION_ID [repo PATH | --repo PATH] [budget N | --budget N] [timeout DUR | --timeout DUR] [--json]\n       Plain twins: tally = hash-pinned primary evidence, hearsay = unpinned secondary prose claim, writ = indexed prior owner ruling, inquest = bounded zero-mana tool-backed verification tribunal",
+        flags: &["--repo", "--budget", "--timeout", "--json"],
+        examples: &[
+            "summonr inquest p-1234 --repo . --budget 4 --timeout 5s --json",
+            "summonr tribunal p-1234 --repo . --json",
+        ],
+        data: &[
+            ("format", "`petition-brief/1` with advisory_only authority (zero permit/deny power)"),
+            ("layer0.writs", "S7-redacted matching prior owner rulings (optional, 0 mana)"),
+            ("tallies", "hash-pinned primary evidence receipts from allowlisted read-only checks"),
+            ("hearsay_struck", "unpinned secondary prose claims excluded at 0 mana (`E_HEARSAY_EXCLUDED`)"),
+        ],
+        exits: &[(2, "non-allowlisted tool, path traversal, or invalid budget"), (3, "petition not found")],
+    },
+    Spec {
+        verb: "brace",
+        usage: "brace FAULT.json [repo PATH | --repo PATH] [--json]\n       Plain twins: tremor = near-miss precursor tag on a passing run (0-mana envelope violation), strain = rolling precursor stress score bound to aspect/symbol hashes, fault = rising-strain amber fault-line on scry terrain, brace = preemptive owner-approved hardening proposal before failure",
+        flags: &["--repo", "--json"],
+        examples: &[
+            "summonr brace ./fault.json --repo . --json",
+            "summonr harden ./fault.json --repo . --json",
+        ],
+        data: &[
+            ("offering_eligible", "true iff synthesized candidate passed 3-gate temper (`proof`); false if shattered (`gilt`)"),
+            ("activated", "always false — requires explicit owner permit via cantrip activation; never auto-activates hard ward"),
+        ],
+        exits: &[(2, "invalid fault spec or non-finite strain score"), (4, "owner principal required")],
+    },
+    Spec {
+        verb: "repute",
+        usage: "repute SUBJECT [--json]\n       Plain twins: wager = optional calibrated confidence stake in [0.0, 1.0] (UNKNOWN/abstain = zero wager & zero forfeit cost), repute = deterministic calibration score from cryptographically verified signed epitaphs/emends/blots, stipend = earned mana pool headroom (<= owner hard ceiling), forfeit = immediate high-wager penalty slashing stipend to floor & snapping ward back to always",
+        flags: &["--json"],
+        examples: &[
+            "summonr repute familiar-bot --json",
+            "summonr calibration familiar-bot --json",
+        ],
+        data: &[
+            ("format", "`summonr-actuarial/1` calibration snapshot for scry Governance Cockpit"),
+            ("repute", "rolling Brier calibration score in [0.0, 1.0] from signed epitaphs only"),
+            ("stipend", "earned mana headroom strictly clamped to <= owner_hard_ceiling"),
+            ("forfeited", "true when a high-wager blot/emend snapped ward back to `always` (`hold: true`)"),
+        ],
+        exits: &[(2, "invalid subject id")],
+    },
+    Spec {
+        verb: "apert",
+        usage: "apert open --cloister NAME [--for DUR] [--repo PATH] [--json]\n       apert close [--repo PATH] [--json]\n       apert status [--repo PATH] [--json]\n       Plain twins: cloister = stability-tier code boundary in .scry-wards.toml (outer daily-churn tier vs inner slow-clock kernel/crypto/codec/SCHEMA_VERSION tiers), apert = owner-opened change window in Rust (summonr auto-holds inward cloister writes outside an open apert, batches offerings, and verifies every vow before closing apert), orth = strict bijective wire boundary (marain + leyline rejecting loose prose, duplicate attributes, or unpinned payloads crossing cloister walls), vow = cross-cycle structural/behavioral invariant verified clear by scry pierce before apert closes",
+        flags: &["--cloister", "--for", "--repo", "--json"],
+        examples: &[
+            "summonr apert open --cloister inner-authority --for 30m --json",
+            "summonr window open cloister inner-authority for 30m",
+            "summonr apert close --repo . --json",
+            "summonr apert status --json",
+        ],
+        data: &[
+            ("format", "`summonr-apert/1` deterministic apert window state (`state/apert.json`)"),
+            ("status", "`open` or `closed` (expired windows fail closed)"),
+            ("batched_offerings", "inward cloister writes auto-held (`held_by: cloister_apert`) outside an open apert"),
+            ("report", "single-pass 0-token vow verification summary (`close_passes: 1`, `mana_spent: 0`)"),
+        ],
+        exits: &[
+            (2, "invalid cloister name, duration, or already closed"),
+            (4, "owner principal required (non-owner/familiar refused pre-transaction)"),
+            (15, "vow verification failed (glamour, unfathomed, or scry unavailable; fail-closed)"),
+        ],
+    },
+    Spec {
+        verb: "feint",
+        usage: "feint FOIL.json --simulate [--timeout DUR] [--json]\n       Plain twins: foil = AST-forged synthetic defect mutant carrying an unforgeable simulation marker (@foil sim=true), feint = bounded --simulate inoculation run executing foil mutants ahead of apert with zero live side effects, lapse = blind spot where existing guards/reviewers failed to catch a foil mutant (surfaced as dead-zone pockets on scry Dark Basalt Terrain), whet = inoculation sharpening pipeline feeding caught lapses into synthetic banes for summonr temper (proof | gilt)",
+        flags: &["--simulate", "--timeout", "--json"],
+        examples: &[
+            "summonr feint ./foil.json --simulate --timeout 5s --json",
+            "summonr inoculate ./foil.json simulating within 5s",
+        ],
+        data: &[
+            ("format", "`summonr-lapse/1` inoculation report for scry Dark Basalt Terrain"),
+            ("simulate", "always `true` (live execution is refused fail-closed)"),
+            ("live_side_effects", "always `false` (zero writes, zero real epitaphs, zero repute changes)"),
+            ("lapses", "missed blind spots persisted under `state/lapses/` (S7-redacted)"),
+        ],
+        exits: &[
+            (2, "missing --simulate, mutant count > 16, invalid timeout, or malformed foil JSON"),
+            (3, "foil file not found"),
+        ],
+    },
+    Spec {
+        verb: "whet",
+        usage: "whet LAPSE_ID [--repo PATH] [--json]\n       Plain twins: whet = inoculation sharpening pipeline feeding a caught lapse into a synthetic bane (pinned to foil_digest + lapse_id) routed through summonr temper (proof | gilt); still requires zero autoimmune false rejects on clean epitaphs, scry pierce == clear, and explicit owner approval before activating any cantrip",
+        flags: &["--repo", "--json"],
+        examples: &[
+            "summonr whet lapse-foil-1 --repo . --json",
+            "summonr sharpen lapse-foil-1 repo .",
+        ],
+        data: &[
+            ("lapse_id", "source blind-spot lapse ID"),
+            ("bane_id", "synthesized `synthetic_lapse` bane pinned to foil_digest"),
+            ("temper_report", "3-gate Thymic selection verdict (`proof` or `gilt`)"),
+            ("activated", "always `false` (explicit owner approval required before activation)"),
+        ],
+        exits: &[
+            (2, "invalid lapse ID"),
+            (3, "lapse not found"),
+            (4, "owner principal required"),
+        ],
+    },
+    Spec {
         verb: "job",
         usage: "queue create FILE | work NAME | status NAME | item NAME ITEM | retry NAME ITEM [--json]",
         flags: &["--json"],

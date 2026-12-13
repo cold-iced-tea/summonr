@@ -527,6 +527,20 @@ impl Core {
             )));
         }
         let caller = require_principal()?;
+        if !matches!(caller, PrincipalId::Owner) {
+            if !self.visible_to(&caller, &pid) {
+                return Err(RpcErr::not_found(format!("no principal `{pid}`")));
+            }
+            let subtree = {
+                let db = self.db.lock().unwrap();
+                effective_subtree_in(&db, &caller)
+            };
+            if pid == caller || !subtree.contains(&pid) {
+                return Err(deny(format!(
+                    "principal `{caller}` may only modify scopes of strict descendants in its subtree, not `{pid}`"
+                )));
+            }
+        }
         let row = self
             .principal_row(&pid)?
             .ok_or_else(|| RpcErr::not_found(format!("no principal `{pid}`")))?;

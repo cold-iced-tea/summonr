@@ -143,14 +143,20 @@ pub struct StrandDiff {
     pub first_divergence: Option<(usize, usize, String)>,
 }
 
+fn saturating_u64_diff(a: u64, b: u64) -> i64 {
+    let diff = i128::from(a) - i128::from(b);
+    diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 pub fn diff_strands(primary: &Strand, baseline: &Strand) -> StrandDiff {
     let version_diff = match (primary.version, baseline.version) {
         (Some(a), Some(b)) if a != b => Some(format!("v{a} vs baseline v{b}")),
         _ => None,
     };
-    let token_delta = primary.total_tokens as i64 - baseline.total_tokens as i64;
-    let duration_delta_ms = primary.total_duration_ms as i64 - baseline.total_duration_ms as i64;
-    let bead_delta = primary.beads.len() as i64 - baseline.beads.len() as i64;
+    let token_delta = saturating_u64_diff(primary.total_tokens, baseline.total_tokens);
+    let duration_delta_ms =
+        saturating_u64_diff(primary.total_duration_ms, baseline.total_duration_ms);
+    let bead_delta = saturating_u64_diff(primary.beads.len() as u64, baseline.beads.len() as u64);
 
     let mut first_divergence = None;
     let n = primary.beads.len().min(baseline.beads.len());
@@ -365,9 +371,9 @@ pub fn build_strand(record_env: &Value, logs_env: &Value) -> Strand {
         .as_str()
         .or_else(|| rec["hash"].as_str())
         .map(String::from);
-    let receipt_verified = rec["verified"]
-        .as_bool()
-        .or_else(|| epitaph_hash.as_ref().map(|_| true));
+    // Never fabricate `Some(true)` from the mere presence of an epitaph hash;
+    // only report verified when explicit cryptographic verification succeeded.
+    let receipt_verified = rec["verified"].as_bool();
 
     let events: Vec<&Value> = logs_env["data"]["events"]
         .as_array()
@@ -394,7 +400,7 @@ pub fn build_strand(record_env: &Value, logs_env: &Value) -> Strand {
         let text = ev["text"].as_str().unwrap_or("").to_string();
         let data = &ev["data"];
         let dt = prev_ts
-            .map(|p| (ts - p).max(0) as u64)
+            .map(|p| ts.saturating_sub(p).max(0) as u64)
             .unwrap_or(0);
         if ts > 0 {
             prev_ts = Some(ts);
@@ -405,7 +411,8 @@ pub fn build_strand(record_env: &Value, logs_env: &Value) -> Strand {
             .or_else(|| {
                 let p = data["prompt_tokens"].as_u64().unwrap_or(0);
                 let c = data["completion_tokens"].as_u64().unwrap_or(0);
-                (p + c > 0).then_some(p + c)
+                let sum = p.saturating_add(c);
+                (sum > 0).then_some(sum)
             })
             .unwrap_or(0);
         total_tokens = total_tokens.saturating_add(tokens);

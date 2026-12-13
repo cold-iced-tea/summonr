@@ -91,4 +91,27 @@ mod tests {
             assert!(serde_json::from_value::<WindowDesign>(invalid).is_err());
         }
     }
+
+    #[test]
+    fn whet_r31_exact_label_64_and_masthead_5_boundaries() {
+        // Kills foil-summonr-6616616e (L43: s.chars().count() <= 64 -> < 64)
+        // Kills foil-summonr-ee088a44 (L65: rows.len() <= 5 -> < 5)
+        let exact_label = "x".repeat(64);
+        let exact_masthead = vec![exact_label.clone(); 5];
+        let val = json!({
+            "title": exact_label,
+            "masthead": exact_masthead,
+        });
+        let design: WindowDesign =
+            serde_json::from_value(val).expect("64-char label and 5-row masthead must be accepted");
+        assert_eq!(design.title.chars().count(), 64);
+        assert_eq!(design.masthead.len(), 5);
+    }
+
+    #[test]
+    fn whet_r33_accent_rejects_seven_char_non_hex_and_short_hex() {
+        // Kills foil-summonr-8cfb1fc0 (L57: s.len() == 7 && s.starts_with('#') -> ||)
+        assert!(serde_json::from_value::<WindowDesign>(json!({"accent": "1234567"})).is_err());
+        assert!(serde_json::from_value::<WindowDesign>(json!({"accent": "#fff"})).is_err());
+    }
 }

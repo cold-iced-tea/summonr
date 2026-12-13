@@ -161,24 +161,28 @@ impl Core {
     }
 
     pub(super) fn org_init(&self, p: Value) -> Result<Value, RpcErr> {
+        const MAX_ROOT_PUB_BYTES: u64 = 4096;
         let OrgInit { root_key } = requests::decode_raw(p)?;
         let root_pub = PublicKey::parse(&root_key).map_err(RpcErr::invalid)?;
 
         let pinned_path = self.paths.config.join("root.pub");
+        let pinned_text =
+            crate::util::read_bounded_regular_string(&pinned_path, MAX_ROOT_PUB_BYTES)
+                .map_err(|e| RpcErr::invalid(format!("cannot read root.pub: {e}")))?;
+        let pin_exists = if let Some(text) = pinned_text {
+            let existing = PublicKey::parse(&text).map_err(RpcErr::invalid)?;
+            if existing.id() != root_pub.id() {
+                return Err(RpcErr::conflict(
+                    "config/root.pub is already pinned to a different root key",
+                ));
+            }
+            true
+        } else {
+            false
+        };
+
         let mut created_pin = false;
         let commit = self.db.tx(|tx| {
-            let pin_exists = pinned_path.exists();
-            if pin_exists {
-                let text = std::fs::read_to_string(&pinned_path)
-                    .map_err(|e| RpcErr::invalid(format!("cannot read root.pub: {e}")))?;
-                let existing = PublicKey::parse(&text).map_err(RpcErr::invalid)?;
-                if existing.id() != root_pub.id() {
-                    return Err(RpcErr::conflict(
-                        "config/root.pub is already pinned to a different root key",
-                    ));
-                }
-            }
-
             let already: i64 = tx.query_row("SELECT COUNT(*) FROM org_state WHERE id=1", [], |r| {
                 r.get(0)
             })?;
@@ -403,28 +407,42 @@ impl Core {
                     } else {
                         format!("operator:{}", charter.parent)
                     };
-                    let mut local_scope = crate::scope::LocalScope {
-                        pacts: if charter.scope.allows_rpc("pact_call") {
-                            vec!["*".into()]
-                        } else {
-                            Vec::new()
-                        },
-                        providers: if charter.scope.allows_rpc("attune.probe") {
-                            vec!["*".into()]
-                        } else {
-                            Vec::new()
-                        },
-                        paths: existing
-                            .as_ref()
-                            .map(|ex| ex.local_scope.paths.clone())
-                            .unwrap_or_default(),
-                        op_effect: None,
+                    let charter_pacts = if charter.scope.allows_rpc("pact_call") {
+                        vec!["*".into()]
+                    } else {
+                        Vec::new()
                     };
-                    if let Some(ref ex) = existing {
-                        if !ex.local_scope.pacts.is_empty() && !local_scope.pacts.is_empty() {
-                            local_scope.pacts = local_scope.pacts.clone();
+                    let charter_providers = if charter.scope.allows_rpc("attune.probe") {
+                        vec!["*".into()]
+                    } else {
+                        Vec::new()
+                    };
+                    // Preserve narrowed local `pacts`, `providers`, `paths`, and `op_effect`
+                    // across re-chartering, intersecting with the new charter's RPC permissions
+                    // so re-chartering can never silently escalate narrowed scopes to wildcard.
+                    let local_scope = if let Some(ref ex) = existing {
+                        crate::scope::LocalScope {
+                            pacts: if charter_pacts.is_empty() {
+                                Vec::new()
+                            } else {
+                                ex.local_scope.pacts.clone()
+                            },
+                            providers: if charter_providers.is_empty() {
+                                Vec::new()
+                            } else {
+                                ex.local_scope.providers.clone()
+                            },
+                            paths: ex.local_scope.paths.clone(),
+                            op_effect: ex.local_scope.op_effect.clone(),
                         }
-                    }
+                    } else {
+                        crate::scope::LocalScope {
+                            pacts: charter_pacts,
+                            providers: charter_providers,
+                            paths: Vec::new(),
+                            op_effect: None,
+                        }
+                    };
                     let created = existing.as_ref().map(|ex| ex.created).unwrap_or(now);
                     let revoked = existing.as_ref().and_then(|ex| ex.revoked);
                     super::principal::principal_upsert_in(
@@ -595,32 +613,47 @@ impl Core {
     }
 
     pub(super) fn org_tree(&self) -> Result<Value, RpcErr> {
-        let db = self.db.lock().unwrap();
-        let (root_key, status): (String, String) = db
-            .query_row(
-                "SELECT root_key, status FROM org_state WHERE id=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                RpcErr::invalid("organization mode is not initialized; run `org init` first")
-            })?;
+        let who = principal::require_principal()?;
+        let see_all = self.can_see_all(&who);
+        let (root_key, status, rows): (String, String, Vec<(String, String, String)>) = {
+            let db = self.db.lock().unwrap();
+            let (root_key, status): (String, String) = db
+                .query_row(
+                    "SELECT root_key, status FROM org_state WHERE id=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    RpcErr::invalid("organization mode is not initialized; run `org init` first")
+                })?;
+
+            let mut st = db.prepare(
+                "SELECT c.payload, c.sig, c.hash
+                 FROM charters c
+                 JOIN (SELECT name, MAX(seq) AS max_seq FROM charters GROUP BY name) latest
+                   ON c.name = latest.name AND c.seq = latest.max_seq
+                 ORDER BY c.name",
+            )?;
+            let rows: Vec<(String, String, String)> = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?;
+            (root_key, status, rows)
+        };
         let root_pub = PublicKey::parse(&root_key).map_err(RpcErr::invalid)?;
 
-        let mut st = db.prepare(
-            "SELECT c.payload, c.sig, c.hash
-             FROM charters c
-             JOIN (SELECT name, MAX(seq) AS max_seq FROM charters GROUP BY name) latest
-               ON c.name = latest.name AND c.seq = latest.max_seq
-             ORDER BY c.name",
-        )?;
-        let rows: Vec<(String, String, String)> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<_, _>>()?;
         let mut nodes = Vec::with_capacity(rows.len());
         for (payload, sig, hash) in rows {
             let c = decode_charter(&payload, &sig)?;
+            if !see_all {
+                let pid = match c.kind {
+                    Kind::Summoner => principal::PrincipalId::Operator(c.name.clone()),
+                    Kind::Familiar => principal::PrincipalId::Familiar(c.name.clone()),
+                };
+                if !self.visible_to(&who, &pid) {
+                    continue;
+                }
+            }
             nodes.push(json!({
                 "name": c.name,
                 "kind": c.kind,

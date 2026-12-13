@@ -453,10 +453,89 @@ impl Core {
         } else {
             None
         };
+        let pool_ritual = format!("session:{}", s.id);
+        let pool_caller = who.to_string();
+        self.check_pools_admissible(&pool_ritual, &pool_caller, crate::util::PoolKind::Production)?;
+        let own_caps = super::pools::PoolCaps {
+            cost_microusd: max_cost_microusd.map(|m| m.saturating_sub(s.used_cost_microusd)),
+            tokens: s.mana.tokens.map(|m| m.saturating_sub(s.used_tokens)),
+            requests: s.mana.requests.map(|m| m.saturating_sub(s.used_requests)),
+            time_ms: timeout.map(|d| d.as_millis() as u64),
+        };
+        let draw_id = format!("session:{}:turn:{}", s.id, s.used_requests + 1);
+        let (pool_caps, _pool_draws) = self.draw_pools_caps(
+            &draw_id,
+            &pool_ritual,
+            "",
+            &pool_caller,
+            own_caps,
+            crate::util::PoolKind::Production,
+        );
+        if pool_caps.cost_microusd.is_some() && pricing.is_none() {
+            self.release_pool_draws(&draw_id);
+            return Err(RpcErr::new(
+                "failed",
+                11,
+                format!("model `{model}` has no entry in config.yaml `pricing:` and a matching spending pool has a cost limit"),
+            ));
+        }
+        if pool_caps.requests == Some(0) {
+            self.release_pool_draws(&draw_id);
+            return Err(RpcErr::new(
+                "exhausted",
+                10,
+                "spending pool request budget exhausted",
+            ));
+        }
+        if pool_caps.tokens == Some(0) {
+            self.release_pool_draws(&draw_id);
+            return Err(RpcErr::new(
+                "exhausted",
+                10,
+                "spending pool token budget exhausted",
+            ));
+        }
+        if pool_caps.cost_microusd == Some(0) {
+            self.release_pool_draws(&draw_id);
+            return Err(RpcErr::new(
+                "exhausted",
+                10,
+                "spending pool cost budget exhausted",
+            ));
+        }
+        if pool_caps.time_ms == Some(0) {
+            self.release_pool_draws(&draw_id);
+            return Err(RpcErr::new(
+                "exhausted",
+                10,
+                "spending pool time budget exhausted",
+            ));
+        }
+        let effective_timeout = match (timeout, pool_caps.time_ms) {
+            (Some(a), Some(b)) => Some(a.min(Duration::from_millis(b))),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(Duration::from_millis(b)),
+            (None, None) => None,
+        };
+        let effective_usage_capped =
+            usage_capped || pool_caps.tokens.is_some() || pool_caps.cost_microusd.is_some();
+
         let schema = match p.schema {
             Some(sc) => {
-                let expanded = ritual::expand_schema(sc).map_err(RpcErr::invalid)?;
-                let inlined = crate::schema::inline_refs(&expanded).map_err(RpcErr::invalid)?;
+                let expanded = match ritual::expand_schema(sc) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.release_pool_draws(&draw_id);
+                        return Err(RpcErr::invalid(e));
+                    }
+                };
+                let inlined = match crate::schema::inline_refs(&expanded) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.release_pool_draws(&draw_id);
+                        return Err(RpcErr::invalid(e));
+                    }
+                };
                 Some(inlined)
             }
             None => None,
@@ -488,10 +567,19 @@ impl Core {
         } else {
             user_parts.join("\n\n")
         };
-        let remaining_tokens = s.mana.tokens.map(|m| m.saturating_sub(s.used_tokens));
+        let remaining_tokens = match (
+            s.mana.tokens.map(|m| m.saturating_sub(s.used_tokens)),
+            pool_caps.tokens,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         if let Some((estimated, remaining)) = exec::estimated_prompt_overrun(&system, &user, remaining_tokens) {
+            self.release_pool_draws(&draw_id);
             return Err(RpcErr::new("exhausted", 10, format!(
-                "estimated prompt size (~{estimated} tokens) exceeds remaining session token mana ({remaining})"
+                "estimated prompt size (~{estimated} tokens) exceeds remaining session/pool token budget ({remaining})"
             )));
         }
 
@@ -502,7 +590,7 @@ impl Core {
             .ok()
             .and_then(|(p, m)| backend::attunement_for(p, m))
             .and_then(|l| l.schema);
-        let context_budget = backend::check_context_window(
+        let context_budget = match backend::check_context_window(
             &self.cfg,
             &model,
             &s.settings,
@@ -513,9 +601,14 @@ impl Core {
             0,
             cap,
             false,
-            timeout,
-        )
-        .map_err(|over| RpcErr::new("context_window_exceeded", 11, over.message))?;
+            effective_timeout,
+        ) {
+            Ok(b) => b,
+            Err(over) => {
+                self.release_pool_draws(&draw_id);
+                return Err(RpcErr::new("context_window_exceeded", 11, over.message));
+            }
+        };
 
         // Failed backend attempts still consume request mana.
         s.used_requests += 1;
@@ -528,8 +621,9 @@ impl Core {
             )
             .map_err(storage_error)?;
 
+        let turn_started = now_ms();
         let base_url = self.cfg.backend_url_for(&model);
-        let resp = backend::chat(
+        let resp = match backend::chat(
             &base_url,
             &model,
             backend::ChatReq {
@@ -539,21 +633,41 @@ impl Core {
                 schema: schema.as_ref(),
                 schema_order: None,
                 settings: &s.settings,
-                timeout,
+                timeout: effective_timeout,
                 max_output_tokens: remaining_tokens,
                 provider_output_tokens: self.cfg.provider_output_cap(&model),
                 context_window: context_budget.map(|b| b.window.tokens),
                 images: &[],
                 resident: self.cfg.is_resident(&model),
             },
-        )
-        .map_err(|e| RpcErr::new("backend_failed", 11, e))?;
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let turn_elapsed_ms = now_ms().saturating_sub(turn_started).max(0) as u64;
+                self.settle_session_pool_draw(&draw_id, 0, 0, 1, turn_elapsed_ms);
+                return Err(RpcErr::new("backend_failed", 11, e));
+            }
+        };
 
         // Charge tokens & cost before validating the output so a schema failure
         // never becomes a free retry, and reject post-response overruns.
+        let turn_elapsed_ms = now_ms().saturating_sub(turn_started).max(0) as u64;
         let turn_tokens = resp.prompt_tokens.saturating_add(resp.output_tokens);
         let (turn_cost, _) = exec::model_turn_cost(pricing.as_ref(), &resp)
             .map_err(|e| RpcErr::new("failed", 11, e))?;
+        let pool_charge_cost = turn_cost.unwrap_or_else(|| pool_caps.cost_microusd.unwrap_or(0));
+        let pool_charge_tokens = if resp.token_confidence == "unknown" {
+            pool_caps.tokens.unwrap_or(turn_tokens)
+        } else {
+            turn_tokens
+        };
+        self.settle_session_pool_draw(
+            &draw_id,
+            pool_charge_cost,
+            pool_charge_tokens,
+            1,
+            turn_elapsed_ms,
+        );
         s.usage_unknown |= resp.token_confidence == "unknown";
         s.cost_unknown |= turn_cost.is_none();
         s.used_tokens = s.used_tokens.saturating_add(turn_tokens);
@@ -566,11 +680,35 @@ impl Core {
                 params![s.id, s.used_tokens as i64, s.used_cost_microusd as i64, s.usage_unknown, s.cost_unknown],
             )
             .map_err(storage_error)?;
-        exec::check_model_response("bid", &model, &s.settings, cap, &resp, usage_capped)
+        exec::check_model_response("bid", &model, &s.settings, cap, &resp, effective_usage_capped)
             .map_err(|e| match e {
                 reagent::Fail::Invalid(message) => RpcErr::invalid(message),
                 other => RpcErr::new("failed", 11, other.message()),
             })?;
+        if let Some(pool_tok_cap) = pool_caps.tokens {
+            if turn_tokens > pool_tok_cap {
+                return Err(RpcErr::new(
+                    "exhausted",
+                    10,
+                    format!(
+                        "spending pool token budget exhausted ({turn_tokens}/{pool_tok_cap})"
+                    ),
+                ));
+            }
+        }
+        if let Some(pool_cost_cap) = pool_caps.cost_microusd {
+            if turn_cost.unwrap_or(0) > pool_cost_cap {
+                return Err(RpcErr::new(
+                    "exhausted",
+                    10,
+                    format!(
+                        "spending pool cost budget exceeded ({}/{})",
+                        crate::util::fmt_cost_microusd(turn_cost.unwrap_or(0)),
+                        crate::util::fmt_cost_microusd(pool_cost_cap)
+                    ),
+                ));
+            }
+        }
         if let Some(max_tok) = s.mana.tokens {
             if s.used_tokens > max_tok {
                 return Err(RpcErr::new(
@@ -686,23 +824,30 @@ impl Core {
         let who = principal::require_principal()?;
         let request: requests::SessionInscribe = decode(request)?;
         let session = self.load_session(&request.session)?;
+        Self::require_open(&session)?;
         if session.turns.is_empty() {
             return Err(RpcErr::invalid(format!(
                 "session `{}` has no turns; run `bid` before inscribing",
                 session.id
             )));
         }
+        let escape_template_literal = |raw: &str| raw.replace("${", "$${");
+        let escaped_instructions = if session.system_prompt.is_empty() {
+            None
+        } else {
+            Some(escape_template_literal(&session.system_prompt))
+        };
         let mut steps = Vec::with_capacity(session.turns.len());
         // Each retained bid becomes a fresh model call when the ritual is invoked.
         for (index, turn) in session.turns.iter().enumerate() {
             let step_id = format!("turn_{}", index + 1);
-            let prompt = turn["prompt"].as_str().unwrap_or("");
+            let prompt = escape_template_literal(turn["prompt"].as_str().unwrap_or(""));
             let mut model_call = json!({"prompt": prompt});
             if !session.bindings.is_empty() && index == 0 {
                 model_call["bind"] = json!(session.bindings.keys().collect::<Vec<_>>());
             }
-            if !session.system_prompt.is_empty() {
-                model_call["instructions"] = json!(session.system_prompt);
+            if let Some(ref instructions) = escaped_instructions {
+                model_call["instructions"] = json!(instructions);
             }
             if turn["schema"].is_object() {
                 model_call["schema"] = turn["schema"].clone();
@@ -722,7 +867,12 @@ impl Core {
             "return": {"output": format!("${{steps.{final_step}.output}}")},
         }))
         .map_err(|e| RpcErr::invalid(e.to_string()))?;
-        ritual::prepare(&mut definition, Path::new("."), &self.resolver()).map_err(RpcErr::invalid)?;
+        ritual::prepare_with_reader(&mut definition, &self.resolver(), &|rel| {
+            Err(format!(
+                "session_inscribe does not allow relative file references (`{rel}`)"
+            ))
+        })
+        .map_err(RpcErr::invalid)?;
         let effects =
             ritual::validate_ritual(&definition, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
                 .map_err(|errs| RpcErr::invalid(errs.join("\n  ")))?

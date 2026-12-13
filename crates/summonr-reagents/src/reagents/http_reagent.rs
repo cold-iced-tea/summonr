@@ -35,8 +35,18 @@ fn request_url(args: &Value) -> Result<url::Url, Fail> {
     parse_url(text).map_err(Fail::Invalid)
 }
 fn host_matches(pattern: &str, host: &str) -> bool {
-    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let p = pattern
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if let Some(suffix) = p.strip_prefix("*.") {
         h == suffix || h.ends_with(&format!(".{suffix}"))
     } else {
@@ -99,6 +109,14 @@ fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
                 );
                 return is_non_public_ip(std::net::IpAddr::V4(v4));
             }
+            // RFC 2765 IPv4-translated (::ffff:0:0/96)
+            if s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
+                return true;
+            }
+            // RFC 4380 Teredo tunneling (2001:0000::/32)
+            if s[0] == 0x2001 && s[1] == 0x0000 {
+                return true;
+            }
             let seg0 = s[0];
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -110,7 +128,7 @@ fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-struct PinnedResolver(Vec<std::net::SocketAddr>);
+pub(crate) struct PinnedResolver(pub(crate) Vec<std::net::SocketAddr>);
 
 impl ureq::Resolver for PinnedResolver {
     fn resolve(&self, _netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
@@ -188,7 +206,7 @@ where
     Ok(None)
 }
 
-fn resolve_egress(
+pub(crate) fn resolve_egress(
     cfg: Option<&crate::util::Config>,
     u: &url::Url,
 ) -> Result<Option<Vec<std::net::SocketAddr>>, Fail> {
@@ -197,11 +215,43 @@ fn resolve_egress(
     })
 }
 
+/// RFC 9110 `tchar` token validation for HTTP header names: rejects empty names,
+/// `:`, whitespace, CR/LF, NUL, and non-token control characters.
+pub(crate) fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Rejects CR, LF, NUL, DEL, and non-HTAB ASCII control characters in HTTP header values.
+pub(crate) fn is_valid_http_header_value(val: &str) -> bool {
+    !val.bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
 pub fn check_egress(cfg: Option<&crate::util::Config>, u: &url::Url) -> Result<(), Fail> {
     resolve_egress(cfg, u).map(|_| ())
 }
 
-fn is_forbidden_header(name: &str, auth_header: Option<&str>) -> bool {
+pub(crate) fn is_forbidden_header(name: &str, auth_header: Option<&str>) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     if matches!(
         lower.as_str(),
@@ -348,7 +398,10 @@ impl Reagent for Http {
         }
         if let Some(hdrs) = args.get("headers").and_then(Value::as_object) {
             for (k, v) in hdrs {
-                if !v.is_string() || k.contains('\r') || k.contains('\n') {
+                let Some(vs) = v.as_str() else {
+                    return Err(Fail::Invalid(format!("invalid HTTP header `{k}`")));
+                };
+                if !is_valid_http_header_name(k) || !is_valid_http_header_value(vs) {
                     return Err(Fail::Invalid(format!("invalid HTTP header `{k}`")));
                 }
                 if is_forbidden_header(k, auth_header) {
@@ -356,6 +409,14 @@ impl Reagent for Http {
                         "HTTP header `{k}` cannot be set by a ritual"
                     )));
                 }
+            }
+        }
+        if let Some(idem_val) = args.get("idempotency_key").filter(|v| !v.is_null()) {
+            let Some(idem) = idem_val.as_str() else {
+                return Err(Fail::Invalid("invalid HTTP idempotency_key".into()));
+            };
+            if !is_valid_http_header_value(idem) {
+                return Err(Fail::Invalid("invalid HTTP idempotency_key".into()));
             }
         }
         Ok(())
@@ -846,5 +907,77 @@ mod tests {
             started.elapsed()
         );
         drop(server);
+    }
+
+    #[test]
+    fn http_authorize_rejects_header_value_and_idempotency_crlf_and_bad_names() {
+        let mut cfg = crate::util::Config::default();
+        cfg.egress.block_private_ips = false;
+        let origin = "http://127.0.0.1:9999";
+        let url = "http://127.0.0.1:9999/api";
+        let grants = vec![reagent::need("http", "post", &[("origin", origin)], &[])];
+        let selected = std::sync::Mutex::new(std::collections::HashSet::new());
+        let auth = Authority {
+            grants: &grants,
+            deadline: None,
+            on_item: None,
+            selected: &selected,
+            expected_digest: None,
+            config: Some(&cfg),
+            summon_id: None,
+            floor: None,
+        };
+        for bad_args in [
+            json!({"url": url, "headers": {"X-Note": "ok\r\nAuthorization: Bearer forged"}}),
+            json!({"url": url, "headers": {"X-Note": "ok\nX-Injected: 1"}}),
+            json!({"url": url, "headers": {"X-Note": "ok\0null"}}),
+            json!({"url": url, "headers": {"X-Bad:Name": "ok"}}),
+            json!({"url": url, "headers": {"X Bad": "ok"}}),
+            json!({"url": url, "idempotency_key": "k1\r\nCookie: admin=1"}),
+            json!({"url": url, "idempotency_key": "k1\nX-Evil: 1"}),
+        ] {
+            let err = Http.authorize(None, "post", &bad_args, &auth).unwrap_err();
+            assert!(matches!(err, Fail::Invalid(_)), "expected Invalid for {bad_args}, got {err:?}");
+        }
+        // Clean headers and idempotency_key pass.
+        Http.authorize(
+            None,
+            "post",
+            &json!({"url": url, "headers": {"X-Note": "ok"}, "idempotency_key": "ik-clean-1"}),
+            &auth,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn egress_strips_ipv6_brackets_and_blocks_rfc2765_and_teredo() {
+        let mut cfg = crate::util::Config::default();
+        cfg.egress.block_private_ips = false;
+        cfg.egress.deny_hosts = vec!["[::1]".into()];
+        let u = parse_url("http://[::1]:8080/").unwrap();
+        let err = check_egress(Some(&cfg), &u).unwrap_err();
+        assert!(matches!(err, Fail::Denied(_)), "expected bracketed IPv6 deny_hosts match, got {err:?}");
+
+        let mut cfg_priv = crate::util::Config::default();
+        cfg_priv.egress.block_private_ips = true;
+        for blocked in [
+            "http://[::ffff:0:127.0.0.1]/",
+            "http://[::ffff:0:169.254.169.254]/",
+            "http://[2001:0000::1]/",
+            "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/",
+        ] {
+            let u = parse_url(blocked).unwrap();
+            let err = check_egress(Some(&cfg_priv), &u).unwrap_err();
+            assert!(matches!(err, Fail::Denied(_)), "expected {blocked} to be blocked, got {err:?}");
+        }
+    }
+
+    #[test]
+    fn whet_r33_is_non_public_ip_cgnat_100_64_distinction() {
+        // Kills foil-summonr-8813bb93 (L68: o[0] == 100 && (o[1] & 0b1100_0000) == 64 -> !=)
+        let cgnat = std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 1));
+        let public_64 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 64, 0, 1));
+        assert!(is_non_public_ip(cgnat), "100.64.0.1 (CGNAT) must be non-public");
+        assert!(!is_non_public_ip(public_64), "1.64.0.1 must be public");
     }
 }

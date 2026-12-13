@@ -56,14 +56,13 @@ pub(crate) fn cantrip_command(op: &Op, client: &mut Client) -> i32 {
                     |_| {},
                 );
             };
-            let definition = match std::fs::read_to_string(file) {
+            let definition = match super::output::read_regular_file_to_string(
+                file,
+                super::output::MAX_CLI_FILE_BYTES,
+            ) {
                 Ok(text) => text,
                 Err(e) => {
-                    return finish(
-                        Err(RpcErr::not_found(format!("cannot read `{file}`: {e}"))),
-                        op.json,
-                        |_| {},
-                    );
+                    return finish(Err(e), op.json, |_| {});
                 }
             };
             let res = client.call("cantrip_learn", json!({"definition": definition}));

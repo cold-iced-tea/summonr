@@ -26,6 +26,7 @@ impl Validate for AttuneProbe {}
 
 impl Core {
     pub(super) fn attune_probe(&self, params: Value) -> Result<Value, RpcErr> {
+        let who = super::principal::require_principal()?;
         let params: AttuneProbe = decode(params)?;
         if let Some(familiar) = params.familiar {
             return Err(RpcErr::new(
@@ -34,6 +35,8 @@ impl Core {
                 format!("familiar `{familiar}` is not authorized to attune providers"),
             ));
         }
+        let (provider, _) = backend::split_model(&params.model).map_err(RpcErr::invalid)?;
+        self.authorize(&who, &super::principal::Act::Attune { provider })?;
         self.attune_probe_model(&params.model, None)
     }
 

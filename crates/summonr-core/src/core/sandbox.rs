@@ -96,6 +96,15 @@ fn existing_directory(path: &Path) -> Result<bool, RpcErr> {
     Ok(true)
 }
 
+fn path_utf8(path: &Path) -> Result<&str, RpcErr> {
+    path.to_str().ok_or_else(|| {
+        RpcErr::invalid(format!(
+            "sandbox: path {} must be UTF-8",
+            path.display()
+        ))
+    })
+}
+
 fn check_copied_tree(root: &Path) -> Result<(), RpcErr> {
     if !existing_directory(root)? {
         return Err(RpcErr::invalid(format!(
@@ -113,6 +122,11 @@ fn check_copied_tree(root: &Path) -> Result<(), RpcErr> {
             }
             if kind.is_dir() {
                 dirs.push(entry.path());
+            } else if !kind.is_file() {
+                return Err(RpcErr::invalid(format!(
+                    "sandbox: unsupported special file at {}",
+                    entry.path().display()
+                )));
             }
         }
     }
@@ -235,7 +249,8 @@ impl Sandbox {
             // Committed history only: a bare copy stands in for the remote,
             // and the checkout is cloned from it, so pushes stay here too.
             let bare = dir.join("remotes").join(format!("{i}.git"));
-            let bare_s = bare.to_str().unwrap();
+            let bare_s = path_utf8(&bare)?;
+            let real_s = path_utf8(&real)?;
             git(
                 &dir,
                 &[
@@ -244,12 +259,12 @@ impl Sandbox {
                     "--quiet",
                     "--no-local",
                     "--",
-                    real.to_str().unwrap(),
+                    real_s,
                     bare_s,
                 ],
             )?;
             let main = temp_parent.join(leaf);
-            let main_s = main.to_str().unwrap();
+            let main_s = path_utf8(&main)?;
             git(
                 &dir,
                 &[
@@ -294,6 +309,7 @@ impl Sandbox {
                         root.display()
                     )));
                 }
+                check_copied_tree(&root)?;
                 if let Some(parent) = copy.parent() {
                     fs::create_dir_all(parent).map_err(fs_error)?;
                 }
@@ -330,9 +346,38 @@ impl Sandbox {
         Ok(sb)
     }
 
+    fn rewrite_confined_token(&self, token: &str) -> Option<String> {
+        use std::path::Component;
+        if token.starts_with('/') {
+            let rewritten = self.rewrite_str(token);
+            return (rewritten != token).then_some(rewritten);
+        }
+        if let Some((prefix, val)) = token.split_once('=') {
+            if val.starts_with('/') {
+                let rewritten = self.rewrite_str(val);
+                return (rewritten != val).then(|| format!("{prefix}={rewritten}"));
+            }
+            if Path::new(val)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return None;
+            }
+            return Some(token.to_string());
+        }
+        if Path::new(token)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        Some(token.to_string())
+    }
+
     /// The configuration the sandbox's core runs with: only the cloned
     /// repositories (at their copies), only commands whose working
-    /// directory is inside the sandbox, everything else as configured.
+    /// directory, program, and static arguments stay inside the sandbox,
+    /// everything else as configured.
     pub fn config(&self, cfg: &Config) -> Config {
         let mut c = cfg.clone();
         c.repos = cfg
@@ -351,11 +396,20 @@ impl Sandbox {
             .iter()
             .filter_map(|(n, cmd)| {
                 let cwd = self.rewrite_str(&cmd.cwd);
-                (cwd != cmd.cwd).then(|| {
-                    let mut cmd = cmd.clone();
-                    cmd.cwd = cwd;
-                    (n.clone(), cmd)
-                })
+                if cwd == cmd.cwd {
+                    return None;
+                }
+                let program = self.rewrite_confined_token(&cmd.program)?;
+                let args = cmd
+                    .args
+                    .iter()
+                    .map(|a| self.rewrite_confined_token(a))
+                    .collect::<Option<Vec<_>>>()?;
+                let mut cmd = cmd.clone();
+                cmd.cwd = cwd;
+                cmd.program = program;
+                cmd.args = args;
+                Some((n.clone(), cmd))
             })
             .collect();
         c
@@ -707,5 +761,116 @@ mod tests {
             fs::read_to_string(mapped_parent.join("existing.txt")).unwrap(),
             "kept"
         );
+    }
+
+    #[test]
+    fn bb_r13_0003_sandbox_confines_command_paths_refuses_special_files_and_non_utf8() {
+        use std::ffi::{CString, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixListener;
+
+        // 1. Sandbox::config rewrites cmd.program and cmd.args inside mapped roots
+        //    and drops commands with unconfined host paths or parent-dir traversal.
+        let mut sb = test_dir();
+        sb.add_map("/lab".into(), "/tmp/sb/p0".into());
+        let cfg: Config = serde_json::from_value(json!({
+            "commands": {
+                "safe_abs": {
+                    "program": "/lab/bin/tool",
+                    "args": ["/lab/data.txt", "--repo=/lab/repo", "--verbose"],
+                    "cwd": "/lab"
+                },
+                "safe_bare": {
+                    "program": "cargo",
+                    "args": ["test", "--manifest-path=/lab/Cargo.toml"],
+                    "cwd": "/lab"
+                },
+                "escape_program": {
+                    "program": "/outside/bin/tool",
+                    "args": [],
+                    "cwd": "/lab"
+                },
+                "escape_arg": {
+                    "program": "cargo",
+                    "args": ["--repo", "/outside/host/repo"],
+                    "cwd": "/lab"
+                },
+                "escape_eq_arg": {
+                    "program": "cargo",
+                    "args": ["--repo=/outside/host/repo"],
+                    "cwd": "/lab"
+                },
+                "escape_dotdot": {
+                    "program": "cargo",
+                    "args": ["../outside"],
+                    "cwd": "/lab"
+                }
+            }
+        }))
+        .unwrap();
+
+        let mapped = sb.config(&cfg);
+        assert!(mapped.commands.contains_key("safe_abs"));
+        assert!(mapped.commands.contains_key("safe_bare"));
+        assert!(!mapped.commands.contains_key("escape_program"));
+        assert!(!mapped.commands.contains_key("escape_arg"));
+        assert!(!mapped.commands.contains_key("escape_eq_arg"));
+        assert!(!mapped.commands.contains_key("escape_dotdot"));
+
+        let safe_abs = &mapped.commands["safe_abs"];
+        assert_eq!(safe_abs.cwd, "/tmp/sb/p0");
+        assert_eq!(safe_abs.program, "/tmp/sb/p0/bin/tool");
+        assert_eq!(
+            safe_abs.args,
+            vec!["/tmp/sb/p0/data.txt", "--repo=/tmp/sb/p0/repo", "--verbose"]
+        );
+        let safe_bare = &mapped.commands["safe_bare"];
+        assert_eq!(safe_bare.program, "cargo");
+        assert_eq!(
+            safe_bare.args,
+            vec!["test", "--manifest-path=/tmp/sb/p0/Cargo.toml"]
+        );
+
+        // 2. check_copied_tree / Sandbox::build refuses FIFOs and Unix sockets.
+        let fixture = test_dir();
+        let fifo_root = fixture.dir.join("fifo_root");
+        fs::create_dir(&fifo_root).unwrap();
+        let fifo_path = fifo_root.join("pipe");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err = Sandbox::build(
+            &Config::default(),
+            &[],
+            &[fifo_root.to_str().unwrap().into()],
+        )
+        .err()
+        .expect("FIFO in root must be refused");
+        assert!(
+            err.message.contains("special file"),
+            "unexpected FIFO error: {}",
+            err.message
+        );
+
+        let sock_root = fixture.dir.join("sock_root");
+        fs::create_dir(&sock_root).unwrap();
+        let sock_path = sock_root.join("s.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        let err = Sandbox::build(
+            &Config::default(),
+            &[],
+            &[sock_root.to_str().unwrap().into()],
+        )
+        .err()
+        .expect("Unix socket in root must be refused");
+        assert!(
+            err.message.contains("special file"),
+            "unexpected socket error: {}",
+            err.message
+        );
+
+        // 3. path_utf8 returns Err instead of panicking on non-UTF-8 paths.
+        let bad_path = Path::new(OsStr::from_bytes(b"/tmp/bad-\xff"));
+        let err = path_utf8(bad_path).unwrap_err();
+        assert!(err.message.contains("UTF-8"));
     }
 }

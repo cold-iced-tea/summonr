@@ -282,9 +282,12 @@ impl Core {
     /// Hash `config.yaml` at startup and anchor it into `audit_log` whenever it changes.
     pub(super) fn anchor_config_on_boot(&self) {
         let cfg_path = self.paths.config.join("config.yaml");
-        let (cfg_hash, present) = match std::fs::read(&cfg_path) {
-            Ok(bytes) => (sha256_hex(&bytes), true),
-            Err(_) => (sha256_hex(b""), false),
+        let (cfg_hash, present) = match crate::util::read_bounded_regular_bytes(
+            &cfg_path,
+            crate::util::MAX_CONFIG_BYTES,
+        ) {
+            Ok(Some(bytes)) => (sha256_hex(&bytes), true),
+            Ok(None) | Err(_) => (sha256_hex(b""), false),
         };
         let detail = json!({
             "config_sha256": cfg_hash,
@@ -511,6 +514,14 @@ impl Core {
     }
 
     pub(super) fn audit_list(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        if !self.can_see_all(&who) {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "audit_list requires full audit visibility",
+            ));
+        }
         let args: AuditListArgs = if p.is_object() && p.as_object().unwrap().is_empty() {
             AuditListArgs::default()
         } else {
@@ -693,9 +704,14 @@ impl Core {
             let grants: i64 = db
                 .query_row("SELECT COUNT(*) FROM grants", [], |r| r.get(0))
                 .unwrap_or(0);
-            let cfg_hash = std::fs::read(self.paths.config.join("config.yaml"))
-                .map(|b| sha256_hex(&b))
-                .unwrap_or_else(|_| sha256_hex(b""));
+            let cfg_hash = crate::util::read_bounded_regular_bytes(
+                &self.paths.config.join("config.yaml"),
+                crate::util::MAX_CONFIG_BYTES,
+            )
+            .ok()
+            .flatten()
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_else(|| sha256_hex(b""));
             let controls = json!({
                 "owner_channel": self.cfg.core.owner_channel.as_str(),
                 "independent_reviewer": self.cfg.petitions.independent_reviewer,
@@ -889,8 +905,8 @@ pub fn verify_evidence_bundle(
     file: &str,
     trusted_key: &crate::keys::PublicKey,
 ) -> Result<Value, RpcErr> {
-    let text = std::fs::read_to_string(file)
-        .map_err(|e| RpcErr::not_found(format!("cannot read {file}: {e}")))?;
+    const MAX_EVIDENCE_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+    let text = Core::read_bounded_regular_file(std::path::Path::new(file), MAX_EVIDENCE_BUNDLE_BYTES)?;
     let env: Value = serde_json::from_str(&text)
         .map_err(|e| RpcErr::invalid(format!("invalid bundle JSON: {e}")))?;
     let body = &env["bundle"];
@@ -1208,6 +1224,7 @@ mod tests {
     fn audit_log_chains_admin_mutations_and_blocks_update_delete() {
         let (_temp, p) = test_paths("chain");
         let core = Core::open(p.clone()).unwrap();
+        let _owner = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
 
         // Boot should have anchored config.loaded.
         let list = core.audit_list(json!({})).unwrap();

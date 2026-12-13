@@ -117,13 +117,41 @@ pub fn parse_value(v: Value) -> Result<DrillFile, String> {
 }
 
 fn validate_file(file: DrillFile) -> Result<DrillFile, String> {
+    if file.drill.trim().is_empty() {
+        return Err("`drill` name must not be empty".into());
+    }
+    if file.ritual.trim().is_empty() {
+        return Err("`ritual` name must not be empty".into());
+    }
+    if file.touchstone.as_deref().is_some_and(|t| t.trim().is_empty()) {
+        return Err("`touchstone` name must not be empty".into());
+    }
     if file.cases.is_empty() {
         return Err("the drill has no cases".into());
     }
-    if let Some(Sandbox::Temp(word)) = &file.sandbox {
-        if word != "temp" {
-            return Err(format!("`sandbox` is `temp` or `{{repos: [name, ...]}}`, not `{word}`"));
+    match &file.sandbox {
+        Some(Sandbox::Temp(word)) if word != "temp" => {
+            return Err(format!(
+                "`sandbox` is `temp` or `{{repos: [name, ...]}}`, not `{word}`"
+            ));
         }
+        Some(Sandbox::Only { repos }) => {
+            if repos.is_empty() {
+                return Err("`sandbox.repos` must not be empty".into());
+            }
+            let mut seen_repos = HashSet::new();
+            for repo in repos {
+                if repo.trim().is_empty() {
+                    return Err("`sandbox.repos` must not contain empty names".into());
+                }
+                if !seen_repos.insert(repo.as_str()) {
+                    return Err(format!(
+                        "`sandbox.repos` lists `{repo}` more than once"
+                    ));
+                }
+            }
+        }
+        _ => {}
     }
     let mut seen = HashSet::new();
     for c in &file.cases {
@@ -132,6 +160,29 @@ fn validate_file(file: DrillFile) -> Result<DrillFile, String> {
         }
         if !seen.insert(c.id.as_str()) {
             return Err(format!("case id `{}` appears more than once", c.id));
+        }
+        if let Some(cassette) = &c.cassette {
+            if cassette.trim().is_empty() || cassette.chars().any(char::is_control) {
+                return Err(format!(
+                    "case `{}` cassette path must not be empty or contain control characters",
+                    c.id
+                ));
+            }
+            let p = std::path::Path::new(cassette);
+            if p.is_absolute() {
+                return Err(format!(
+                    "case `{}` cassette path `{cassette}` must be relative to the drill file",
+                    c.id
+                ));
+            }
+            if p.components()
+                .any(|comp| matches!(comp, std::path::Component::ParentDir))
+            {
+                return Err(format!(
+                    "case `{}` cassette path `{cassette}` must not contain `..` traversal",
+                    c.id
+                ));
+            }
         }
     }
     Ok(file)
@@ -148,6 +199,15 @@ pub fn tally(effects: &Value) -> Counts {
         unverified: Some(0),
     };
     let bump = |n: &mut Option<u64>| *n = Some(n.unwrap_or(0) + 1);
+    let mut sim_holds: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+    let mut event_holds: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+    let hold_key = |e: &Value, data: &Value| {
+        (
+            e["summon"].as_str().unwrap_or("").to_string(),
+            data["step"].as_str().unwrap_or("").to_string(),
+            data["operation"].as_str().unwrap_or("").to_string(),
+        )
+    };
     for e in effects.as_array().into_iter().flatten() {
         let data = &e["data"];
         match e["kind"].as_str() {
@@ -158,7 +218,7 @@ pub fn tally(effects: &Value) -> Counts {
                         // The ritual asked to hold this write; a simulation
                         // files no petition, but the intent is a hold.
                         if data["would_hold"] == true {
-                            bump(&mut c.held);
+                            *sim_holds.entry(hold_key(e, data)).or_insert(0) += 1;
                         }
                     }
                     Some("applied") => {
@@ -170,21 +230,64 @@ pub fn tally(effects: &Value) -> Counts {
                     _ => {}
                 }
             }
-            Some("held") => bump(&mut c.held),
+            Some("held") => {
+                *event_holds.entry(hold_key(e, data)).or_insert(0) += 1;
+            }
             Some("check.failed") => bump(&mut c.unverified),
             _ => {}
         }
     }
+    let mut total_held = 0u64;
+    for (k, sim_n) in &sim_holds {
+        let ev_n = event_holds.remove(k).unwrap_or(0);
+        total_held += (*sim_n).max(ev_n);
+    }
+    for (_, ev_n) in event_holds {
+        total_held += ev_n;
+    }
+    c.held = Some(total_held);
     c
 }
 
-/// `want` matches `got` when equal, or, for objects, when every key of
-/// `want` matches the same key of `got`.
+/// Split a result path on unescaped `.`, allowing `\.` for literal dots and `\\`
+/// for literal backslashes in object keys.
+fn split_result_path(path: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut chars = path.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('.') => cur.push('.'),
+                Some('\\') | None => cur.push('\\'),
+                Some(other) => {
+                    cur.push('\\');
+                    cur.push(other);
+                }
+            },
+            '.' => {
+                segs.push(std::mem::take(&mut cur));
+            }
+            other => cur.push(other),
+        }
+    }
+    segs.push(cur);
+    segs
+}
+
+/// `want` matches `got` when equal, or, for non-empty objects, when every key
+/// of `want` matches the same key of `got`. An explicit empty object `{}` only
+/// matches an empty object so it cannot vacuously pass on arbitrary objects.
 fn subset(want: &Value, got: &Value) -> bool {
     match (want, got) {
-        (Value::Object(w), Value::Object(g)) => w
-            .iter()
-            .all(|(k, v)| g.get(k).is_some_and(|gv| subset(v, gv))),
+        (Value::Object(w), Value::Object(g)) => {
+            if w.is_empty() {
+                g.is_empty()
+            } else {
+                w.iter()
+                    .all(|(k, v)| g.get(k).is_some_and(|gv| subset(v, gv)))
+            }
+        }
         _ => want == got,
     }
 }
@@ -246,8 +349,22 @@ pub fn judge(
         _ => None,
     };
     for (path, want) in e.result.iter().flatten().chain(computed.iter().flatten()) {
-        let segs: Vec<String> = path.split('.').map(String::from).collect();
-        match ritual::descend(&fin.result, &segs, &segs) {
+        let segs = split_result_path(path);
+        let looked = match ritual::descend(&fin.result, &segs, &segs) {
+            Ok(got) => Ok(got),
+            Err(err) => {
+                if segs.len() > 1 {
+                    if let Some(direct) = fin.result.as_object().and_then(|m| m.get(path)) {
+                        Ok(direct.clone())
+                    } else {
+                        Err(err)
+                    }
+                } else {
+                    Err(err)
+                }
+            }
+        };
+        match looked {
             Ok(got) if subset(want, &got) => {}
             Ok(got) => reasons.push(format!("result.{path}: expected {want}, got {got}")),
             Err(err) => reasons.push(format!("result.{path}: {err}")),
@@ -942,5 +1059,60 @@ return: {from_form: "${steps.f.output.category}"}
             .unwrap();
         assert_eq!(out["passed"], 1, "{out}");
         assert_eq!(out["failed"], 0, "{out}");
+    }
+
+    #[test]
+    fn bb_r17_0006_drill_validation_tally_and_judge_hardening() {
+        use super::*;
+
+        // 1. validate_file rejects empty drill/ritual, empty/dup Sandbox::Only repos,
+        //    and absolute or `..` cassette paths.
+        assert!(parse("drill: '  '\nritual: r\ncases: [{id: a, expect: {}}]\n").is_err());
+        assert!(parse("drill: d\nritual: ''\ncases: [{id: a, expect: {}}]\n").is_err());
+        assert!(parse("drill: d\nritual: r\nsandbox: {repos: []}\ncases: [{id: a, expect: {}}]\n").is_err());
+        assert!(parse("drill: d\nritual: r\nsandbox: {repos: ['a', 'a']}\ncases: [{id: a, expect: {}}]\n").is_err());
+        assert!(parse("drill: d\nritual: r\nsandbox: {repos: ['  ']}\ncases: [{id: a, expect: {}}]\n").is_err());
+        assert!(parse("drill: d\nritual: r\ncases: [{id: a, cassette: '../../outside.json', expect: {}}]\n").is_err());
+        assert!(parse("drill: d\nritual: r\ncases: [{id: a, cassette: '/etc/passwd', expect: {}}]\n").is_err());
+        assert!(parse("drill: d\nritual: r\ncases: [{id: a, cassette: 'fixtures/ok.json', expect: {}}]\n").is_ok());
+
+        // 2. tally does not double-count a simulated would_hold op paired with a held event.
+        let effects = json!([
+            {"summon": "s1", "kind": "op", "data": {"step": "act", "operation": "mail.move", "effect": "write", "state": "simulated", "would_hold": true}},
+            {"summon": "s1", "kind": "held", "data": {"step": "act", "operation": "mail.move"}}
+        ]);
+        let counts = tally(&effects);
+        assert_eq!(counts.simulated, Some(1));
+        assert_eq!(counts.held, Some(1), "held op must not be double-counted");
+
+        // 3. judge supports escaped dotted keys and rejects vacuous empty-object assertions.
+        let mut expect_res = Map::new();
+        expect_res.insert("meta\\.v1.ok".into(), json!(true));
+        let case = Case {
+            id: "c1".into(),
+            inputs: Map::new(),
+            model: BTreeMap::new(),
+            model_default: BTreeMap::new(),
+            cassette: None,
+            expect: Expect {
+                outcome: Some(Outcome::Returned),
+                result: Some(expect_res),
+                counts: None,
+                model_calls: None,
+            },
+        };
+        let fin = Finished {
+            outcome: Outcome::Returned,
+            result: json!({"meta.v1": {"ok": true}}),
+            error: None,
+        };
+        let script = Scripted::new(BTreeMap::new(), Arc::new(crate::io::Live));
+        let record = json!({"id": "s1", "effects": [], "requests": 0});
+        let report = judge(&case, &fin, &record, &script, None);
+        assert_eq!(report["passed"], true, "{report}");
+
+        // Empty object expectation must NOT vacuously pass on a non-empty object.
+        assert!(!subset(&json!({}), &json!({"unexpected": 1})));
+        assert!(subset(&json!({}), &json!({})));
     }
 }

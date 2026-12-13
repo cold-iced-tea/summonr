@@ -121,6 +121,7 @@ pub(crate) struct PathStat {
     pub mode: u32,
     pub is_dir: bool,
     pub is_socket: bool,
+    pub is_symlink: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +140,7 @@ pub(crate) trait CheckProbe {
     fn lookup_group(&self, name: &str) -> Option<GroupInfo>;
     fn lookup_user(&self, name: &str) -> Option<UserInfo>;
     fn stat_path(&self, path: &Path) -> Option<PathStat>;
-    fn find_tmpfiles_entry(&self, dir: &Path) -> Option<String>;
+    fn find_tmpfiles_entry(&self, dir: &Path, owner: &str, group: &str) -> Option<String>;
     fn core_familiars(&self, paths: &Paths) -> Result<Vec<(String, bool)>, String>;
     fn run_cmd(&self, argv: &[String]) -> CmdOutput;
     fn possession_path(&self) -> String;
@@ -295,7 +296,9 @@ fn check_machine(
         None => results.push(CheckResult::fail("socket_dir", None, format!("{} does not exist", sock_dir.display()), dir_fix)),
         Some(st) => {
             let mut problems = Vec::new();
-            if !st.is_dir {
+            if st.is_symlink {
+                problems.push("is a symlink (symlinks are forbidden)".to_string());
+            } else if !st.is_dir {
                 problems.push("not a directory".to_string());
             }
             if st.uid != owner_uid {
@@ -306,7 +309,7 @@ fn check_machine(
                 None => problems.push(format!("group `{group_name}` does not exist")),
                 _ => {}
             }
-            if (st.mode & 0o777) != 0o750 {
+            if !st.is_symlink && (st.mode & 0o777) != 0o750 {
                 problems.push(format!("mode is {:04o} (expected 0750)", st.mode & 0o777));
             }
             if problems.is_empty() {
@@ -319,7 +322,7 @@ fn check_machine(
 
     // tmpfiles (warning only, never a fail)
     if sock_dir.starts_with("/run") {
-        if let Some(conf) = probe.find_tmpfiles_entry(sock_dir) {
+        if let Some(conf) = probe.find_tmpfiles_entry(sock_dir, &owner, group_name) {
             results.push(CheckResult::ok("tmpfiles", None, format!("{} listed in {conf}", sock_dir.display())));
         } else {
             results.push(CheckResult::warn(
@@ -341,7 +344,9 @@ fn check_machine(
         (Ok(_), None) => results.push(CheckResult::fail("core", None, format!("core is running, but {} does not exist", agent_sock.display()), "summonr core restart")),
         (Ok(_), Some(st)) => {
             let mut problems = Vec::new();
-            if !st.is_socket {
+            if st.is_symlink {
+                problems.push("is a symlink (symlinks are forbidden)".to_string());
+            } else if !st.is_socket {
                 problems.push("not a Unix socket".to_string());
             }
             match group_info.as_ref() {
@@ -641,6 +646,123 @@ pub(crate) fn results_to_json(results: &[CheckResult]) -> Value {
     })
 }
 
+const MAX_GROUP_BUF: usize = 4 * 1024 * 1024;
+const MAX_TMPFILES_CONF_BYTES: u64 = 256 * 1024;
+
+fn lookup_group_with_initial_buf(name: &str, initial_buf: usize) -> Option<GroupInfo> {
+    let cname = CString::new(name).ok()?;
+    let mut buf_len = initial_buf.max(1);
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut res: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: `getgrnam_r` writes into our owned `grp` and `buf`.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                cname.as_ptr(),
+                grp.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf_len >= MAX_GROUP_BUF {
+                return None;
+            }
+            buf_len = (buf_len.saturating_mul(2)).min(MAX_GROUP_BUF);
+            continue;
+        }
+        if rc != 0 || res.is_null() {
+            return None;
+        }
+        // SAFETY: `res` is valid and `gr_mem` is a NULL-terminated array of C strings.
+        let (gid, members) = unsafe {
+            let g = &*res;
+            let mut members = Vec::new();
+            let mut ptr = g.gr_mem;
+            if !ptr.is_null() {
+                while !(*ptr).is_null() {
+                    let s = CStr::from_ptr(*ptr).to_string_lossy().into_owned();
+                    members.push(s);
+                    ptr = ptr.add(1);
+                }
+            }
+            (g.gr_gid, members)
+        };
+        return Some(GroupInfo { gid, members });
+    }
+}
+
+fn tmpfiles_line_matches(line: &str, needle: &str, owner: &str, group: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let cols: Vec<&str> = trimmed.split_whitespace().collect();
+    if cols.len() < 5 {
+        return false;
+    }
+    // Only directory-creation directives (`d`, `D`, `d!`, `D!`) satisfy the
+    // requirement; delete/cleanup rules (`r`, `R`, `x`, `L`, etc.) must not.
+    if !matches!(cols[0], "d" | "D" | "d!" | "D!") {
+        return false;
+    }
+    fn norm(p: &str) -> &str {
+        if p == "/" {
+            "/"
+        } else {
+            p.trim_end_matches('/')
+        }
+    }
+    if norm(cols[1]) != norm(needle) {
+        return false;
+    }
+    let mode_raw = cols[2].trim_start_matches(['~', ':']);
+    let Ok(mode) = u32::from_str_radix(mode_raw, 8) else {
+        return false;
+    };
+    if (mode & 0o7777) != 0o750 {
+        return false;
+    }
+    cols[3] == owner && cols[4] == group
+}
+
+fn find_tmpfiles_entry_in(
+    conf_dir: &Path,
+    target_dir: &Path,
+    owner: &str,
+    group: &str,
+) -> Option<String> {
+    let needle = target_dir.to_string_lossy();
+    let entries = std::fs::read_dir(conf_dir).ok()?;
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
+        .collect();
+    paths.sort();
+    for p in paths {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_TMPFILES_CONF_BYTES
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        if text
+            .lines()
+            .any(|line| tmpfiles_line_matches(line, needle.as_ref(), owner, group))
+        {
+            return Some(p.display().to_string());
+        }
+    }
+    None
+}
+
 struct RealProbe;
 
 impl CheckProbe for RealProbe {
@@ -675,38 +797,7 @@ impl CheckProbe for RealProbe {
     }
 
     fn lookup_group(&self, name: &str) -> Option<GroupInfo> {
-        let cname = CString::new(name).ok()?;
-        let mut buf = vec![0u8; 8192];
-        let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
-        let mut res: *mut libc::group = std::ptr::null_mut();
-        // SAFETY: `getgrnam_r` writes into our owned `grp` and `buf`.
-        let rc = unsafe {
-            libc::getgrnam_r(
-                cname.as_ptr(),
-                grp.as_mut_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut res,
-            )
-        };
-        if rc != 0 || res.is_null() {
-            return None;
-        }
-        // SAFETY: `res` is valid and `gr_mem` is a NULL-terminated array of C strings.
-        let (gid, members) = unsafe {
-            let g = &*res;
-            let mut members = Vec::new();
-            let mut ptr = g.gr_mem;
-            if !ptr.is_null() {
-                while !(*ptr).is_null() {
-                    let s = CStr::from_ptr(*ptr).to_string_lossy().into_owned();
-                    members.push(s);
-                    ptr = ptr.add(1);
-                }
-            }
-            (g.gr_gid, members)
-        };
-        Some(GroupInfo { gid, members })
+        lookup_group_with_initial_buf(name, 8192)
     }
 
     fn lookup_user(&self, name: &str) -> Option<UserInfo> {
@@ -720,40 +811,20 @@ impl CheckProbe for RealProbe {
     }
 
     fn stat_path(&self, path: &Path) -> Option<PathStat> {
-        let meta = std::fs::metadata(path).ok()?;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let ft = meta.file_type();
         Some(PathStat {
             uid: meta.uid(),
             gid: meta.gid(),
             mode: meta.mode() & 0o777,
-            is_dir: meta.is_dir(),
-            is_socket: meta.file_type().is_socket(),
+            is_dir: ft.is_dir(),
+            is_socket: ft.is_socket(),
+            is_symlink: ft.is_symlink(),
         })
     }
 
-    fn find_tmpfiles_entry(&self, dir: &Path) -> Option<String> {
-        let needle = dir.to_string_lossy();
-        let entries = std::fs::read_dir("/etc/tmpfiles.d").ok()?;
-        let mut paths: Vec<_> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
-            .collect();
-        paths.sort();
-        for p in paths {
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                if trimmed.split_whitespace().any(|tok| tok == needle.as_ref()) {
-                    return Some(p.display().to_string());
-                }
-            }
-        }
-        None
+    fn find_tmpfiles_entry(&self, dir: &Path, owner: &str, group: &str) -> Option<String> {
+        find_tmpfiles_entry_in(Path::new("/etc/tmpfiles.d"), dir, owner, group)
     }
 
     fn core_familiars(&self, paths: &Paths) -> Result<Vec<(String, bool)>, String> {
@@ -924,6 +995,7 @@ mod tests {
                 mode: 0o750,
                 is_dir: true,
                 is_socket: false,
+                is_symlink: false,
             },
         );
         stats.insert(
@@ -934,6 +1006,7 @@ mod tests {
                 mode: 0o660,
                 is_dir: false,
                 is_socket: true,
+                is_symlink: false,
             },
         );
 
@@ -990,7 +1063,7 @@ mod tests {
         fn stat_path(&self, path: &Path) -> Option<PathStat> {
             self.stats.get(path).cloned()
         }
-        fn find_tmpfiles_entry(&self, _dir: &Path) -> Option<String> {
+        fn find_tmpfiles_entry(&self, _dir: &Path, _owner: &str, _group: &str) -> Option<String> {
             self.tmpfiles.clone()
         }
         fn core_familiars(&self, _paths: &Paths) -> Result<Vec<(String, bool)>, String> {
@@ -1407,6 +1480,80 @@ mod tests {
             *failed_sudo.recorded_cmds.borrow(),
             vec![sudo_argv],
             "failed sudo must not run binary or boundary probes"
+        );
+    }
+
+    #[test]
+    fn real_probe_stat_path_does_not_follow_symlinks() {
+        let dir = summonr_test_support::TempDir::new("summonr-possess-symlink");
+        let real_dir = dir.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = dir.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let probe = RealProbe;
+        let st = probe.stat_path(&link_dir).expect("lstat succeeds on symlink");
+        assert!(st.is_symlink, "stat_path must report symlink");
+        assert!(!st.is_dir, "stat_path must not follow symlink to directory");
+
+        // Verify run_checks fails when socket_dir is a symlink.
+        let mut p = healthy_probe();
+        p.stats.get_mut(&PathBuf::from("/run/summonr-agents")).unwrap().is_symlink = true;
+        p.stats.get_mut(&PathBuf::from("/run/summonr-agents")).unwrap().is_dir = false;
+        let results = run_checks(&sample_paths(), None, &p);
+        let sock_dir_res = find(&results, "socket_dir");
+        assert_eq!(sock_dir_res.status, CheckStatus::Fail);
+        assert!(sock_dir_res.detail.contains("symlink"), "{}", sock_dir_res.detail);
+    }
+
+    #[test]
+    fn lookup_group_retries_on_erange_from_small_buffer() {
+        // Start with a 1-byte buffer so getgrnam_r is guaranteed to return ERANGE
+        // and retry with growing buffers until it resolves `root`.
+        let info = lookup_group_with_initial_buf("root", 1)
+            .expect("root group must resolve after ERANGE retry");
+        assert_eq!(info.gid, 0);
+    }
+
+    #[test]
+    fn find_tmpfiles_entry_rejects_delete_rules_bad_mode_and_symlinks() {
+        let dir = summonr_test_support::TempDir::new("summonr-possess-tmpfiles");
+        let target = Path::new("/run/summonr-agents");
+
+        // Delete rule `r` must NOT match.
+        std::fs::write(dir.join("01-delete.conf"), "r /run/summonr-agents - - - -\n").unwrap();
+        // Wrong mode (0755) must NOT match.
+        std::fs::write(
+            dir.join("02-mode.conf"),
+            "d /run/summonr-agents 0755 alice summonr-agents -\n",
+        )
+        .unwrap();
+        // Wrong owner must NOT match.
+        std::fs::write(
+            dir.join("03-owner.conf"),
+            "d /run/summonr-agents 0750 bob summonr-agents -\n",
+        )
+        .unwrap();
+        // Symlinked .conf file must NOT be followed.
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "d /run/summonr-agents 0750 alice summonr-agents -\n").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("04-link.conf")).unwrap();
+
+        assert_eq!(
+            find_tmpfiles_entry_in(&dir, target, "alice", "summonr-agents"),
+            None
+        );
+
+        // Valid `d` rule with 0750, owner, and group matches.
+        let valid = dir.join("05-valid.conf");
+        std::fs::write(
+            &valid,
+            "# comment\nd /run/summonr-agents 0750 alice summonr-agents -\n",
+        )
+        .unwrap();
+        assert_eq!(
+            find_tmpfiles_entry_in(&dir, target, "alice", "summonr-agents"),
+            Some(valid.display().to_string())
         );
     }
 }

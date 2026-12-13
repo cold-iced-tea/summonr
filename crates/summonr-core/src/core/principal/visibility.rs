@@ -141,6 +141,79 @@ impl Core {
         None
     }
 
+    /// Check whether `decider` is an originator of petition `pet_id` / summon `summon`
+    /// for separation-of-duties (`independent_reviewer`).
+    ///
+    /// Returns `Ok(true)` if `decider` matches `petitions.principal_id`, `petitions.on_behalf`,
+    /// or any `principal_id` / `on_behalf` / `familiar` along the summon's `parent` chain.
+    /// Returns `Err(reason)` (fail closed) if the parent chain exceeds 64 hops or cycles
+    /// before reaching a root.
+    pub(crate) fn petition_involves_principal(
+        &self,
+        pet_id: &str,
+        summon: &str,
+        decider: &PrincipalId,
+    ) -> Result<bool, String> {
+        let db = self.db.lock().unwrap();
+        if let Some((p_pid, p_ob)) = db
+            .query_row(
+                "SELECT principal_id, on_behalf FROM petitions WHERE id=?1",
+                params![pet_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("separation of duties check failed reading petition `{pet_id}`: {e}"))?
+        {
+            if p_pid.as_deref().and_then(PrincipalId::parse).as_ref() == Some(decider)
+                || p_ob.as_deref().and_then(PrincipalId::parse).as_ref() == Some(decider)
+            {
+                return Ok(true);
+            }
+        }
+        let mut cur = summon.to_string();
+        type SummonOriginRow = (Option<String>, Option<String>, Option<String>, Option<String>);
+        for _ in 0..64 {
+            let row: Option<SummonOriginRow> = db
+                .query_row(
+                    "SELECT parent, principal_id, on_behalf, familiar FROM summons WHERE id=?1",
+                    params![cur],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    format!("separation of duties check failed reading summon `{cur}`: {e}")
+                })?;
+            let Some((parent, pid, ob, fam)) = row else {
+                return Ok(false);
+            };
+            if pid.as_deref().and_then(PrincipalId::parse).as_ref() == Some(decider)
+                || ob.as_deref().and_then(PrincipalId::parse).as_ref() == Some(decider)
+            {
+                return Ok(true);
+            }
+            if let Some(raw) = fam.as_deref().filter(|s| !s.is_empty()) {
+                if PrincipalId::parse(&Core::normalize_actor_id(raw)).as_ref() == Some(decider) {
+                    return Ok(true);
+                }
+            }
+            match parent.filter(|p| !p.is_empty()) {
+                Some(p) => cur = p,
+                None => {
+                    if pid.is_none()
+                        && fam.as_deref().is_none_or(str::is_empty)
+                        && decider == &PrincipalId::Owner
+                    {
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+        Err(format!(
+            "separation of duties: summon `{summon}` ancestry exceeds 64 hops; cannot verify independent reviewer for petition `{pet_id}`"
+        ))
+    }
+
     fn summon_subjects_in(db: &rusqlite::Connection, summon: &str) -> Option<SummonSubjects> {
         let mut cur = summon.to_string();
         for _ in 0..64 {

@@ -40,9 +40,12 @@ class Expr:
     __ne__ = _future_error
 
     def _logic(self, other, operator):
-        if not isinstance(other, Expr) or other.owner is not self.owner:
+        if not isinstance(other, Expr):
             raise TypeError('logical operands must be expressions from the same builder')
-        return Expr(f'({self.source}) {operator} ({other.source})', self.owner)
+        if self.owner is not None and other.owner is not None and other.owner is not self.owner:
+            raise TypeError('logical operands must be expressions from the same builder')
+        owner = self.owner if self.owner is not None else other.owner
+        return Expr(f'({self.source}) {operator} ({other.source})', owner)
 
     def __and__(self, other):
         return self._logic(other, 'and')
@@ -242,6 +245,8 @@ def _encode(value, owner):
         return [_encode(v,owner) for v in value]
     if value is None or isinstance(value, (str, int, float, bool)):
         json.dumps(value, allow_nan=False)
+        if isinstance(value, str):
+            return value.replace('${', '$${')
         return value
     raise TypeError(f'not a JSON literal or reference: {type(value).__name__}')
 
@@ -318,14 +323,24 @@ class Ritual:
         _segment(name)
         if name in self._definition['inputs']: raise ValueError('duplicate input '+name)
         definition = _schema(type)
-        # A typed list (List[Str]) is declared with its schema, so steps see the item type.
-        items = definition.pop('items', None) if definition.get('type') == 'array' else None
-        unsupported = definition.keys() - {'type','minimum','maximum','enum'}
-        if unsupported: raise ValueError(f'input declarations cannot enforce {sorted(unsupported)}; validate with data.parse_json or an explicit schema')
-        kind = {'array':'list','number':'decimal'}.get(definition['type'],definition['type'])
-        if kind not in ('list','decimal','integer','string','boolean'): raise ValueError('unsupported input type')
-        out = {'type':kind, **{ {'minimum':'min','maximum':'max'}.get(k,k):v for k,v in definition.items() if k!='type'}}
-        if items is not None: out['schema'] = {'type':'array','items':items}
+        raw_type = definition.get('type')
+        if raw_type == 'object':
+            allowed_obj = {'type', 'properties', 'required', 'additionalProperties'}
+            unsupported = definition.keys() - allowed_obj
+            if unsupported:
+                raise ValueError(f'input declarations cannot enforce {sorted(unsupported)}; validate with data.parse_json or an explicit schema')
+            out = {'type': 'object'}
+            if definition.keys() - {'type'}:
+                out['schema'] = copy.deepcopy(definition)
+        else:
+            # A typed list (List[Str]) is declared with its schema, so steps see the item type.
+            items = definition.pop('items', None) if raw_type == 'array' else None
+            unsupported = definition.keys() - {'type','minimum','maximum','enum'}
+            if unsupported: raise ValueError(f'input declarations cannot enforce {sorted(unsupported)}; validate with data.parse_json or an explicit schema')
+            kind = {'array':'list','number':'decimal'}.get(raw_type, raw_type)
+            if kind not in ('list','decimal','integer','string','boolean'): raise ValueError('unsupported input type')
+            out = {'type':kind, **{ {'minimum':'min','maximum':'max'}.get(k,k):v for k,v in definition.items() if k!='type'}}
+            if items is not None: out['schema'] = {'type':'array','items':items}
         if default is not _MISSING: out['default'] = _encode(default,self)
         if user_only: out['user_only'] = True
         self._definition['inputs'][name] = out
@@ -338,13 +353,25 @@ class Ritual:
             while id in self._ids:
                 self._counter += 1
                 id = f'step_{self._counter}'
-        id = _segment(id)
+        else:
+            id = _segment(id)
+            if id in self._ids:
+                raise ValueError(f'duplicate step id: {id}')
         self._ids.add(id)
         return id
 
     def _select(self, operation):
+        if not isinstance(operation, str) or '.' not in operation:
+            raise ValueError(f'invalid operation {operation!r}; expected reagent.action')
         reagent, name = operation.split('.',1)
-        selected = self._definition['reagents'].setdefault(reagent, {'select':[]})['select']
+        entry = self._definition['reagents'].setdefault(reagent, {'select':[]})
+        if not isinstance(entry, dict):
+            raise ValueError(f'reagent {reagent!r} declaration must be a mapping or list')
+        selected = entry.setdefault('select', [])
+        if isinstance(selected, str):
+            selected = entry['select'] = [selected]
+        if not isinstance(selected, list):
+            raise ValueError(f'reagent {reagent!r} select must be a list')
         if name not in selected: selected.append(name)
 
     def op(self, tool, *, id=None, verify=None, hold=None, **arguments):
@@ -425,7 +452,7 @@ class Ritual:
             if not steps: del self._definition['finally']
 
     def _expression(self, expression):
-        if not isinstance(expression, Expr) or expression.owner is not self:
+        if not isinstance(expression, Expr) or (expression.owner is not None and expression.owner is not self):
             raise TypeError('expected an expression belonging to this ritual')
         return expression.source
 

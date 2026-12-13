@@ -903,6 +903,21 @@ fn authorize_matrix() {
                 MatrixPrincipal::Operator => PrincipalId::Operator("op".into()),
                 MatrixPrincipal::Pact => PrincipalId::Pact("p-ok".into()),
             };
+            let _ck = if matches!(principal_id, PrincipalId::Pact(_)) {
+                let db = h.core.db.lock().unwrap();
+                let id: String = db
+                    .query_row(
+                        "SELECT id FROM pacts WHERE name='p-ok' AND side='callee'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let terms = super::pacts::terms_of(&db, &id).unwrap();
+                let key = crate::keys::PublicKey::parse(&terms.caller).unwrap();
+                Some(CounterpartyKeyGuard::enter(key))
+            } else {
+                None
+            };
             for a in acts {
                 let act = match a {
                     MatrixAct::Rpc => Act::Rpc { method: "rituals" },
@@ -1010,7 +1025,13 @@ fn pure_op_needs_no_principal_check_in_any_mode() {
                 "N8: mode={mode:?} principal={who} should allow pure op"
             );
         }
-        // Pact on its pinned ritual allows pure op too.
+        // Pact on its pinned ritual allows pure op too (when authenticated with counterparty key).
+        let p_ok_key = {
+            let db = h.core.db.lock().unwrap();
+            let terms = super::pacts::terms_of(&db, "pact-id-p-ok").unwrap();
+            crate::keys::PublicKey::parse(&terms.caller).unwrap()
+        };
+        let _ck = CounterpartyKeyGuard::enter(p_ok_key);
         assert!(h
             .core
             .authorize(
@@ -1194,6 +1215,12 @@ fn pact_authorizes_pinned_ritual_and_denies_other() {
 
     for mode in [BaselineMode::SingleOwner, BaselineMode::Rbac, BaselineMode::Org] {
         let h = setup_mode_home(mode);
+        let p_ok_key = {
+            let db = h.core.db.lock().unwrap();
+            let terms = super::pacts::terms_of(&db, "pact-id-p-ok").unwrap();
+            crate::keys::PublicKey::parse(&terms.caller).unwrap()
+        };
+        let _ck = CounterpartyKeyGuard::enter(p_ok_key);
         let who = PrincipalId::Pact("p-ok".into());
         assert!(h.core.authorize(&who, &Act::Run { ritual: "r-ok" }).is_ok());
         assert!(h.core.authorize(&who, &Act::Run { ritual: "r-other" }).is_err());
@@ -1509,6 +1536,12 @@ fn pact_op_and_model_allowed_in_pinned_child_ritual() {
         },
     );
 
+    let p_tree_key = {
+        let db = h.core.db.lock().unwrap();
+        let terms = super::pacts::terms_of(&db, "pact-id-p-tree").unwrap();
+        crate::keys::PublicKey::parse(&terms.caller).unwrap()
+    };
+    let _ck = CounterpartyKeyGuard::enter(p_tree_key);
     let who = PrincipalId::Pact("p-tree".into());
     let need = file_read_grant("/work");
     // Child ritual op & model are allowed.
@@ -2108,6 +2141,12 @@ fn grant_path_normalization_consistent_across_floors_and_non_file_reagents() {
             deadline: "1h".into(),
         },
     );
+    let p_http_key = {
+        let db = h.core.db.lock().unwrap();
+        let terms = super::pacts::terms_of(&db, "pact-id-p-http").unwrap();
+        crate::keys::PublicKey::parse(&terms.caller).unwrap()
+    };
+    let _ck = CounterpartyKeyGuard::enter(p_http_key);
     assert!(
         h.core
             .authorize(
@@ -2949,7 +2988,13 @@ fn job_and_rite_record_principal_and_refuse_without_principal() {
     assert_eq!(err.code, "not_authorized", "{err:?}");
     assert_eq!(err.exit, 4);
 
-    // With a PrincipalGuard active, job_create records the creating principal.
+    // With an active authorized operator PrincipalGuard, job_create records the creating principal.
+    let alice_key = crate::keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "alice", "key": alice_key.public().text(), "template": "agent_runner"}),
+    )
+    .unwrap();
     {
         let _guard = PrincipalGuard::enter(PrincipalId::Operator("alice".into()));
         h.core
@@ -4600,6 +4645,19 @@ fn pact_call_run_authorizes_as_pact_principal() {
         }),
     )
     .unwrap();
+    let p_poller_key = {
+        let db = h.core.db.lock().unwrap();
+        let id: String = db
+            .query_row(
+                "SELECT id FROM pacts WHERE name='p-poller' AND side='callee'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let terms = super::pacts::terms_of(&db, &id).unwrap();
+        crate::keys::PublicKey::parse(&terms.caller).unwrap()
+    };
+    let _ck = CounterpartyKeyGuard::enter(p_poller_key);
     let outside_spec: Spec = serde_json::from_value(json!({"target": "pact-outside"})).unwrap();
     {
         let _pact_guard = PrincipalGuard::enter(PrincipalId::Pact("p-poller".into()));
@@ -6595,7 +6653,7 @@ fn call_tree_includes_missing_child_and_fails_closed() {
         "return": {"ok": true}
     }))
     .unwrap();
-    let tree = h.core.call_tree(&def);
+    let tree = h.core.call_tree(&def).unwrap();
     assert!(
         tree.iter().any(|n| n == "ghost-child"),
         "call_tree must include unloaded child name: {tree:?}"
@@ -7737,4 +7795,124 @@ fn revive_refused_when_original_principal_and_familiar_null() {
         .call("recast", json!({"summon": null_run, "from_step": "s"}))
         .unwrap_err();
     assert_eq!(rec_err.code, "not_authorized", "recast on NULL/NULL must be refused: {rec_err:?}");
+}
+
+#[test]
+fn bb_r16_0001_authorize_fails_closed_on_corrupt_grant_call_tree_and_missing_key() {
+    // 1. Corrupt grant_json in grants table must fail closed during operator Act::Grant.
+    let h = setup_mode_home(BaselineMode::Rbac);
+    h.call("operator_new", json!({"name": "op-grant", "template": "admin"}))
+        .unwrap();
+    let _ = h.core.load_ritual("r-ok", None).unwrap().unwrap();
+    {
+        let db = h.core.db.lock().unwrap();
+        let updated = db
+            .execute(
+                "UPDATE grants SET grant_json = '{not-valid-json' WHERE ritual = 'r-ok'",
+                [],
+            )
+            .unwrap();
+        assert!(updated > 0, "expected existing grant row for r-ok");
+    }
+    let atom = file_read_grant("/work");
+    let err = h
+        .core
+        .authorize(
+            &PrincipalId::Operator("op-grant".into()),
+            &Act::Grant {
+                ritual: "r-ok",
+                atoms: std::slice::from_ref(&atom),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+    assert!(
+        err.message.contains("corrupt stored grant"),
+        "expected corrupt stored grant denial, got: {err:?}"
+    );
+
+    // 2. Live callee pact must fail closed when no counterparty key is bound.
+    for act in [
+        Act::Run { ritual: "r-ok" },
+        Act::Op {
+            ritual: "r-ok",
+            need: &atom,
+            effect: "read",
+        },
+        Act::Model {
+            ritual: "r-ok",
+            model: "mock/keyword",
+        },
+    ] {
+        let err = h
+            .core
+            .authorize(&PrincipalId::Pact("p-ok".into()), &act)
+            .unwrap_err();
+        assert_eq!(err.code, "not_authorized", "act={act:?}: {err:?}");
+        assert!(
+            err.message.contains("requires an authenticated counterparty key"),
+            "act={act:?}: {err:?}"
+        );
+    }
+
+    // 3. Call-tree traversal must fail closed on depth limit and corrupt child rituals.
+    let h2 = Home::new("max_depth: 1\n");
+    h2.inscribe_pure("leaf-r");
+    let mid_yaml = r#"
+language_version: 1
+ritual: mid-r
+mana: { requests: 0, time: 1m }
+steps:
+  - id: c1
+    ritual: leaf-r
+    arguments: {}
+return: { ok: true }
+"#;
+    let root_yaml = r#"
+language_version: 1
+ritual: root-r
+mana: { requests: 0, time: 1m }
+steps:
+  - id: c0
+    ritual: mid-r
+    arguments: {}
+return: { ok: true }
+"#;
+    let mid_path = h2.root.join("mid-r.yaml");
+    let root_path = h2.root.join("root-r.yaml");
+    std::fs::write(&mid_path, mid_yaml).unwrap();
+    std::fs::write(&root_path, root_yaml).unwrap();
+    h2.call("inscribe", json!({"path": mid_path.to_str().unwrap()}))
+        .unwrap();
+    let root_def = crate::ritual::parse_file(root_yaml).unwrap();
+    let depth_err = h2.core.call_tree(&root_def).unwrap_err();
+    assert_eq!(depth_err.code, "not_authorized", "{depth_err:?}");
+    assert!(
+        depth_err.message.contains("exceeds maximum depth"),
+        "{depth_err:?}"
+    );
+
+    // Corrupt child ritual definition in DB must fail closed instead of being skipped.
+    let h3 = Home::new("max_depth: 4\n");
+    h3.inscribe_pure("leaf-r");
+    let mid_path3 = h3.root.join("mid-r.yaml");
+    let root_path3 = h3.root.join("root-r.yaml");
+    std::fs::write(&mid_path3, mid_yaml).unwrap();
+    std::fs::write(&root_path3, root_yaml).unwrap();
+    h3.call("inscribe", json!({"path": mid_path3.to_str().unwrap()}))
+        .unwrap();
+    h3.call("inscribe", json!({"path": root_path3.to_str().unwrap()}))
+        .unwrap();
+    {
+        let db = h3.core.db.lock().unwrap();
+        db.execute("UPDATE rituals SET def = '{corrupt' WHERE name = 'mid-r'", [])
+            .unwrap();
+    }
+    let (_, _, root_def3) = h3.core.load_ritual("root-r", None).unwrap().unwrap();
+    let corrupt_err = h3.core.call_tree(&root_def3).unwrap_err();
+    assert_eq!(corrupt_err.code, "not_authorized", "{corrupt_err:?}");
+    assert!(
+        corrupt_err.message.contains("cannot load child ritual"),
+        "{corrupt_err:?}"
+    );
 }

@@ -1749,6 +1749,7 @@ fn pact_agreer_narrowed_after_agree_refuses_next_run_and_op() {
         .unwrap();
     a.call("pact_poll", json!({})).unwrap();
 
+    let _ck = super::principal::CounterpartyKeyGuard::enter(a.core.key.public());
     let pact_principal = PrincipalId::Pact("order-parts".into());
     let move_need = crate::reagent::need("mail", "move", &[("folder", "Inbox")], &[]);
 
@@ -2000,6 +2001,7 @@ fn pact_operator_agreer_revoke_refuses_run_pure_op_and_model_meet() {
         .unwrap();
     a.call("pact_poll", json!({})).unwrap();
 
+    let _ck = super::principal::CounterpartyKeyGuard::enter(a.core.key.public());
     let pact_principal = PrincipalId::Pact("order-parts".into());
     let pure_need = crate::reagent::need("data", "merge", &[], &[]);
 
@@ -2093,5 +2095,325 @@ fn pact_operator_agreer_revoke_refuses_run_pure_op_and_model_meet() {
         .find(|e| e.kind == Kind::Deliver && e.call == Some(1))
         .expect("call 1 should deliver refusal after agreer revoke");
     assert_eq!(delivered.data["outcome"], "refused", "{delivered:?}");
+    stop(&[&a, &b]);
+}
+
+#[test]
+fn bb_r7_0001_pact_offer_requires_owner_presence() {
+    use crate::presence::test_vectors::TestSkKey;
+    use crate::presence::{
+        write_policy_atomic, PolicySource, PresencePolicy, SSH_SK_USER_PRESENCE_REQD,
+    };
+
+    let (a, b) = pair_with(true, callee_home());
+    let key = TestSkKey::from_seed([7u8; 32], "ssh:summonr");
+    let policy_path = b.root.join("presence-policy");
+    let policy = PresencePolicy {
+        version: 1,
+        core_ids: vec![b.core.key.public().id()],
+        keys: vec![key.enrolled(false, true)],
+    };
+    write_policy_atomic(&policy_path, &policy).unwrap();
+    b.core
+        .set_presence_policy_source(PolicySource::for_test(policy_path, false));
+
+    let file = terms_file(&b, &a, &b, &move_one_hash(&b), "");
+    let offer_params = json!({"peer": "a", "file": file});
+
+    // Without owner presence proof, callee pact_offer MUST be refused.
+    let err = b
+        .call("pact_offer", offer_params.clone())
+        .expect_err("callee pact_offer must require owner presence when enrolled");
+    assert_eq!(err.exit, 4, "{err:?}");
+    assert_eq!(err.data["presence_required"], json!(true), "{err:?}");
+    assert_eq!(count(&b, "SELECT COUNT(*) FROM pacts"), 0);
+
+    // With a valid owner presence proof, callee pact_offer succeeds.
+    let ch = b
+        .call(
+            "presence_challenge",
+            json!({"method": "pact_offer", "params": offer_params}),
+        )
+        .unwrap();
+    let sig = key.sign(
+        crate::presence::PRESENCE_NAMESPACE,
+        ch["payload"].as_str().unwrap().as_bytes(),
+        SSH_SK_USER_PRESENCE_REQD,
+        1,
+    );
+    let mut authed = offer_params;
+    authed["_presence"] = json!({"nonce": ch["nonce"], "signature": sig});
+    let out = b.call("pact_offer", authed).unwrap();
+    assert_eq!(out["side"], "callee", "{out}");
+    assert_eq!(out["state"], "offered", "{out}");
+
+    // Remote caller can now fetch and agree.
+    a.call("pact_fetch", json!({"peer": "b"})).unwrap();
+    a.call("pact_agree", json!({"pact": "order-parts"})).unwrap();
+    assert_eq!(state(&b, "order-parts"), "agreed");
+    stop(&[&a, &b]);
+}
+
+#[test]
+fn bb_r7_0002_pact_limit_monotonicity_visibility_and_stricter_cleanup_time() {
+    let (a, b) = agreed_with("", &[("per_call: {tool_calls: 20", "per_call: {tool_calls: 6")]);
+
+    // 1. Tighten local limits including cleanup_time.
+    b.call(
+        "pact_limit",
+        json!({"pact": "order-parts", "limits": {"tool_calls": 3, "cleanup_time": "2s"}}),
+    )
+    .unwrap();
+
+    // 2. Wiping tightened limits via `limits: {}` or loosening any field MUST fail.
+    let wipe_err = b
+        .call("pact_limit", json!({"pact": "order-parts", "limits": {}}))
+        .expect_err("empty limits must not wipe existing tightened local_limits");
+    assert_eq!(wipe_err.code, "invalid_input", "{wipe_err:?}");
+
+    let loose_tc = b
+        .call(
+            "pact_limit",
+            json!({"pact": "order-parts", "limits": {"tool_calls": 4, "cleanup_time": "2s"}}),
+        )
+        .expect_err("loosening tool_calls must be refused");
+    assert_eq!(loose_tc.code, "invalid_input", "{loose_tc:?}");
+
+    let loose_ct = b
+        .call(
+            "pact_limit",
+            json!({"pact": "order-parts", "limits": {"tool_calls": 3, "cleanup_time": "5s"}}),
+        )
+        .expect_err("loosening cleanup_time must be refused");
+    assert_eq!(loose_ct.code, "invalid_input", "{loose_ct:?}");
+
+    // 3. Further tightening succeeds and `stricter()` preserves b.cleanup_time on dispatch.
+    b.call(
+        "pact_limit",
+        json!({"pact": "order-parts", "limits": {"tool_calls": 2, "cleanup_time": "1s"}}),
+    )
+    .unwrap();
+    a.call("pact_call", json!({"pact": "order-parts", "args": {"amount": 1}}))
+        .unwrap();
+    let done = callee_run(&b, 1);
+    let mana_raw: String = b
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT essence FROM summons WHERE id=?1",
+            params![done["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mana: Value = serde_json::from_str(&mana_raw).unwrap();
+    assert_eq!(mana["tool_calls"], 2, "{mana}");
+    assert_eq!(mana["cleanup_time"], "1000ms", "{mana}");
+
+    // 4. Scoped operators cannot list, limit, end, or decline Owner's pacts.
+    let op_sec = crate::keys::Keypair::from_secret(&[11u8; 32]);
+    b.call(
+        "operator_add",
+        json!({"name": "sec-op", "template": "security_admin", "key": op_sec.public().text()}),
+    )
+    .unwrap();
+    // Narrow sec-op to pact_limit/pact_list without audit_* so it does not have SeeAll.
+    b.call(
+        "scope_set",
+        json!({
+            "principal": "operator:sec-op",
+            "scope": {
+                "rituals": ["*"],
+                "grants": [],
+                "rpc": ["pact_list", "pact_limit"],
+            }
+        }),
+    )
+    .unwrap();
+    let op_rev = crate::keys::Keypair::from_secret(&[12u8; 32]);
+    b.call(
+        "operator_add",
+        json!({"name": "rev-op", "template": "reviewer", "key": op_rev.public().text()}),
+    )
+    .unwrap();
+    // Narrow rev-op to pact_end/pact_decline/pact_list without audit_* so it does not have SeeAll.
+    b.call(
+        "scope_set",
+        json!({
+            "principal": "operator:rev-op",
+            "scope": {
+                "rituals": ["*"],
+                "grants": [],
+                "rpc": ["pact_list", "pact_end", "pact_decline"],
+            }
+        }),
+    )
+    .unwrap();
+
+    let listed = b
+        .core
+        .dispatch_operator("sec-op", Some("security_admin"), "pact_list", json!({}))
+        .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 0, "scoped operator must not list Owner's pacts: {listed}");
+
+    let lim_err = b
+        .core
+        .dispatch_operator(
+            "sec-op",
+            Some("security_admin"),
+            "pact_limit",
+            json!({"pact": "order-parts", "limits": {"tool_calls": 1, "cleanup_time": "1s"}}),
+        )
+        .expect_err("scoped operator must not pact_limit Owner's pact");
+    assert_eq!(lim_err.code, "not_found", "{lim_err:?}");
+
+    let end_err = b
+        .core
+        .dispatch_operator(
+            "rev-op",
+            Some("reviewer"),
+            "pact_end",
+            json!({"pact": "order-parts"}),
+        )
+        .expect_err("scoped operator must not pact_end Owner's pact");
+    assert_eq!(end_err.code, "not_found", "{end_err:?}");
+
+    // Offer a second pact from `a` to `b`, then ensure `rev-op` cannot decline it.
+    let file2 = terms_file(&a, &a, &b, &move_one_hash(&b), "");
+    let text2 = std::fs::read_to_string(&file2)
+        .unwrap()
+        .replace("pact: order-parts", "pact: order-parts-2");
+    std::fs::write(&file2, text2).unwrap();
+    a.call("pact_offer", json!({"peer": "b", "file": file2})).unwrap();
+    assert_eq!(state(&b, "order-parts-2"), "offered");
+
+    let dec_err = b
+        .core
+        .dispatch_operator(
+            "rev-op",
+            Some("reviewer"),
+            "pact_decline",
+            json!({"pact": "order-parts-2"}),
+        )
+        .expect_err("scoped operator must not pact_decline an invisible offered pact");
+    assert_eq!(dec_err.code, "not_found", "{dec_err:?}");
+    assert_eq!(state(&b, "order-parts-2"), "offered");
+    stop(&[&a, &b]);
+}
+
+#[test]
+fn r25_0003_unattested_non_refused_deliver_outcomes_freeze_pact() {
+    for bad_outcome in [json!("failed"), json!("denied"), json!("canceled"), Value::Null] {
+        let (a, b) = agreed("");
+        let row = a.core.pact_row("order-parts").unwrap();
+        // Append Call #1 on both sides by sending a real call or appending on `a` directly.
+        a.core
+            .db
+            .tx(|tx| {
+                let s = append_own(
+                    tx,
+                    &a.core.key,
+                    &row.id,
+                    Kind::Call,
+                    Some(1),
+                    json!({"inputs": {"amount": 1}, "asked_by": ""}),
+                )?;
+                Ok(s)
+            })
+            .unwrap();
+        let head = entries(&a, "order-parts").pop().unwrap();
+        let forged = pact::seal_entry(
+            &b.core.key,
+            &row.id,
+            head.n + 1,
+            &head.hash,
+            Kind::Deliver,
+            Some(1),
+            crate::util::now_ms(),
+            json!({"outcome": bad_outcome}),
+        );
+        let err = received(&a, &row.id, &forged, &b.core.key.public()).unwrap_err();
+        assert_eq!(err.code, "state_conflict", "outcome={bad_outcome:?} must be refused: {err:?}");
+        assert!(
+            err.message.contains("frozen"),
+            "outcome={bad_outcome:?} must freeze pact: {err:?}"
+        );
+        assert_eq!(state(&a, "order-parts"), "frozen");
+        assert!(
+            !entries(&a, "order-parts")
+                .iter()
+                .any(|e| e.kind == Kind::Deliver),
+            "unattested delivery for outcome={bad_outcome:?} must not be stored"
+        );
+        stop(&[&a, &b]);
+    }
+}
+
+#[test]
+fn r25_0003_frozen_pact_rejects_duplicate_entry_consistently() {
+    let (a, b) = agreed("");
+    let row = a.core.pact_row("order-parts").unwrap();
+    let existing_signed = {
+        let db = a.core.db.lock().unwrap();
+        crate::core::pacts::thread_of(&db, &row.id)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+    };
+    a.core
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE pacts SET state='frozen' WHERE id=?1", [&row.id])
+        .unwrap();
+    let err = a
+        .core
+        .db
+        .tx(|tx| store_received(tx, &row.id, &existing_signed, &b.core.key.public()))
+        .unwrap_err();
+    assert_eq!(err.code, "state_conflict", "{err:?}");
+    assert!(err.message.contains("frozen"), "{err:?}");
+    stop(&[&a, &b]);
+}
+
+#[test]
+fn r25_0003_sequence_number_overflow_fails_closed() {
+    let (a, b) = agreed("");
+    let row = a.core.pact_row("order-parts").unwrap();
+    let max_entry = pact::seal_entry(
+        &b.core.key,
+        &row.id,
+        i64::MAX,
+        &entries(&a, "order-parts").last().unwrap().hash,
+        Kind::Agree,
+        None,
+        crate::util::now_ms(),
+        json!({}),
+    );
+    a.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO pact_entries (pact, n, bytes, sig, hash, by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                row.id,
+                i64::MAX,
+                max_entry.bytes,
+                max_entry.sig,
+                max_entry.hash,
+                b.core.key.public().id()
+            ],
+        )
+        .unwrap();
+    let err = a
+        .core
+        .db
+        .tx(|tx| append_own(tx, &a.core.key, &row.id, Kind::End, None, json!({})))
+        .unwrap_err();
+    assert_eq!(err.code, "state_conflict", "{err:?}");
+    assert!(err.message.contains("overflow"), "{err:?}");
     stop(&[&a, &b]);
 }

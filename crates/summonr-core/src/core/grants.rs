@@ -860,7 +860,18 @@ impl Core {
     /// for any input, and `depends_on_inputs` when one could. `ready` is true
     /// only when every requirement is known to be covered.
     pub(super) fn grant_check(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let eff = self.effective_principal(&who)?;
         let p: requests::GrantCheck = decode(p)?;
+        if let Some(root) = &p.ritual {
+            if !eff.scope.allows_ritual(root) {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("ritual `{root}` is outside your scope"),
+                ));
+            }
+        }
         // The root's inputs, resolved as `run` resolves them. A ritual that
         // declares no inputs needs none to be rendered.
         let mut root_inputs = None;
@@ -880,6 +891,13 @@ impl Core {
                 // Breadth first through `ritual:` steps; each name once.
                 let mut queue = std::collections::VecDeque::from([(root.clone(), None)]);
                 while let Some((name, called_by)) = queue.pop_front() {
+                    if !eff.scope.allows_ritual(&name) {
+                        return Err(RpcErr::new(
+                            "not_authorized",
+                            4,
+                            format!("ritual `{name}` is outside your scope"),
+                        ));
+                    }
                     if names.iter().any(|(n, _)| *n == name) {
                         continue;
                     }
@@ -1109,11 +1127,33 @@ impl Core {
     /// The concise contract a calling model needs: what to supply, what will
     /// happen, and whether authority is in place.
     pub(super) fn contract(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let eff = self.effective_principal(&who)?;
         let p: requests::Contract = decode(p)?;
         let name = p.name.as_str();
+        if !matches!(who, principal::PrincipalId::Owner) && !eff.scope.allows_ritual(name) {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!("principal `{who}` is not permitted to inspect ritual `{name}`"),
+            ));
+        }
         let (version, hash, def) = self
             .load_ritual(name, None)?
             .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
+        if !matches!(who, principal::PrincipalId::Owner) {
+            for child in self.call_tree(&def)? {
+                if !eff.scope.allows_ritual(&child) {
+                    return Err(RpcErr::new(
+                        "not_authorized",
+                        4,
+                        format!(
+                            "principal `{who}` is not permitted to inspect child ritual `{child}` of `{name}`"
+                        ),
+                    ));
+                }
+            }
+        }
         let ritual::ValidationReport {
             effects,
             return_types,

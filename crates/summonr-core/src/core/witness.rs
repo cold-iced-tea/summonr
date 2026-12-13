@@ -68,6 +68,20 @@ impl Core {
     }
 
     pub(super) fn witness_list(&self) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        if matches!(
+            who,
+            principal::PrincipalId::Agent
+                | principal::PrincipalId::Familiar(_)
+                | principal::PrincipalId::Pact(_)
+        ) || !self.can_see_all(&who)
+        {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "witness_list requires owner or audit visibility",
+            ));
+        }
         let db = self.db.lock().unwrap();
         let mut q = db.prepare(
             "SELECT w.name, w.key_id, h.seq, h.hash, h.time, (SELECT COUNT(*) FROM forks f WHERE f.ward_key = w.key_id)
@@ -135,6 +149,45 @@ impl Core {
     }
 
     fn witness_submit(&self, ward: &str, key: &PublicKey, s: Submit) -> Result<Value, RpcErr> {
+        const MAX_WITNESS_SUBMIT_LINKS: usize = 1024;
+        const MAX_WITNESS_LINK_BYTES: usize = 64 * 1024;
+        const MAX_WITNESS_TOTAL_BYTES: usize = 1024 * 1024;
+        const MAX_FORKS_PER_WARD: i64 = 64;
+
+        if s.links.len() > MAX_WITNESS_SUBMIT_LINKS {
+            return Err(RpcErr::invalid(format!(
+                "too many offered links ({} > max {MAX_WITNESS_SUBMIT_LINKS})",
+                s.links.len()
+            )));
+        }
+        let mut total_bytes: usize = 0;
+        for l in &s.links {
+            if l.seq < 1 {
+                return Err(RpcErr::invalid(format!(
+                    "epitaph seq must be >= 1, got {}",
+                    l.seq
+                )));
+            }
+            let link_bytes = l.link.len().saturating_add(l.sig.len());
+            if link_bytes > MAX_WITNESS_LINK_BYTES {
+                return Err(RpcErr::invalid(format!(
+                    "offered link exceeds maximum size ({link_bytes} > {MAX_WITNESS_LINK_BYTES} bytes)"
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(link_bytes);
+            if total_bytes > MAX_WITNESS_TOTAL_BYTES {
+                return Err(RpcErr::invalid(format!(
+                    "offered links exceed maximum total size ({MAX_WITNESS_TOTAL_BYTES} bytes)"
+                )));
+            }
+        }
+        if s.from.seq < 0 {
+            return Err(RpcErr::invalid(format!(
+                "starting seq must be >= 0, got {}",
+                s.from.seq
+            )));
+        }
+
         let db = self.db.lock().unwrap();
         let held: Option<(i64, String, i64, String)> = db
             .query_row("SELECT seq, hash, time, sig FROM witnessed WHERE ward=?1", params![ward], |r| {
@@ -142,13 +195,34 @@ impl Core {
             })
             .optional()?;
         let (held_seq, held_hash) = held.as_ref().map(|h| (h.0, h.1.clone())).unwrap_or((0, String::new()));
-        let offered = json!(s.links.iter().map(|l| json!({"seq": l.seq, "link": l.link, "sig": l.sig})).collect::<Vec<_>>());
         // A fork keeps the ward's own signed links, so it proves itself.
         let fork = |why: &str| -> RpcErr {
-            let _ = db.execute(
-                "INSERT INTO forks (ward, ward_key, held_seq, held_hash, offered_from_seq, offered_from_hash, offered, time) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![ward, key.id(), held_seq, held_hash, s.from.seq, s.from.hash, offered.to_string(), now_ms()],
-            );
+            let offered = json!(s
+                .links
+                .iter()
+                .map(|l| json!({"seq": l.seq, "link": l.link, "sig": l.sig}))
+                .collect::<Vec<_>>())
+            .to_string();
+            let dup: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM forks WHERE ward=?1 AND held_seq=?2 AND held_hash=?3 AND offered_from_seq=?4 AND offered_from_hash=?5 AND offered=?6 LIMIT 1",
+                    params![ward, held_seq, held_hash, s.from.seq, s.from.hash, offered],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if dup.is_none() {
+                let existing: i64 = db
+                    .query_row("SELECT COUNT(*) FROM forks WHERE ward=?1", params![ward], |r| r.get(0))
+                    .unwrap_or(MAX_FORKS_PER_WARD);
+                if existing < MAX_FORKS_PER_WARD {
+                    let _ = db.execute(
+                        "INSERT INTO forks (ward, ward_key, held_seq, held_hash, offered_from_seq, offered_from_hash, offered, time) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![ward, key.id(), held_seq, held_hash, s.from.seq, s.from.hash, offered, now_ms()],
+                    );
+                }
+            }
             eprintln!("witness: ward `{ward}` offered a history that does not extend what was witnessed: {why}");
             RpcErr::conflict(format!("offered history does not extend the witnessed head (#{held_seq}): {why}"))
         };
@@ -159,6 +233,12 @@ impl Core {
         let mut parsed_links = Vec::with_capacity(s.links.len());
         for l in &s.links {
             let link = epitaph::check_link(&l.link, &l.sig, key).map_err(RpcErr::invalid)?;
+            let link_seq = link["seq"].as_i64().unwrap_or(-1);
+            if link_seq < 1 {
+                return Err(RpcErr::invalid(format!(
+                    "signed epitaph seq must be >= 1, got {link_seq}"
+                )));
+            }
             parsed_links.push((l, link));
         }
         if held.is_none() {
@@ -174,14 +254,23 @@ impl Core {
         }
         // Check the offered links in order from the stated starting point.
         let (mut prev_seq, mut prev_hash) = match &held {
-            None => (s.links[0].seq - 1, None),
+            None => {
+                let first_prev = s.links[0]
+                    .seq
+                    .checked_sub(1)
+                    .ok_or_else(|| RpcErr::invalid("epitaph seq underflow"))?;
+                (first_prev, None)
+            }
             Some(_) => (s.from.seq, Some(s.from.hash.clone())),
         };
         let mut passed_held = held.is_none() || s.from.seq == held_seq;
         for (l, link) in parsed_links {
             let seq = link["seq"].as_i64().unwrap_or(-1);
-            if seq != prev_seq + 1 || seq != l.seq {
-                return Err(RpcErr::invalid(format!("epitaph {} is missing or out of order", prev_seq + 1)));
+            let Some(expected_seq) = prev_seq.checked_add(1) else {
+                return Err(RpcErr::invalid("epitaph sequence overflow"));
+            };
+            if seq != expected_seq || seq != l.seq {
+                return Err(RpcErr::invalid(format!("epitaph {expected_seq} is missing or out of order")));
             }
             if let Some(h) = &prev_hash {
                 if link["prev"].as_str() != Some(h.as_str()) {
@@ -281,13 +370,21 @@ impl Core {
             url: String,
         }
         let Url { url } = requests::decode_raw(p)?;
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        let parsed = url::Url::parse(&url)
+            .map_err(|e| RpcErr::invalid(format!("`{url}` is not a valid URL: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
             return Err(RpcErr::invalid(format!("`{url}` is not an http:// or https:// URL")));
         }
         let prog = crate::tsa::program(self.cfg.openssl.as_deref());
         if !crate::tsa::available(&prog) {
             return Err(RpcErr::new("backend_unavailable", 8, format!("openssl not found ({prog}); RFC 3161 timestamps need it")));
         }
+        summonr_reagents::reagents::http_reagent::check_egress(Some(&self.cfg), &parsed).map_err(
+            |e| match e {
+                crate::reagent::Fail::Denied(m) => RpcErr::new("not_authorized", 4, m),
+                other => RpcErr::invalid(other.message().clone()),
+            },
+        )?;
         let head = self.chain_head()?;
         let (seq, hash) = match (head["seq"].as_i64(), head["hash"].as_str()) {
             (Some(s), Some(h)) if s > 0 => (s, h.to_string()),
@@ -295,7 +392,7 @@ impl Core {
         };
         let failed = |e: String| RpcErr::new("backend_unavailable", 8, e);
         let request = crate::tsa::query(&prog, &hash).map_err(failed)?;
-        let response = crate::tsa::post(&url, &request).map_err(failed)?;
+        let response = crate::tsa::post_with_cfg(&url, &request, Some(&self.cfg)).map_err(failed)?;
         crate::tsa::granted(&prog, &response, &hash).map_err(failed)?;
         self.db
             .lock()
@@ -307,8 +404,59 @@ impl Core {
         Ok(json!({"url": url, "seq": seq, "hash": hash}))
     }
 
+    /// Validate and confine a caller-supplied `tsa_ca` path: reject leading
+    /// `-`, NUL, symlinks, non-regular files, and paths outside `LocalScope`.
+    pub(super) fn validate_tsa_ca(
+        &self,
+        who: &principal::PrincipalId,
+        raw_ca: &str,
+        require_existing: bool,
+    ) -> Result<Option<PathBuf>, RpcErr> {
+        if raw_ca.is_empty() || raw_ca.starts_with('-') || raw_ca.contains('\0') {
+            return Err(RpcErr::invalid(format!(
+                "invalid tsa_ca path `{raw_ca}`: must be a non-empty file path not starting with `-`"
+            )));
+        }
+        let ca_path = Path::new(raw_ca);
+        self.authorize(who, &principal::Act::ReadPath { path: ca_path })?;
+        match std::fs::symlink_metadata(ca_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if let Ok(canon) = std::fs::canonicalize(ca_path) {
+                        self.authorize(who, &principal::Act::ReadPath { path: &canon })?;
+                    }
+                    return Err(RpcErr::invalid(format!(
+                        "refusing to use symlink as tsa_ca: {}",
+                        ca_path.display()
+                    )));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(RpcErr::invalid(format!(
+                        "refusing to use non-regular file as tsa_ca: {}",
+                        ca_path.display()
+                    )));
+                }
+                let canon = std::fs::canonicalize(ca_path).map_err(|e| {
+                    RpcErr::not_found(format!("cannot read tsa_ca {}: {e}", ca_path.display()))
+                })?;
+                self.authorize(who, &principal::Act::ReadPath { path: &canon })?;
+                Ok(Some(canon))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_existing => Ok(None),
+            Err(e) => Err(RpcErr::not_found(format!(
+                "cannot read tsa_ca {}: {e}",
+                ca_path.display()
+            ))),
+        }
+    }
+
     /// Each stored timestamp, checked with `openssl` when a CA file is given.
-    pub(super) fn timestamp_status(&self, db: &rusqlite::Connection, ca: Option<&str>) -> Result<Vec<Value>, RpcErr> {
+    pub(super) fn timestamp_status(
+        &self,
+        db: &rusqlite::Connection,
+        who: Option<&principal::PrincipalId>,
+        ca: Option<&str>,
+    ) -> Result<Vec<Value>, RpcErr> {
         /// seq, hash timestamped, authority URL, response, this chain's hash at that seq.
         type Stamp = (i64, String, String, Vec<u8>, Option<String>);
         let rows: Vec<Stamp> = {
@@ -320,16 +468,27 @@ impl Core {
         };
         let prog = crate::tsa::program(self.cfg.openssl.as_deref());
         let have = !rows.is_empty() && ca.is_some() && crate::tsa::available(&prog);
+        let confined_ca = match ca {
+            Some(raw) => {
+                let caller = match who {
+                    Some(p) => p.clone(),
+                    None => principal::require_principal()?,
+                };
+                self.validate_tsa_ca(&caller, raw, have)?
+            }
+            None => None,
+        };
         Ok(rows.into_iter()
             .map(|(seq, hash, url, response, ours)| {
                 let matches = ours.as_deref() == Some(hash.as_str());
-                let verdict = match (ca, have) {
-                    (None, _) => "unchecked (give tsa-ca FILE to check)".to_string(),
-                    (Some(_), false) => format!("unchecked (openssl not found: {prog})"),
-                    (Some(ca), true) => match crate::tsa::verify(&prog, &hash, &response, Path::new(ca)) {
+                let verdict = match (ca, have, confined_ca.as_deref()) {
+                    (None, _, _) => "unchecked (give tsa-ca FILE to check)".to_string(),
+                    (Some(_), false, _) => format!("unchecked (openssl not found: {prog})"),
+                    (Some(_), true, Some(ca_path)) => match crate::tsa::verify(&prog, &hash, &response, ca_path) {
                         Ok(_) => "verified".to_string(),
                         Err(e) => format!("failed: {e}"),
                     },
+                    (Some(_), true, None) => "failed: missing tsa_ca file".to_string(),
                 };
                 json!({"seq": seq, "url": url, "verdict": verdict, "matches": matches})
             })
@@ -368,6 +527,19 @@ impl Core {
         let (url, peer_key) = pinned.ok_or_else(|| {
             RpcErr::not_found(format!("no pinned peer `{peer}`; add it with `summonr peer add {peer} url URL key K`"))
         })?;
+        let parsed = url::Url::parse(&url)
+            .map_err(|e| RpcErr::invalid(format!("peer `{peer}` URL `{url}` is not valid: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(RpcErr::invalid(format!(
+                "peer `{peer}` URL `{url}` must be http:// or https://"
+            )));
+        }
+        summonr_reagents::reagents::http_reagent::check_egress(Some(&self.cfg), &parsed).map_err(
+            |e| match e {
+                crate::reagent::Fail::Denied(m) => RpcErr::new("not_authorized", 4, m),
+                other => RpcErr::invalid(other.message().clone()),
+            },
+        )?;
         let peer_key = PublicKey::parse(&peer_key).map_err(RpcErr::invalid)?;
         let me = crate::keys::load(&self.paths.config.join("core.key")).map_err(RpcErr::storage)?;
         let target = url.clone();
@@ -381,6 +553,21 @@ impl Core {
     /// queries `witness_head` from each named pinned peer; otherwise compares the
     /// latest stored `witnessings` countersignatures and verifies each one.
     pub fn witness_compare(&self, params: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        if matches!(
+            who,
+            principal::PrincipalId::Agent
+                | principal::PrincipalId::Familiar(_)
+                | principal::PrincipalId::Pact(_)
+        ) || !self.can_see_all(&who)
+        {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "witness_compare requires owner or audit visibility",
+            ));
+        }
+
         #[derive(Deserialize, Default)]
         #[serde(deny_unknown_fields)]
         struct WitnessCompareParams {

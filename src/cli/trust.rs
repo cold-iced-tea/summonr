@@ -5,6 +5,180 @@ use crate::theme::{bold, paint, Ink};
 use crate::util::{fmt_ago, now_ms};
 use crate::{epitaph, finish, keys, row, rubric, s, short};
 use serde_json::{json, Value};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+/// Write `bytes` to `path` atomically with `0o600` permissions, refusing symlinks
+/// (both live and dangling) and non-regular targets. When `create_new` is true,
+/// also refuses to overwrite any existing file.
+fn write_private_nofollow(path: &Path, bytes: &[u8], create_new: bool) -> Result<(), RpcErr> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RpcErr::invalid(format!(
+                    "refusing to write through symlink {}",
+                    path.display()
+                )));
+            }
+            if create_new {
+                return Err(RpcErr::conflict(format!(
+                    "{} already exists; refusing to overwrite",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(RpcErr::invalid(format!(
+                    "{} is not a regular file",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(RpcErr::new(
+                "storage_failed",
+                11,
+                format!("cannot stat {}: {e}", path.display()),
+            ));
+        }
+    }
+
+    if create_new {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    RpcErr::conflict(format!(
+                        "{} already exists; refusing to overwrite",
+                        path.display()
+                    ))
+                } else {
+                    RpcErr::new(
+                        "storage_failed",
+                        11,
+                        format!("cannot write {}: {e}", path.display()),
+                    )
+                }
+            })?;
+        f.write_all(bytes)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(path);
+                RpcErr::new(
+                    "storage_failed",
+                    11,
+                    format!("cannot write {}: {e}", path.display()),
+                )
+            })?;
+        return Ok(());
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".summonr-export-{}.tmp", crate::util::new_id("x")));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .map_err(|e| {
+            RpcErr::new(
+                "storage_failed",
+                11,
+                format!("cannot write {}: {e}", path.display()),
+            )
+        })?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(RpcErr::new(
+            "storage_failed",
+            11,
+            format!("cannot write {}: {e}", path.display()),
+        ));
+    }
+    drop(f);
+    // Re-check right before rename so a concurrent symlink swap is rejected.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(RpcErr::invalid(format!(
+                "refusing to write through symlink or non-regular file {}",
+                path.display()
+            )));
+        }
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        RpcErr::new(
+            "storage_failed",
+            11,
+            format!("cannot write {}: {e}", path.display()),
+        )
+    })?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+fn compute_expires_at_ms(now: i64, raw: &str) -> Result<i64, RpcErr> {
+    const MS_PER_DAY: i64 = 86_400_000;
+    let days: i64 = raw
+        .parse()
+        .map_err(|_| RpcErr::invalid("expires_days must be an integer"))?;
+    if days <= 0 {
+        return Err(RpcErr::invalid("expires_days must be positive"));
+    }
+    let delta = days
+        .checked_mul(MS_PER_DAY)
+        .ok_or_else(|| RpcErr::invalid("expires_days is too large"))?;
+    now.checked_add(delta)
+        .ok_or_else(|| RpcErr::invalid("expires_days overflows timestamp"))
+}
+
+fn init_root_key(path: &Path) -> Result<Value, RpcErr> {
+    let pub_path = path.with_extension("pub");
+    if pub_path == path {
+        return Err(RpcErr::invalid(format!(
+            "root key path {} cannot end in `.pub` (would overwrite private key with public key)",
+            path.display()
+        )));
+    }
+    for candidate in [path, pub_path.as_path()] {
+        if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+            if meta.file_type().is_symlink() {
+                return Err(RpcErr::invalid(format!(
+                    "refusing to write through symlink {}",
+                    candidate.display()
+                )));
+            }
+            return Err(RpcErr::conflict(format!(
+                "{} already exists; refusing to overwrite",
+                candidate.display()
+            )));
+        }
+    }
+    let kp = keys::generate();
+    keys::save_new(path, &kp).map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+    let pub_text = kp.public().text();
+    if let Err(e) = write_private_nofollow(&pub_path, format!("{pub_text}\n").as_bytes(), true) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(json!({
+        "key_file": path.display().to_string(),
+        "pub_file": pub_path.display().to_string(),
+        "key": pub_text,
+        "id": kp.public().id(),
+    }))
+}
 
 
 pub(crate) fn epitaph_command(op: &Op, client: &mut Client) -> i32 {
@@ -27,8 +201,8 @@ pub(crate) fn epitaph_command(op: &Op, client: &mut Client) -> i32 {
                 return finish(Err(RpcErr::syntax("use: epitaph export FROM TO FILE")), op.json, |_| {});
             };
             let res = client.call("epitaph_export", json!({"from": from, "to": to})).and_then(|d| {
-                std::fs::write(&p[3], serde_json::to_string_pretty(&d).unwrap())
-                    .map_err(|e| RpcErr::new("storage_failed", 11, format!("cannot write {}: {e}", p[3])))?;
+                let body = serde_json::to_string_pretty(&d).unwrap();
+                write_private_nofollow(Path::new(&p[3]), body.as_bytes(), false)?;
                 Ok(json!({"file": p[3], "count": d["epitaphs"].as_array().map(Vec::len)}))
             });
             finish(res, op.json, |d| println!("Wrote {} to {}.", count(d["count"].as_u64().unwrap_or(0), "epitaph", "epitaphs"), s(d, "file")))
@@ -346,7 +520,7 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
             None => finish(Ok(json!({"ok": true, "last": last})), op.json, |_| {
                 println!("{} the exported chain verifies through #{last}", paint(Ink::Verdigris, "✓"));
             }),
-            Some(m) => match epitaph::parse_mark(m).ok_or("not a chain mark".to_string()).and_then(|mk| epitaph::verify_mark(&file, &mk)) {
+            Some(m) => match epitaph::parse_mark(m).ok_or("not a chain mark".to_string()).and_then(|mk| epitaph::verify_mark_with_key(&file, &mk, &key)) {
                 Ok(n) => finish(Ok(json!({"ok": true, "added_since": n})), op.json, |_| {
                     println!("{} The chain still contains this mark. {} added since.", paint(Ink::Verdigris, "✓"), count(n as u64, "epitaph", "epitaphs"));
                 }),
@@ -519,8 +693,14 @@ pub(crate) fn key_command(op: &Op) -> i32 {
     let p = &op.positionals;
     let res = match (p.first().map(String::as_str), p.len()) {
         (Some("new"), 2) => (|| -> Result<Value, RpcErr> {
-            let path = std::path::Path::new(&p[1]);
-            if path.exists() {
+            let path = Path::new(&p[1]);
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() {
+                    return Err(RpcErr::invalid(format!(
+                        "refusing to write through symlink {}",
+                        path.display()
+                    )));
+                }
                 return Err(RpcErr::conflict(format!(
                     "{} already exists; refusing to overwrite",
                     path.display()
@@ -538,23 +718,9 @@ pub(crate) fn key_command(op: &Op) -> i32 {
                 "fingerprint": keys::grouped(&id),
             }))
         })(),
-        (Some("init-root"), 2) => (|| -> Result<Value, RpcErr> {
-            let path = std::path::Path::new(&p[1]);
-            let kp = keys::generate();
-            keys::save_new(path, &kp)
-                .map_err(|e| RpcErr::new("storage_failed", 11, e))?;
-            let pub_path = path.with_extension("pub");
-            let pub_text = kp.public().text();
-            let _ = std::fs::write(&pub_path, format!("{pub_text}\n"));
-            Ok(json!({
-                "key_file": p[1],
-                "pub_file": pub_path.display().to_string(),
-                "key": pub_text,
-                "id": kp.public().id(),
-            }))
-        })(),
+        (Some("init-root"), 2) => init_root_key(Path::new(&p[1])),
         (Some("sign-grant"), 4) => (|| -> Result<Value, RpcErr> {
-            let root_kp = keys::load(std::path::Path::new(&p[1]))
+            let root_kp = keys::load(Path::new(&p[1]))
                 .map_err(|e| RpcErr::invalid(format!("cannot load root key {}: {e}", p[1])))?;
             let familiar_name = p[2].clone();
             let familiar_pub = keys::PublicKey::parse(&p[3]).map_err(RpcErr::invalid)?;
@@ -574,15 +740,7 @@ pub(crate) fn key_command(op: &Op) -> i32 {
             let pacts = split_list("pacts");
             let now = now_ms();
             let expires_at_ms = match op.args.get("expires_days") {
-                Some(raw) => {
-                    let days: i64 = raw
-                        .parse()
-                        .map_err(|_| RpcErr::invalid("expires_days must be an integer"))?;
-                    if days <= 0 {
-                        return Err(RpcErr::invalid("expires_days must be positive"));
-                    }
-                    Some(now + days * 86_400_000)
-                }
+                Some(raw) => Some(compute_expires_at_ms(now, raw)?),
                 None => None,
             };
             let grant = keys::FamiliarGrant::sign(
@@ -596,8 +754,8 @@ pub(crate) fn key_command(op: &Op) -> i32 {
             );
             let val = serde_json::to_value(&grant).map_err(|e| RpcErr::invalid(e.to_string()))?;
             if let Some(out) = op.args.get("out") {
-                std::fs::write(out, serde_json::to_string_pretty(&val).unwrap())
-                    .map_err(|e| RpcErr::new("storage_failed", 11, format!("cannot write {out}: {e}")))?;
+                let body = serde_json::to_string_pretty(&val).unwrap();
+                write_private_nofollow(Path::new(out), body.as_bytes(), false)?;
             }
             Ok(val)
         })(),
@@ -872,8 +1030,10 @@ pub(crate) fn scope_command(op: &Op, client: &mut Client) -> i32 {
             json!({"principal": p[1], "effective": op.effective}),
         ),
         (Some("set"), 3) => (|| -> Result<Value, RpcErr> {
-            let raw = std::fs::read_to_string(&p[2])
-                .map_err(|e| RpcErr::invalid(format!("cannot read {}: {e}", p[2])))?;
+            let raw = super::output::read_regular_file_to_string(
+                &p[2],
+                super::output::MAX_CLI_FILE_BYTES,
+            )?;
             let doc: ScopeFileDoc = serde_yaml::from_str(&raw)
                 .map_err(|e| RpcErr::invalid(format!("invalid scope file {}: {e}", p[2])))?;
             let scope = if let Some(s) = doc.scope {
@@ -968,4 +1128,87 @@ pub(crate) fn owner_command(op: &Op, paths: &crate::util::Paths, client: &mut Cl
         row("public key", s(d, "key"));
         show_fingerprint(s(d, "id"));
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn init_root_key_refuses_pub_collision_and_preserves_existing_files() {
+        let dir = summonr_test_support::TempDir::new("summonr-trust-init-root");
+        let colliding = dir.join("root.pub");
+        let err = init_root_key(&colliding).unwrap_err();
+        assert_eq!(err.exit, 2);
+        assert!(err.message.contains(".pub"), "{}", err.message);
+        assert!(!colliding.exists(), "colliding .pub path must not be created");
+
+        // Valid path succeeds and creates distinct private and public files with 0600 mode.
+        let key_path = dir.join("root.key");
+        let out = init_root_key(&key_path).unwrap();
+        let pub_path = dir.join("root.pub");
+        assert_eq!(out["key_file"], key_path.display().to_string());
+        assert_eq!(out["pub_file"], pub_path.display().to_string());
+        assert!(keys::load(&key_path).is_ok());
+        assert!(std::fs::read_to_string(&pub_path)
+            .unwrap()
+            .starts_with("ed25519:"));
+        assert_eq!(
+            std::fs::symlink_metadata(&pub_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Re-running on existing key or existing .pub must fail with conflict (exit 5).
+        let dup = init_root_key(&key_path).unwrap_err();
+        assert_eq!(dup.exit, 5);
+    }
+
+    #[test]
+    fn compute_expires_at_ms_rejects_overflow_without_panicking() {
+        let now = 1_700_000_000_000_i64;
+        assert_eq!(
+            compute_expires_at_ms(now, "1").unwrap(),
+            now + 86_400_000
+        );
+        assert_eq!(compute_expires_at_ms(now, "0").unwrap_err().exit, 2);
+        assert_eq!(compute_expires_at_ms(now, "-5").unwrap_err().exit, 2);
+        // Would overflow `days * 86_400_000`.
+        assert_eq!(
+            compute_expires_at_ms(now, "106751991168").unwrap_err().exit,
+            2
+        );
+        // Would overflow `now + delta`.
+        assert_eq!(
+            compute_expires_at_ms(i64::MAX - 10, "1").unwrap_err().exit,
+            2
+        );
+    }
+
+    #[test]
+    fn write_private_nofollow_refuses_symlinks_and_sets_private_mode() {
+        let dir = summonr_test_support::TempDir::new("summonr-trust-export");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        let live_link = dir.join("export-live.json");
+        std::os::unix::fs::symlink(&victim, &live_link).unwrap();
+        let dangling_link = dir.join("export-dangling.json");
+        std::os::unix::fs::symlink(dir.join("missing.txt"), &dangling_link).unwrap();
+
+        let err1 = write_private_nofollow(&live_link, b"evil", false).unwrap_err();
+        assert_eq!(err1.exit, 2);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+
+        let err2 = write_private_nofollow(&dangling_link, b"evil", false).unwrap_err();
+        assert_eq!(err2.exit, 2);
+        assert!(!dir.join("missing.txt").exists());
+
+        let normal = dir.join("grant.json");
+        write_private_nofollow(&normal, b"{\"ok\":true}", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&normal).unwrap(), "{\"ok\":true}");
+        assert_eq!(
+            std::fs::symlink_metadata(&normal).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 }

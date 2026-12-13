@@ -183,13 +183,30 @@ pub(crate) fn proposal_command(op: &Op, client: &mut Client) -> i32 {
     })
 }
 
+fn extract_latest_revision_pins(existing: &Value) -> Result<(u64, String), RpcErr> {
+    let version = existing["version"].as_u64().ok_or_else(|| {
+        RpcErr::invalid(
+            "cannot pin `--revises latest`: ritual_read reply omitted required `version`",
+        )
+    })?;
+    let hash = existing["hash"]
+        .as_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| {
+            RpcErr::invalid(
+                "cannot pin `--revises latest`: ritual_read reply omitted required `hash`",
+            )
+        })?;
+    Ok((version, hash.to_string()))
+}
+
 fn submit_proposal(
     file: &str,
     revises: Option<&RevisesTarget>,
     client: &mut Client,
 ) -> Result<Value, RpcErr> {
-    let definition = std::fs::read_to_string(file)
-        .map_err(|e| RpcErr::not_found(format!("cannot read `{file}`: {e}")))?;
+    let definition =
+        super::output::read_regular_file_to_string(file, super::output::MAX_CLI_FILE_BYTES)?;
     let mut params = json!({"definition": definition});
     match revises {
         None => {}
@@ -197,14 +214,13 @@ fn submit_proposal(
             params["revises_version"] = json!(v);
         }
         Some(RevisesTarget::Latest) => {
-            let parsed = crate::ritual::parse_file(&definition).map_err(RpcErr::invalid)?;
+            let parsed =
+                crate::ritual::parse_definition(std::path::Path::new(file), &definition)
+                    .map_err(RpcErr::invalid)?;
             let existing = client.call("ritual_read", json!({"name": parsed.ritual}))?;
-            if let Some(v) = existing["version"].as_u64() {
-                params["revises_version"] = json!(v);
-            }
-            if let Some(h) = existing["hash"].as_str() {
-                params["revises_hash"] = json!(h);
-            }
+            let (v, h) = extract_latest_revision_pins(&existing)?;
+            params["revises_version"] = json!(v);
+            params["revises_hash"] = json!(h);
         }
     }
     client.call("propose_ritual", params)
@@ -273,7 +289,7 @@ fn submitted_lines(d: &Value) -> Vec<String> {
     )];
     if let Some(v) = d["revises"]["version"].as_u64() {
         let kind = d["kind"].as_str().map(escape_for_terminal).unwrap_or_else(|| "revision".into());
-        out.push(format!("  revises: v{v} -> v{} ({kind})", v + 1));
+        out.push(format!("  revises: v{v} -> v{} ({kind})", v.saturating_add(1)));
     }
     if let Some(ps) = d.get("proof_summary").filter(|v| v.is_object()) {
         model_evidence_lines(&mut out, ps);
@@ -398,7 +414,10 @@ fn transmutation_review_lines(d: &Value) -> Vec<String> {
 
     let mut out = vec![
         format_rubric("TRANSMUTATION REVIEW · structural diff & offline proof"),
-        format_row("revision", &format!("v{base_v} -> v{} (base {base_h})", base_v + 1)),
+        format_row(
+            "revision",
+            &format!("v{base_v} -> v{} (base {base_h})", base_v.saturating_add(1)),
+        ),
         format_row("class", &kind),
     ];
 
@@ -445,7 +464,8 @@ fn transmutation_review_lines(d: &Value) -> Vec<String> {
                     .get("candidate")
                     .map(|v| escape_for_terminal(&v.to_string()))
                     .unwrap_or_else(|| "∞".into());
-                changed.push(format!("{axis}: {b} -> {c} ({st})"));
+                let st_escaped = escape_for_terminal(st);
+                changed.push(format!("{axis}: {b} -> {c} ({st_escaped})"));
             }
         }
         let mana_str = if changed.is_empty() {
@@ -570,8 +590,11 @@ pub(crate) fn definition_lines(source: &str) -> Vec<String> {
     source.split('\n').map(escape_for_terminal).collect()
 }
 
-/// Every field of the review object, in the core's order, nothing dropped.
+/// Every field of the review object, in the core's order, nothing dropped
+/// (bounded in nesting depth to prevent stack overflow on pathological JSON).
 pub(crate) fn review_lines(review: &Value) -> Vec<String> {
+    const MAX_REVIEW_DEPTH: usize = 32;
+
     fn scalar(v: &Value) -> String {
         escape_for_terminal(&match v {
             Value::String(s) => s.clone(),
@@ -581,6 +604,12 @@ pub(crate) fn review_lines(review: &Value) -> Vec<String> {
     fn walk(out: &mut Vec<String>, key: &str, v: &Value, depth: usize) {
         let pad = "  ".repeat(depth);
         let key = escape_for_terminal(key);
+        if depth >= MAX_REVIEW_DEPTH {
+            out.push(format!(
+                "{pad}{key}: <max review nesting depth {MAX_REVIEW_DEPTH} exceeded>"
+            ));
+            return;
+        }
         match v {
             Value::Object(m) if m.is_empty() => out.push(format!("{pad}{key}: {{}}")),
             Value::Array(a) if a.is_empty() => out.push(format!("{pad}{key}: none")),
@@ -973,5 +1002,53 @@ mod tests {
             &json!({"id": "pr-1", "name": "a", "hash": "h1", "status": "rejected"}),
         ));
         assert!(rej.starts_with("rejected pr-1"), "{rej}");
+    }
+
+    #[test]
+    fn r23_0005_revises_latest_pins_fail_closed_and_review_lines_bounded_and_escaped() {
+        // 1. Missing version or hash in ritual_read must fail closed.
+        assert!(extract_latest_revision_pins(&json!({"hash": "abc"})).is_err());
+        assert!(extract_latest_revision_pins(&json!({"version": 2})).is_err());
+        assert!(extract_latest_revision_pins(&json!({"version": 2, "hash": ""})).is_err());
+        assert_eq!(
+            extract_latest_revision_pins(&json!({"version": 2, "hash": "abc"})).unwrap(),
+            (2, "abc".into())
+        );
+
+        // 2. Deeply nested review object must not overflow the stack.
+        let mut nested = json!({"leaf": "ok"});
+        for _ in 0..200 {
+            let mut m = serde_json::Map::new();
+            m.insert("next".into(), nested);
+            nested = Value::Object(m);
+        }
+        let lines = review_lines(&nested);
+        assert!(lines.len() <= 40, "expected bounded lines, got {}", lines.len());
+        assert!(
+            lines.iter().any(|l| l.contains("max review nesting depth")),
+            "expected depth truncation marker"
+        );
+
+        // 3. transmutation_review_lines escapes mana status and avoids u64::MAX + 1 overflow.
+        let d = json!({
+            "id": "pr-max",
+            "name": "r",
+            "hash": "h",
+            "status": "pending",
+            "revises": {"version": u64::MAX, "hash": "base"},
+            "review": {
+                "revision_diff": {
+                    "kind": "tightening",
+                    "mana": {
+                        "requests": {"base": 2, "candidate": 1, "status": "tight\x1b[31m"}
+                    }
+                }
+            }
+        });
+        let sub = submitted_lines(&d);
+        assert!(sub.iter().any(|l| l.contains(&u64::MAX.to_string())));
+        let trans = unpainted(&transmutation_review_lines(&d));
+        assert!(!trans.contains('\x1b'), "unsanitized ESC in: {trans}");
+        assert!(trans.contains("tight⟦U+001B⟧[31m"), "{trans}");
     }
 }

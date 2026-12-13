@@ -351,7 +351,9 @@ impl Core {
                     "spending pool `{name}` has been killed; no new draws are permitted"
                 )));
             }
-            if let Some(exp_ms) = pool.expires_ms().ok().flatten() {
+            if let Some(exp_ms) = pool.expires_ms().map_err(|e| {
+                RpcErr::invalid(format!("spending pool `{name}` has malformed expires: {e}"))
+            })? {
                 if now > exp_ms {
                     return Err(RpcErr::new(
                         "exhausted",
@@ -363,6 +365,15 @@ impl Core {
                     ));
                 }
             }
+            pool.budget_microusd().map_err(|e| {
+                RpcErr::invalid(format!("spending pool `{name}` has malformed budget: {e}"))
+            })?;
+            pool.time_ms().map_err(|e| {
+                RpcErr::invalid(format!("spending pool `{name}` has malformed time: {e}"))
+            })?;
+            pool.window_ms().map_err(|e| {
+                RpcErr::invalid(format!("spending pool `{name}` has malformed every/window: {e}"))
+            })?;
         }
         Ok(())
     }
@@ -420,9 +431,17 @@ impl Core {
         let mut out_caps = PoolCaps::default();
         let mut seen = Vec::new();
         for (name, pool) in &matching {
-            let window = pool.window_ms().unwrap_or(0) as i64;
+            let (window, malformed_window) = match pool.window_ms() {
+                Ok(w) => (w as i64, false),
+                Err(_) => (0, true),
+            };
             let killed = Self::is_pool_killed(&db, name).unwrap_or(true);
-            let expired = pool.expires_ms().ok().flatten().is_some_and(|e| now > e);
+            let expired = malformed_window
+                || match pool.expires_ms() {
+                    Ok(Some(e)) => now > e,
+                    Ok(None) => false,
+                    Err(_) => true,
+                };
             let usage = if killed || expired {
                 PoolUsage::default()
             } else {
@@ -441,7 +460,10 @@ impl Core {
                 }
             };
 
-            let cost_budget = pool.budget_microusd().ok().flatten();
+            let cost_budget = match pool.budget_microusd() {
+                Ok(v) => v,
+                Err(_) => Some(0),
+            };
             let rem_cost = cost_budget.map(|b| {
                 if killed || expired {
                     0
@@ -478,7 +500,10 @@ impl Core {
                 out_caps.requests = Some(out_caps.requests.map_or(c, |cur| cur.min(c)));
             }
 
-            let time_budget = pool.time_ms().ok().flatten();
+            let time_budget = match pool.time_ms() {
+                Ok(v) => v,
+                Err(_) => Some(0),
+            };
             let rem_time = time_budget.map(|b| {
                 if killed || expired {
                     0
@@ -587,27 +612,121 @@ impl Core {
             }
             draws.push(entry);
         }
+        let draws_empty = draws.is_empty();
+        let _ = draws_empty;
         (out_caps, draws)
     }
 
+    /// Remove provisional `pool_draws` rows when a pre-flight check aborts a
+    /// live session turn before any backend call is issued.
+    pub(crate) fn release_pool_draws(&self, summon: &str) {
+        let db = self.db.lock().unwrap();
+        self.persisted(db.execute("DELETE FROM pool_draws WHERE summon = ?1", params![summon]));
+    }
+
+    /// Settle a live session turn's `pool_draws` rows from provisional caps to
+    /// realized per-turn usage (cost, tokens, requests, elapsed time).
+    pub(crate) fn settle_session_pool_draw(
+        &self,
+        summon: &str,
+        cost_microusd: u64,
+        tokens: u64,
+        requests: u64,
+        time_ms: u64,
+    ) {
+        let db = self.db.lock().unwrap();
+        self.persisted(db.execute(
+            "UPDATE pool_draws
+             SET reserved = ?2, reserved_tokens = ?3, reserved_requests = ?4, reserved_time_ms = ?5
+             WHERE summon = ?1",
+            params![
+                summon,
+                i64::try_from(cost_microusd).unwrap_or(i64::MAX),
+                i64::try_from(tokens).unwrap_or(i64::MAX),
+                i64::try_from(requests).unwrap_or(i64::MAX),
+                i64::try_from(time_ms).unwrap_or(i64::MAX),
+            ],
+        ));
+    }
+
     pub fn pool_list(&self) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let see_all = self.can_see_all(&who);
+        let vis = self.sql_visibility(&who, false);
         let now = crate::util::now_ms();
         let db = self.db.lock().unwrap();
         let mut out = Vec::new();
         for (name, pool) in &self.cfg.pools {
-            let window = pool.window_ms().unwrap_or(0);
+            if !see_all {
+                let owned_by_who = pool
+                    .owner
+                    .as_deref()
+                    .and_then(principal::PrincipalId::parse)
+                    .is_some_and(|owner_pid| match &vis {
+                        principal::SqlVisibility::All => true,
+                        principal::SqlVisibility::None => false,
+                        principal::SqlVisibility::Principals { ids, .. } => {
+                            let canon = owner_pid.to_string();
+                            ids.iter().any(|id| id == &canon)
+                        }
+                    });
+                if !owned_by_who {
+                    continue;
+                }
+            }
+            let window = pool.window_ms().map_err(|e| {
+                RpcErr::invalid(format!("spending pool `{name}` has malformed every/window: {e}"))
+            })?;
             let since = now - window as i64;
             let usage = Self::pool_usage(&db, name, since)
                 .map_err(|e| RpcErr::new("storage", 1, e.to_string()))?;
             let shadow_cost = Self::pool_shadow_cost(&db, name, since)
                 .map_err(|e| RpcErr::new("storage", 1, e.to_string()))?;
-            let watermarks = Self::pool_watermarks_in_window(&db, name, since)
-                .map_err(|e| RpcErr::new("storage", 1, e.to_string()))?;
+            let watermarks = if see_all {
+                Self::pool_watermarks_in_window(&db, name, since)
+                    .map_err(|e| RpcErr::new("storage", 1, e.to_string()))?
+            } else {
+                let (vis_clause, vis_params) = vis.summon_sql_clause("s.", 3);
+                let sql = format!(
+                    "SELECT w.dimension, w.threshold, w.at, w.summon, w.used, w.budget
+                     FROM pool_watermarks w
+                     LEFT JOIN summons s ON s.id = w.summon
+                     WHERE w.pool = ?1 AND w.at >= ?2 AND ({vis_clause})
+                     ORDER BY w.dimension, w.threshold"
+                );
+                let mut st = db.prepare(&sql).map_err(|e| RpcErr::new("storage", 1, e.to_string()))?;
+                let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(2 + vis_params.len());
+                bind.push(rusqlite::types::Value::Text(name.clone()));
+                bind.push(rusqlite::types::Value::Integer(since));
+                bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
+                let rows = st
+                    .query_map(rusqlite::params_from_iter(bind), |r| {
+                        Ok(json!({
+                            "dimension": r.get::<_, String>(0)?,
+                            "threshold": r.get::<_, i64>(1)?,
+                            "at": r.get::<_, i64>(2)?,
+                            "summon": r.get::<_, String>(3)?,
+                            "used": r.get::<_, i64>(4)?.max(0) as u64,
+                            "budget": r.get::<_, i64>(5)?.max(0) as u64,
+                        }))
+                    })
+                    .map_err(|e| RpcErr::new("storage", 1, e.to_string()))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| RpcErr::new("storage", 1, e.to_string()))?;
+                rows
+            };
             let killed = Self::is_pool_killed(&db, name)
                 .map_err(|e| RpcErr::new("storage", 1, e.to_string()))?;
-            let expired = pool.expires_ms().ok().flatten().is_some_and(|e| now > e);
+            let expired = pool
+                .expires_ms()
+                .map_err(|e| {
+                    RpcErr::invalid(format!("spending pool `{name}` has malformed expires: {e}"))
+                })?
+                .is_some_and(|e| now > e);
 
-            let cost_budget = pool.budget_microusd().ok().flatten();
+            let cost_budget = pool.budget_microusd().map_err(|e| {
+                RpcErr::invalid(format!("spending pool `{name}` has malformed budget: {e}"))
+            })?;
             let cost_remaining = cost_budget.map(|b| {
                 if killed || expired {
                     0
@@ -664,7 +783,9 @@ impl Core {
                     "remaining": rem,
                 });
             }
-            if let Some(b) = pool.time_ms().ok().flatten() {
+            if let Some(b) = pool.time_ms().map_err(|e| {
+                RpcErr::invalid(format!("spending pool `{name}` has malformed time: {e}"))
+            })? {
                 let rem = if killed || expired {
                     0
                 } else {
@@ -684,6 +805,14 @@ impl Core {
 
     /// Owner-gated kill switch: stops any new draws against `pool` immediately.
     pub fn pool_kill(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        if who != principal::PrincipalId::Owner {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "pool_kill belongs to the owner of this core",
+            ));
+        }
         let PoolKillArgs { pool } =
             serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
         if !self.cfg.pools.contains_key(&pool) {
@@ -713,7 +842,9 @@ impl Core {
             serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
         let limit = args.limit.unwrap_or(100).clamp(1, 1000);
         let vis = self.sql_visibility(&who, false);
-        let (vis_clause, vis_params) = vis.summon_sql_clause("s.", 6);
+        let (summon_vis_clause, summon_vis_params) = vis.summon_sql_clause("s.", 6);
+        let (caller_vis_clause, caller_vis_params) =
+            vis.principal_column_clause("d.caller", 6 + summon_vis_params.len());
         let db = self.db.lock().unwrap();
         let sql = format!(
             "SELECT d.summon, d.pool, d.reserved, d.at, d.cost_center, d.owner,
@@ -731,17 +862,20 @@ impl Core {
                AND (?2 IS NULL OR d.cost_center = ?2)
                AND (?3 IS NULL OR d.caller = ?3)
                AND (?4 IS NULL OR d.ritual_hash = ?4)
-               AND ({vis_clause})
+               AND ((s.id IS NOT NULL AND ({summon_vis_clause}))
+                    OR (s.id IS NULL AND ({caller_vis_clause})))
              ORDER BY d.at DESC, d.rowid DESC LIMIT ?5"
         );
         let mut st = db.prepare(&sql)?;
-        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(5 + vis_params.len());
+        let mut bind: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(5 + summon_vis_params.len() + caller_vis_params.len());
         bind.push(args.pool.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
         bind.push(args.cost_center.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
         bind.push(args.caller.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
         bind.push(args.ritual_hash.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
         bind.push(rusqlite::types::Value::Integer(limit));
-        bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
+        bind.extend(summon_vis_params.into_iter().map(rusqlite::types::Value::Text));
+        bind.extend(caller_vis_params.into_iter().map(rusqlite::types::Value::Text));
         let rows: Vec<Value> = st
             .query_map(
                 rusqlite::params_from_iter(bind),

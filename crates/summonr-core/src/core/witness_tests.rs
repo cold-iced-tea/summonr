@@ -439,11 +439,11 @@ fn witness_compare_agreeing_offline_and_live() {
     b.call("witness_to", json!({"peer": "a"})).unwrap();
     b.call("witness_to", json!({"peer": "a2"})).unwrap();
 
-    let offline = b.core.witness_compare(json!({})).unwrap();
+    let offline = b.call("witness_compare", json!({})).unwrap();
     assert_eq!(offline["ok"], true, "{offline}");
     assert_eq!(offline["split_view"], false, "{offline}");
 
-    let live = b.core.witness_compare(json!({"peers": ["a", "a2"], "live": true})).unwrap();
+    let live = b.call("witness_compare", json!({"peers": ["a", "a2"], "live": true})).unwrap();
     assert_eq!(live["ok"], true, "{live}");
     assert_eq!(live["split_view"], false, "{live}");
 
@@ -465,7 +465,7 @@ fn witness_compare_detects_split_view_offline_and_live() {
     let forked_hash = b.call("chain_head", json!({})).unwrap()["hash"].as_str().unwrap().to_string();
     assert_ne!(original_hash, forked_hash);
 
-    let offline = b.core.witness_compare(json!({})).unwrap();
+    let offline = b.call("witness_compare", json!({})).unwrap();
     assert_eq!(offline["ok"], false, "{offline}");
     assert_eq!(offline["split_view"], true, "{offline}");
     let conflicts = offline["conflicts"].as_array().unwrap();
@@ -474,7 +474,7 @@ fn witness_compare_detects_split_view_offline_and_live() {
         "{offline}"
     );
 
-    let live = b.core.witness_compare(json!({"live": true})).unwrap();
+    let live = b.call("witness_compare", json!({"live": true})).unwrap();
     assert_eq!(live["ok"], false, "{live}");
     assert_eq!(live["split_view"], true, "{live}");
     let live_conflicts = live["conflicts"].as_array().unwrap();
@@ -502,7 +502,7 @@ fn witness_compare_detects_truncation_behind_witnessed_head() {
         db.execute("DELETE FROM witnessings", []).unwrap();
     }
 
-    let live = b.core.witness_compare(json!({"live": true})).unwrap();
+    let live = b.call("witness_compare", json!({"live": true})).unwrap();
     assert_eq!(live["ok"], false, "{live}");
     assert_eq!(live["truncated"], true, "{live}");
     let conflicts = live["conflicts"].as_array().unwrap();
@@ -521,7 +521,7 @@ fn witness_compare_detects_truncation_behind_witnessed_head() {
         let db = b.core.db.lock().unwrap();
         db.execute("DELETE FROM epitaphs", []).unwrap();
     }
-    let wiped = b.core.witness_compare(json!({"live": true})).unwrap();
+    let wiped = b.call("witness_compare", json!({"live": true})).unwrap();
     assert_eq!(wiped["ok"], false, "{wiped}");
     assert_eq!(wiped["truncated"], true, "{wiped}");
     let wiped_conflicts = wiped["conflicts"].as_array().unwrap();

@@ -246,13 +246,26 @@ pub fn external_tool_meta(
                 "external"
             },
         ),
+        EXEC_EFFECT => (EXEC_EFFECT, "external"),
+        "idempotent write" => ("idempotent write", "external"),
         _ => ("write", "external"),
     };
     let targets = if matches!(effect, "pure" | "read") {
         ToolTargets::Named(Vec::new())
     } else {
         match declared_targets {
-            Some(list) => ToolTargets::Named(list.to_vec()),
+            Some(list) => {
+                let valid: Vec<String> = list
+                    .iter()
+                    .filter(|k| !k.trim().is_empty())
+                    .cloned()
+                    .collect();
+                if valid.is_empty() {
+                    ToolTargets::All
+                } else {
+                    ToolTargets::Named(valid)
+                }
+            }
             None => ToolTargets::All,
         }
     };
@@ -269,6 +282,13 @@ pub fn default_write_target_values<'a>(
 ) -> Vec<(String, &'a Value, bool)> {
     let mut out = Vec::new();
     match &spec.targets {
+        ToolTargets::Named(names) if names.is_empty() && !matches!(spec.effect, "pure" | "read") => {
+            if let Some(map) = args.as_object() {
+                for (arg_name, v) in map {
+                    out.push((arg_name.clone(), v, true));
+                }
+            }
+        }
         ToolTargets::Named(names) => {
             for arg_name in names {
                 if let Some(v) = args.get(arg_name.as_str()) {
@@ -285,4 +305,62 @@ pub fn default_write_target_values<'a>(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bb_r19_0005_empty_declared_targets_fails_closed_and_preserves_exec() {
+        let empty: Vec<String> = Vec::new();
+        let meta = external_tool_meta("write", Some(&empty), false);
+        assert_eq!(meta.effect, "write");
+        assert_eq!(meta.targets, ToolTargets::All);
+        let args = json!({"path": "/tmp/target", "body": "data"});
+        let vals = default_write_target_values(&meta, &args);
+        assert_eq!(vals.len(), 2);
+        assert!(vals.iter().all(|(_, _, all)| *all));
+
+        // Direct ToolMeta with empty Named targets on a mutating tool also fails closed.
+        let direct_empty = ToolMeta {
+            effect: "write",
+            determinism: "external",
+            targets: ToolTargets::Named(Vec::new()),
+        };
+        let vals2 = default_write_target_values(&direct_empty, &args);
+        assert_eq!(vals2.len(), 2);
+
+        // Exec and idempotent write effects are preserved rather than collapsed.
+        let exec_meta = external_tool_meta("exec", Some(&empty), false);
+        assert_eq!(exec_meta.effect, EXEC_EFFECT);
+        assert_eq!(exec_meta.targets, ToolTargets::All);
+
+        let idem_meta = external_tool_meta("idempotent write", Some(&["path".into()]), false);
+        assert_eq!(idem_meta.effect, "idempotent write");
+        assert_eq!(idem_meta.targets, ToolTargets::Named(vec!["path".into()]));
+    }
+
+    #[test]
+    fn whet_r33_default_write_target_values_named_nonempty_and_read_empty() {
+        // Kills foil-summonr-fc42b9aa (L285: names.is_empty() && !matches!(...) -> ||)
+        let args = json!({"path": "/work/target", "body": "data"});
+        let named_write = ToolMeta {
+            effect: "write",
+            determinism: "external",
+            targets: ToolTargets::Named(vec!["path".into()]),
+        };
+        let vals = default_write_target_values(&named_write, &args);
+        assert_eq!(vals.len(), 1);
+        assert_eq!(vals[0].0, "path");
+        assert!(!vals[0].2);
+
+        let read_empty = ToolMeta {
+            effect: "read",
+            determinism: "external",
+            targets: ToolTargets::Named(Vec::new()),
+        };
+        assert!(default_write_target_values(&read_empty, &args).is_empty());
+    }
 }

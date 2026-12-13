@@ -3,7 +3,9 @@
 //! MCP servers with optional bearer tokens from an owner-configured
 //! `token_command`.
 
-use crate::reagents::proc::{allowlisted_env, apply_base_env, run_bounded_launch, Launch, PgidGuard};
+use crate::reagents::proc::{
+    allowlisted_env, apply_base_env, is_sensitive_env, run_bounded_launch, Launch, PgidGuard,
+};
 use crate::util::McpReagentConfig;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -14,6 +16,8 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BUFFERED_LINES: usize = 64;
+const MAX_NON_MATCHING_MESSAGES: usize = 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TOKEN_TTL_SECS: u64 = 300;
 const MAX_TOKEN_TTL_SECS: u64 = 3600;
@@ -93,9 +97,8 @@ fn obtain_token(
 }
 
 fn parse_sse_jsonrpc(body: &str, expected_id: u64) -> Result<Value, String> {
-    let mut last_json: Option<Value> = None;
     let mut data_buf = String::new();
-    let flush = |buf: &mut String, last: &mut Option<Value>| -> Option<Value> {
+    let flush = |buf: &mut String| -> Option<Value> {
         let trimmed = buf.trim();
         if trimmed.is_empty() {
             buf.clear();
@@ -107,13 +110,12 @@ fn parse_sse_jsonrpc(body: &str, expected_id: u64) -> Result<Value, String> {
             if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
                 return Some(val);
             }
-            *last = Some(val);
         }
         None
     };
     for line in body.lines() {
         if line.is_empty() {
-            if let Some(matched) = flush(&mut data_buf, &mut last_json) {
+            if let Some(matched) = flush(&mut data_buf) {
                 return Ok(matched);
             }
         } else if let Some(rest) = line.strip_prefix("data:") {
@@ -123,12 +125,15 @@ fn parse_sse_jsonrpc(body: &str, expected_id: u64) -> Result<Value, String> {
             data_buf.push_str(rest.trim_start());
         }
     }
-    if let Some(matched) = flush(&mut data_buf, &mut last_json) {
+    if let Some(matched) = flush(&mut data_buf) {
         return Ok(matched);
     }
-    last_json.ok_or_else(|| "mcp HTTP SSE response contained no JSON-RPC message".to_string())
+    Err(format!(
+        "mcp HTTP SSE response contained no JSON-RPC message matching id {expected_id}"
+    ))
 }
 
+#[derive(Debug)]
 struct HttpReply {
     status: u16,
     session_id: Option<String>,
@@ -143,6 +148,7 @@ fn http_post_jsonrpc(
     token: Option<&str>,
     payload: &Value,
     deadline: Instant,
+    root_cfg: Option<&crate::util::Config>,
 ) -> Result<HttpReply, String> {
     if crate::cancel::requested() {
         return Err("mcp reagent stopped: the run was cancelled".into());
@@ -151,13 +157,48 @@ fn http_post_jsonrpc(
     if remaining.is_zero() {
         return Err("mcp reagent timed out".into());
     }
-    let agent = ureq::AgentBuilder::new()
+    let parsed_url = crate::http_reagent::parse_url(url)
+        .map_err(|e| format!("mcp HTTP invalid URL `{url}`: {e}"))?;
+    let pinned_addrs = crate::http_reagent::resolve_egress(root_cfg, &parsed_url).map_err(|e| {
+        match e {
+            crate::reagent::Fail::Denied(m)
+            | crate::reagent::Fail::Invalid(m)
+            | crate::reagent::Fail::Failed(m)
+            | crate::reagent::Fail::Exhausted(m) => m,
+            _ => "mcp HTTP egress denied".into(),
+        }
+    })?;
+    for (name, value) in headers {
+        if !crate::http_reagent::is_valid_http_header_name(name)
+            || !crate::http_reagent::is_valid_http_header_value(value)
+        {
+            return Err(format!("mcp HTTP invalid configured header `{name}`"));
+        }
+        if crate::http_reagent::is_forbidden_header(name, None) {
+            return Err(format!("mcp HTTP forbidden configured header `{name}`"));
+        }
+    }
+    if let Some(sid) = session_id {
+        if !crate::http_reagent::is_valid_http_header_value(sid) {
+            return Err("mcp HTTP invalid Mcp-Session-Id header".into());
+        }
+    }
+    if let Some(t) = token {
+        if !crate::http_reagent::is_valid_http_header_value(t) {
+            return Err("mcp HTTP invalid bearer token header".into());
+        }
+    }
+    let mut builder = ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
         .redirects(0)
         .timeout_connect(remaining.min(Duration::from_secs(30)))
-        .timeout(remaining)
-        .build();
+        .timeout(remaining);
+    if let Some(addrs) = pinned_addrs {
+        builder = builder.resolver(crate::http_reagent::PinnedResolver(addrs));
+    }
+    let agent = builder.build();
     let mut req = agent
-        .post(url)
+        .post(parsed_url.as_str())
         .set("Content-Type", "application/json")
         .set("Accept", "application/json, text/event-stream");
     for (name, value) in headers {
@@ -178,7 +219,15 @@ fn http_post_jsonrpc(
         }
     };
     let status = resp.status();
-    let sid = resp.header("mcp-session-id").map(String::from);
+    let sid = match resp.header("mcp-session-id") {
+        Some(raw) => {
+            if !crate::http_reagent::is_valid_http_header_value(raw) {
+                return Err("mcp HTTP server sent invalid Mcp-Session-Id header".into());
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
     let content_type = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
     let mut buf = Vec::new();
     resp.into_reader()
@@ -202,8 +251,14 @@ fn decode_http_jsonrpc(reply: &HttpReply, expected_id: u64) -> Result<Value, Str
     if reply.content_type.contains("text/event-stream") {
         parse_sse_jsonrpc(&reply.body, expected_id)
     } else {
-        serde_json::from_str::<Value>(reply.body.trim())
-            .map_err(|e| format!("mcp HTTP server sent invalid JSON: {e}"))
+        let val = serde_json::from_str::<Value>(reply.body.trim())
+            .map_err(|e| format!("mcp HTTP server sent invalid JSON: {e}"))?;
+        if val.get("id").and_then(Value::as_u64) != Some(expected_id) {
+            return Err(format!(
+                "mcp HTTP JSON-RPC response id mismatch (expected {expected_id})"
+            ));
+        }
+        Ok(val)
     }
 }
 
@@ -260,10 +315,26 @@ fn call_tool_http(
             "clientInfo": {"name": "summonr", "version": env!("CARGO_PKG_VERSION")},
         }
     });
-    let mut init_reply = http_post_jsonrpc(url, &cfg.headers, None, token.as_deref(), &init_req, deadline)?;
+    let mut init_reply = http_post_jsonrpc(
+        url,
+        &cfg.headers,
+        None,
+        token.as_deref(),
+        &init_req,
+        deadline,
+        root_cfg,
+    )?;
     if init_reply.status == 401 && !cfg.token_command.is_empty() {
         token = obtain_token(cfg, deadline, root_cfg, true)?;
-        init_reply = http_post_jsonrpc(url, &cfg.headers, None, token.as_deref(), &init_req, deadline)?;
+        init_reply = http_post_jsonrpc(
+            url,
+            &cfg.headers,
+            None,
+            token.as_deref(),
+            &init_req,
+            deadline,
+            root_cfg,
+        )?;
     }
     if !(200..300).contains(&init_reply.status) {
         return Err(format!("mcp HTTP initialize returned status {}", init_reply.status));
@@ -275,7 +346,15 @@ fn call_tool_http(
     let session_id = init_reply.session_id;
 
     let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-    let notif_reply = http_post_jsonrpc(url, &cfg.headers, session_id.as_deref(), token.as_deref(), &notif, deadline)?;
+    let notif_reply = http_post_jsonrpc(
+        url,
+        &cfg.headers,
+        session_id.as_deref(),
+        token.as_deref(),
+        &notif,
+        deadline,
+        root_cfg,
+    )?;
     if !(200..300).contains(&notif_reply.status) {
         return Err(format!(
             "mcp HTTP notifications/initialized returned status {}",
@@ -292,12 +371,26 @@ fn call_tool_http(
             "arguments": if args.is_null() { json!({}) } else { args.clone() },
         }
     });
-    let mut call_reply =
-        http_post_jsonrpc(url, &cfg.headers, session_id.as_deref(), token.as_deref(), &call_req, deadline)?;
+    let mut call_reply = http_post_jsonrpc(
+        url,
+        &cfg.headers,
+        session_id.as_deref(),
+        token.as_deref(),
+        &call_req,
+        deadline,
+        root_cfg,
+    )?;
     if call_reply.status == 401 && !cfg.token_command.is_empty() {
         token = obtain_token(cfg, deadline, root_cfg, true)?;
-        call_reply =
-            http_post_jsonrpc(url, &cfg.headers, session_id.as_deref(), token.as_deref(), &call_req, deadline)?;
+        call_reply = http_post_jsonrpc(
+            url,
+            &cfg.headers,
+            session_id.as_deref(),
+            token.as_deref(),
+            &call_req,
+            deadline,
+            root_cfg,
+        )?;
     }
     if !(200..300).contains(&call_reply.status) {
         return Err(format!("mcp HTTP tools/call returned status {}", call_reply.status));
@@ -327,7 +420,7 @@ impl Drop for ChildGuard {
 }
 
 fn spawn_line_reader(stdout: impl std::io::Read + Send + 'static) -> mpsc::Receiver<Result<String, String>> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(MAX_BUFFERED_LINES);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
@@ -368,6 +461,7 @@ fn read_response(
     expected_id: u64,
     deadline: Instant,
 ) -> Result<Value, String> {
+    let mut skipped: usize = 0;
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -385,12 +479,24 @@ fn read_response(
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            skipped += 1;
+            if skipped > MAX_NON_MATCHING_MESSAGES {
+                return Err(format!(
+                    "mcp reagent exceeded {MAX_NON_MATCHING_MESSAGES} non-matching messages before replying"
+                ));
+            }
             continue;
         }
         let msg: Value = serde_json::from_str(trimmed)
             .map_err(|e| format!("mcp reagent sent invalid JSON: {e}"))?;
         if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
             return Ok(msg);
+        }
+        skipped += 1;
+        if skipped > MAX_NON_MATCHING_MESSAGES {
+            return Err(format!(
+                "mcp reagent exceeded {MAX_NON_MATCHING_MESSAGES} non-matching messages before replying"
+            ));
         }
     }
 }
@@ -419,10 +525,15 @@ pub fn call_tool(
         .stderr(Stdio::null())
         .process_group(0);
     if let Some(cwd) = &cfg.cwd {
+        crate::util::validate_root(cwd)
+            .map_err(|e| format!("mcp reagent invalid cwd `{cwd}`: {e}"))?;
         cmd.current_dir(cwd);
     }
-    if !cfg.env.is_empty() {
-        cmd.envs(&cfg.env);
+    for (k, v) in &cfg.env {
+        if is_sensitive_env(k, root_cfg) {
+            return Err(format!("mcp reagent refuses sensitive env var `{k}`"));
+        }
+        cmd.env(k, v);
     }
     let child = cmd
         .spawn()
@@ -879,6 +990,133 @@ time.sleep(30)
             started.elapsed() < Duration::from_secs(2),
             "hung in writer.join() after early reply: took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn mcp_http_enforces_egress_session_header_and_sse_id_match() {
+        // 1. parse_sse_jsonrpc rejects responses lacking expected_id instead of returning last_json.
+        let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"ok\":true}}\n\n";
+        let err = parse_sse_jsonrpc(sse, 2).unwrap_err();
+        assert!(err.contains("matching id 2"), "unexpected SSE error: {err}");
+        let ok_sse = "data: {\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n\n";
+        assert_eq!(parse_sse_jsonrpc(ok_sse, 2).unwrap()["id"], 2);
+
+        // 2. http_post_jsonrpc enforces config.egress (blocks private IPs / denied hosts).
+        let mut root_cfg = crate::util::Config::default();
+        root_cfg.egress.block_private_ips = true;
+        let err = http_post_jsonrpc(
+            "http://169.254.169.254/mcp",
+            &std::collections::BTreeMap::new(),
+            None,
+            None,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+            Instant::now() + Duration::from_secs(2),
+            Some(&root_cfg),
+        )
+        .unwrap_err();
+        assert!(err.contains("egress"), "expected egress block, got: {err}");
+
+        // 3. http_post_jsonrpc rejects CR/LF in Mcp-Session-Id before sending.
+        root_cfg.egress.block_private_ips = false;
+        let err = http_post_jsonrpc(
+            "http://127.0.0.1:9/mcp",
+            &std::collections::BTreeMap::new(),
+            Some("sess-1\r\nX-Injected: evil"),
+            None,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+            Instant::now() + Duration::from_secs(2),
+            Some(&root_cfg),
+        )
+        .unwrap_err();
+        assert!(err.contains("Mcp-Session-Id"), "expected Mcp-Session-Id rejection, got: {err}");
+    }
+
+    #[test]
+    fn bb_r9_0006_mcp_reagent_forbids_headers_sensitive_env_bad_cwd_and_caps_notifications() {
+        // 1. http_post_jsonrpc refuses forbidden HTTP headers (Host, Transfer-Encoding, Proxy-Authorization, Authorization).
+        let mut root_cfg = crate::util::Config::default();
+        root_cfg.egress.block_private_ips = false;
+        for bad_hdr in ["Host", "Transfer-Encoding", "Content-Length", "Proxy-Authorization", "Authorization"] {
+            let mut hdrs = std::collections::BTreeMap::new();
+            hdrs.insert(bad_hdr.to_string(), "evil".to_string());
+            let err = http_post_jsonrpc(
+                "http://127.0.0.1:9/mcp",
+                &hdrs,
+                None,
+                None,
+                &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+                Instant::now() + Duration::from_secs(2),
+                Some(&root_cfg),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("forbidden configured header"),
+                "header `{bad_hdr}` must be rejected, got: {err}"
+            );
+        }
+
+        // 2. stdio call_tool refuses sensitive env vars (LD_PRELOAD, provider keys).
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string());
+        let cfg_env = McpReagentConfig {
+            command: vec!["true".into()],
+            env,
+            ..Default::default()
+        };
+        let err_env = call_tool(&cfg_env, "t", &json!({}), Some(Duration::from_secs(2)), None).unwrap_err();
+        assert!(err_env.contains("sensitive env var"), "expected sensitive env rejection: {err_env}");
+
+        // 3. stdio call_tool refuses unvalidated / relative cwd.
+        let cfg_cwd = McpReagentConfig {
+            command: vec!["true".into()],
+            cwd: Some("../relative/escape".into()),
+            ..Default::default()
+        };
+        let err_cwd = call_tool(&cfg_cwd, "t", &json!({}), Some(Duration::from_secs(2)), None).unwrap_err();
+        assert!(err_cwd.contains("invalid cwd"), "expected invalid cwd rejection: {err_cwd}");
+
+        // 4. read_response caps non-matching notifications instead of looping until deadline.
+        let (tx, rx) = mpsc::sync_channel(MAX_BUFFERED_LINES);
+        let producer = std::thread::spawn(move || {
+            for i in 0..(MAX_NON_MATCHING_MESSAGES + 10) {
+                let line = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"notify\",\"params\":{{\"i\":{i}}}}}\n");
+                if tx.send(Ok(line)).is_err() {
+                    break;
+                }
+            }
+        });
+        let err_flood = read_response(&rx, 1, Instant::now() + Duration::from_secs(5)).unwrap_err();
+        drop(rx);
+        let _ = producer.join();
+        assert!(
+            err_flood.contains("non-matching messages"),
+            "expected notification flood cap error, got: {err_flood}"
+        );
+    }
+
+    #[test]
+    fn whet_r36_obtain_token_rejects_empty_and_newline_tokens() {
+        // Kills foil-summonr-746d3609 (L86: token.is_empty() || token.bytes().any(...) -> &&)
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let empty_cfg = McpReagentConfig {
+            token_command: vec!["/bin/true".into()],
+            ..Default::default()
+        };
+        let err_empty = obtain_token(&empty_cfg, deadline, None, true).unwrap_err();
+        assert!(
+            err_empty.contains("empty or invalid token"),
+            "unexpected error for empty token: {err_empty}"
+        );
+
+        let nl_cfg = McpReagentConfig {
+            token_command: vec!["/bin/printf".into(), "tok1\ntok2".into()],
+            ..Default::default()
+        };
+        let err_nl = obtain_token(&nl_cfg, deadline, None, true).unwrap_err();
+        assert!(
+            err_nl.contains("empty or invalid token"),
+            "unexpected error for newline token: {err_nl}"
         );
     }
 }

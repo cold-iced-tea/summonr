@@ -168,22 +168,33 @@ pub fn check_shape(t: &Terms) -> Vec<String> {
     if t.ritual.hash.len() != 64 || !t.ritual.hash.chars().all(|c| c.is_ascii_hexdigit()) {
         errors.push("ritual hash must be 64 hex characters".into());
     }
+    let mut seen_inputs = std::collections::BTreeSet::new();
     for name in &t.inputs {
+        if name.trim().is_empty() {
+            errors.push("pact inputs must not contain empty names".into());
+        } else if !seen_inputs.insert(name.as_str()) {
+            errors.push(format!("input `{name}` is listed more than once"));
+        }
         if t.fixed.contains_key(name) {
             errors.push(format!("input `{name}` is both fixed and given by calls"));
         }
     }
     match parse_duration(&t.ceilings.deadline) {
+        Ok(0) => errors.push("ceilings.deadline must be greater than zero".into()),
         Ok(ms) if ms > 365 * 86_400_000 => errors.push("ceilings.deadline must not exceed 365d".into()),
         Ok(_) => {}
         Err(e) => errors.push(format!("ceilings.deadline: {e}")),
     }
     if let Some(time) = &t.ceilings.per_call.time {
         match parse_duration(time) {
+            Ok(0) => errors.push("ceilings.per_call.time must be greater than zero".into()),
             Ok(ms) if ms > 365 * 86_400_000 => errors.push("ceilings.per_call.time must not exceed 365d".into()),
             Ok(_) => {}
             Err(e) => errors.push(format!("ceilings.per_call.time: {e}")),
         }
+    }
+    if t.ceilings.total.calls == Some(0) {
+        errors.push("ceilings.total.calls must be greater than zero".into());
     }
     if let Err(e) = t.ceilings.per_call.cost_microusd() {
         errors.push(format!("ceilings.per_call.{e}"));
@@ -249,6 +260,7 @@ pub struct Signed {
 
 /// A verified entry, parsed from its signed bytes.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     pub v: i64,
     pub pact: String,
@@ -288,6 +300,13 @@ pub fn open_entry(s: &Signed, key: &PublicKey) -> Result<Entry, String> {
         return Err("entry hash does not match its bytes".into());
     }
     let mut e: Entry = serde_json::from_str(&s.bytes).map_err(|e| format!("entry is malformed: {e}"))?;
+    let canonical = canonical_json(&serde_json::json!({
+        "v": e.v, "pact": e.pact, "n": e.n, "prev": e.prev, "by": e.by,
+        "kind": e.kind, "call": e.call, "at": e.at, "data": e.data,
+    }));
+    if s.bytes != canonical {
+        return Err("entry bytes are not canonical JSON".into());
+    }
     if e.v != 1 {
         return Err(format!("unsupported pact entry version {}", e.v));
     }
@@ -402,11 +421,22 @@ pub fn check_next(thread: &[Entry], next: &Entry, t: &Terms) -> Result<(), Strin
             let Some(d) = delivered_for(c) else {
                 return Err(format!("decide for call {c} before delivery"));
             };
-            if let Some(pid) = next.data["petition"].as_str() {
-                let held = held_for(d);
-                if !held.is_empty() && !held.iter().any(|h| h == pid) {
-                    return Err(format!("decide names petition `{pid}` not held by call {c}"));
-                }
+            let pid = next.data["petition"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("decide for call {c} names no petition"))?;
+            let held = held_for(d);
+            if !held.iter().any(|h| h == pid) {
+                return Err(format!("decide names petition `{pid}` not held by call {c}"));
+            }
+            if thread.iter().any(|e| {
+                matches!(e.kind, Kind::Decide | Kind::Settle)
+                    && e.call == Some(c)
+                    && e.data["petition"].as_str() == Some(pid)
+            }) {
+                return Err(format!(
+                    "petition `{pid}` of call {c} was already decided or settled"
+                ));
             }
         }
         Kind::Settle => {
@@ -510,7 +540,11 @@ pub fn verify_thread(export: &Value, caller: &PublicKey, callee: &PublicKey) -> 
         if e.kind == Kind::Call {
             report.calls += 1;
         }
-        if e.kind == Kind::Deliver && (!e.data["epitaph"].is_null() || !e.data["run"].is_null() || e.data["outcome"] == "returned") {
+        if e.kind == Kind::Deliver
+            && (!e.data["epitaph"].is_null()
+                || !e.data["run"].is_null()
+                || e.data["outcome"].as_str() != Some("refused"))
+        {
             check_delivery_epitaph(&e.data, callee, &terms.ritual.hash).map_err(|r| (e.n, r))?;
             report.epitaphs_checked += 1;
         }
@@ -775,5 +809,123 @@ mod tests {
         t.ceilings.total.cost = Some("cheap".into());
         let errs = check_shape(&t);
         assert!(errs.iter().any(|e| e.contains("ceilings.total.cost")), "{errs:?}");
+    }
+
+    #[test]
+    fn bb_r16_0004_canonical_entry_decide_attribution_and_positive_shape() {
+        use base64::Engine;
+        let (t, list) = thread();
+        let pid = pact_id(&t);
+
+        // 1. open_entry rejects non-canonical JSON (extra whitespace / key order / duplicate keys)
+        // and unknown Entry fields even when validly signed by the key.
+        let sign_raw = |k: &Keypair, raw: String| Signed {
+            sig: B64.encode(k.sign(ENTRY_DOMAIN, raw.as_bytes())),
+            hash: sha256_hex(raw.as_bytes()),
+            bytes: raw,
+        };
+        let non_canonical = format!(
+            "{{\"v\":1,\"pact\":\"{pid}\",\"n\":1,\"prev\":\"{}\",\"by\":\"{}\",\"kind\":\"offer\",\"call\":null,\"at\":1,\"data\":{{}} }}",
+            crate::epitaph::ZEROS,
+            caller().public().id()
+        );
+        let err = open_entry(&sign_raw(&caller(), non_canonical), &caller().public()).unwrap_err();
+        assert!(err.contains("canonical"), "{err}");
+
+        let unknown_field = format!(
+            "{{\"at\":1,\"by\":\"{}\",\"call\":null,\"data\":{{}},\"extra\":true,\"kind\":\"offer\",\"n\":1,\"pact\":\"{pid}\",\"prev\":\"{}\",\"v\":1}}",
+            caller().public().id(),
+            crate::epitaph::ZEROS
+        );
+        assert!(open_entry(&sign_raw(&caller(), unknown_field), &caller().public()).is_err());
+
+        // 2. Kind::Decide rejects missing petition, empty held set, and duplicate Decide.
+        let mut e = opened(&list);
+        let deliver_no_held = seal_entry(
+            &callee(),
+            &pid,
+            4,
+            &list[2].hash,
+            Kind::Deliver,
+            Some(1),
+            4,
+            serde_json::json!({"outcome": "returned"}),
+        );
+        let mut e_no_held = e.clone();
+        e_no_held.push(open_entry(&deliver_no_held, &callee().public()).unwrap());
+        let bogus_decide = seal_entry(
+            &caller(),
+            &pid,
+            5,
+            &deliver_no_held.hash,
+            Kind::Decide,
+            Some(1),
+            5,
+            serde_json::json!({"petition": "p-ghost", "permit": true}),
+        );
+        assert!(check_next(&e_no_held, &open_entry(&bogus_decide, &caller().public()).unwrap(), &t).is_err());
+
+        let deliver_held = seal_entry(
+            &callee(),
+            &pid,
+            4,
+            &list[2].hash,
+            Kind::Deliver,
+            Some(1),
+            4,
+            serde_json::json!({"outcome": "held", "held": [{"petition": "p-1"}]}),
+        );
+        e.push(open_entry(&deliver_held, &callee().public()).unwrap());
+        let missing_pid = seal_entry(
+            &caller(),
+            &pid,
+            5,
+            &deliver_held.hash,
+            Kind::Decide,
+            Some(1),
+            5,
+            serde_json::json!({"permit": true}),
+        );
+        assert!(check_next(&e, &open_entry(&missing_pid, &caller().public()).unwrap(), &t).is_err());
+
+        let decide_ok = seal_entry(
+            &caller(),
+            &pid,
+            5,
+            &deliver_held.hash,
+            Kind::Decide,
+            Some(1),
+            5,
+            serde_json::json!({"petition": "p-1", "permit": true}),
+        );
+        let decide_ok_e = open_entry(&decide_ok, &caller().public()).unwrap();
+        assert!(check_next(&e, &decide_ok_e, &t).is_ok());
+        e.push(decide_ok_e);
+
+        let dup_decide = seal_entry(
+            &caller(),
+            &pid,
+            6,
+            &decide_ok.hash,
+            Kind::Decide,
+            Some(1),
+            6,
+            serde_json::json!({"petition": "p-1", "permit": false}),
+        );
+        let dup_err = check_next(&e, &open_entry(&dup_decide, &caller().public()).unwrap(), &t).unwrap_err();
+        assert!(dup_err.contains("already decided"), "{dup_err}");
+
+        // 3. check_shape rejects zero deadlines, zero call ceilings, and empty/duplicate inputs.
+        let mut bad_t = t.clone();
+        bad_t.ceilings.deadline = "0s".into();
+        bad_t.ceilings.per_call.time = Some("0ms".into());
+        bad_t.ceilings.total.calls = Some(0);
+        bad_t.inputs = vec!["part".into(), "part".into(), "".into()];
+        let errs = check_shape(&bad_t);
+        assert!(errs.iter().any(|e| e.contains("ceilings.deadline")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("ceilings.per_call.time")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("ceilings.total.calls")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("more than once")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("empty names")), "{errs:?}");
     }
 }

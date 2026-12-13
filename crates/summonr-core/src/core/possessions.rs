@@ -2,6 +2,10 @@
 //! `possession_list`) tracking agent CLI processes launched as a familiar.
 use super::*;
 
+const MAX_POSSESSION_ARGV_ITEMS: usize = 256;
+const MAX_POSSESSION_ARGV_BYTES: usize = 64 * 1024;
+const MAX_POSSESSION_LABEL_BYTES: usize = 256;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PossessionStart {
@@ -24,21 +28,53 @@ struct PossessionEnd {
 }
 
 impl Core {
-    pub(super) fn possession_start(&self, p: Value) -> Result<Value, RpcErr> {
-        let req: PossessionStart = requests::decode_raw(p)?;
-        if req.familiar.trim().is_empty() {
-            return Err(RpcErr::invalid("`familiar` is required"));
+    fn require_owner_for_possession(&self) -> Result<(), RpcErr> {
+        let who = principal::require_principal()?;
+        if who != principal::PrincipalId::Owner {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "possession RPCs belong to the owner of this core",
+            ));
         }
-        if req.os_user.trim().is_empty() {
-            return Err(RpcErr::invalid("`os_user` is required"));
+        Ok(())
+    }
+
+    pub(super) fn possession_start(&self, p: Value) -> Result<Value, RpcErr> {
+        self.require_owner_for_possession()?;
+        let req: PossessionStart = requests::decode_raw(p)?;
+        if req.familiar.trim().is_empty() || req.familiar.len() > MAX_POSSESSION_LABEL_BYTES {
+            return Err(RpcErr::invalid("`familiar` must be a non-empty name (<= 256 bytes)"));
+        }
+        if req.os_user.trim().is_empty() || req.os_user.len() > MAX_POSSESSION_LABEL_BYTES {
+            return Err(RpcErr::invalid("`os_user` must be a non-empty name (<= 256 bytes)"));
+        }
+        if req.pid <= 0 {
+            return Err(RpcErr::invalid("`pid` must be a positive integer"));
         }
         if req.argv.is_empty() {
             return Err(RpcErr::invalid("`argv` must not be empty"));
+        }
+        if req.argv.len() > MAX_POSSESSION_ARGV_ITEMS {
+            return Err(RpcErr::invalid(format!(
+                "`argv` exceeds maximum length of {MAX_POSSESSION_ARGV_ITEMS} items"
+            )));
+        }
+        let argv_bytes: usize = req.argv.iter().map(String::len).sum();
+        if argv_bytes > MAX_POSSESSION_ARGV_BYTES {
+            return Err(RpcErr::invalid(format!(
+                "`argv` exceeds maximum total size of {MAX_POSSESSION_ARGV_BYTES} bytes"
+            )));
         }
         let id = new_id("po");
         let started_ms = now_ms();
         let argv_json = serde_json::to_string(&req.argv)
             .map_err(|e| RpcErr::invalid(format!("invalid argv: {e}")))?;
+        if argv_json.len() > MAX_POSSESSION_ARGV_BYTES {
+            return Err(RpcErr::invalid(format!(
+                "`argv` serialized JSON exceeds {MAX_POSSESSION_ARGV_BYTES} bytes"
+            )));
+        }
         let detail = json!({
             "familiar": req.familiar,
             "os_user": req.os_user,
@@ -46,7 +82,19 @@ impl Core {
             "unisolated": req.unisolated,
             "pid": req.pid,
         });
+        let fam_id = format!("familiar:{}", req.familiar);
         self.db.tx(|tx| {
+            let fam_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM principals WHERE id=?1 AND kind='familiar' AND revoked IS NULL)",
+                params![fam_id],
+                |r| r.get(0),
+            )?;
+            if !fam_exists {
+                return Err(RpcErr::not_found(format!(
+                    "no active familiar `{}`",
+                    req.familiar
+                )));
+            }
             tx.execute(
                 "INSERT INTO possessions (id, familiar, os_user, argv_json, unisolated, pid, started_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -67,25 +115,48 @@ impl Core {
     }
 
     pub(super) fn possession_end(&self, p: Value) -> Result<Value, RpcErr> {
+        self.require_owner_for_possession()?;
         let req: PossessionEnd = requests::decode_raw(p)?;
         let ended_ms = now_ms();
         let detail = json!({
             "exit_code": req.exit_code,
             "signal": req.signal,
         });
-        let updated: usize = self.db.tx(|tx| {
+        let (existed, updated): (bool, usize) = self.db.tx(|tx| {
+            let existing: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT ended_ms FROM possessions WHERE id=?1",
+                    params![req.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(existing_ended) = existing else {
+                return Ok((false, 0));
+            };
+            if existing_ended.is_some() {
+                return Err(RpcErr::conflict(format!(
+                    "possession `{}` is already ended",
+                    req.id
+                )));
+            }
             let n = tx.execute(
-                "UPDATE possessions SET ended_ms=?2, exit_code=?3, signal=?4 WHERE id=?1",
+                "UPDATE possessions SET ended_ms=?2, exit_code=?3, signal=?4 WHERE id=?1 AND ended_ms IS NULL",
                 params![req.id, ended_ms, req.exit_code, req.signal],
             )?;
             if n == 1 {
                 self.audit_mutation(tx, "possession.end", &req.id, detail)?;
             }
-            Ok(n)
+            Ok((true, n))
         })?;
-        if updated == 0 {
+        if !existed {
             return Err(RpcErr::not_found(format!(
                 "no possession `{}` found",
+                req.id
+            )));
+        }
+        if updated == 0 {
+            return Err(RpcErr::conflict(format!(
+                "possession `{}` is already ended",
                 req.id
             )));
         }
@@ -93,6 +164,7 @@ impl Core {
     }
 
     pub(super) fn possession_list(&self, p: Value) -> Result<Value, RpcErr> {
+        self.require_owner_for_possession()?;
         let _: requests::Empty = decode(p)?;
         let db = self.db.lock().unwrap();
         let mut st = db
@@ -151,6 +223,7 @@ mod tests {
     #[test]
     fn possession_start_end_records_and_audits() {
         let h = Home::new("");
+        h.call("familiar_new", json!({"name": "builder"})).unwrap();
         let started = h
             .call(
                 "possession_start",

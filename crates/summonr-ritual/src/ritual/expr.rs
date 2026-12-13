@@ -97,7 +97,7 @@ impl Func {
     pub fn returns_bool(self) -> bool {
         self.arity() == 2 || self == Func::IsUnknown
     }
-    fn apply(self, args: &[Value], src: &[Expr]) -> Result<Value, String> {
+    fn apply(self, args: &[Value], src: &[Expr], limit: usize) -> Result<Value, String> {
         if self == Func::Count {
             // Exactly `data.count`: list length, object key count, or the
             // number of Unicode scalar values in a string.
@@ -132,8 +132,32 @@ impl Func {
             }
         }
         Ok(match self {
-            Func::Lower => Value::String(s[0].to_lowercase()),
-            Func::Upper => Value::String(s[0].to_uppercase()),
+            Func::Lower => {
+                let mut out = String::with_capacity(s[0].len().min(limit));
+                for ch in s[0].chars() {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                        let size = out.len().saturating_add(2);
+                        if size > limit {
+                            return Err(crate::stdlib::data_limit_error("`lower` result", size, limit));
+                        }
+                    }
+                }
+                Value::String(out)
+            }
+            Func::Upper => {
+                let mut out = String::with_capacity(s[0].len().min(limit));
+                for ch in s[0].chars() {
+                    for uc in ch.to_uppercase() {
+                        out.push(uc);
+                        let size = out.len().saturating_add(2);
+                        if size > limit {
+                            return Err(crate::stdlib::data_limit_error("`upper` result", size, limit));
+                        }
+                    }
+                }
+                Value::String(out)
+            }
             Func::Trim => Value::String(s[0].trim().to_string()),
             Func::Contains => Value::Bool(s[0].contains(s[1])),
             Func::StartsWith => Value::Bool(s[0].starts_with(s[1])),
@@ -229,6 +253,22 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             i += 1;
             loop {
                 match chars.get(i) {
+                    Some(&'\\') => {
+                        i += 1;
+                        match chars.get(i) {
+                            Some(&'\\') => s.push('\\'),
+                            Some(&'"') => s.push('"'),
+                            Some(&'\'') => s.push('\''),
+                            Some(&'n') => s.push('\n'),
+                            Some(&'r') => s.push('\r'),
+                            Some(&'t') => s.push('\t'),
+                            Some(&other) => {
+                                s.push('\\');
+                                s.push(other);
+                            }
+                            None => return Err(format!("unterminated string in `{src}`")),
+                        }
+                    }
                     Some(&ch) if ch == c => break,
                     Some(&ch) => s.push(ch),
                     None => return Err(format!("unterminated string in `{src}`")),
@@ -571,20 +611,56 @@ fn as_bool(v: Value, what: &str) -> Result<bool, String> {
     }
 }
 
-/// A size never smaller than `v`'s encoded JSON text bytes (escapes only add).
-pub(crate) fn encoded_size_floor(v: &Value) -> usize {
-    match v {
-        Value::Null => 4,
-        Value::Bool(_) => 5,
-        Value::Number(n) => n.to_string().len(),
-        Value::String(s) => s.len().saturating_add(2),
-        Value::Array(a) => a
-            .iter()
-            .fold(2 + a.len().saturating_sub(1), |acc, x| acc.saturating_add(encoded_size_floor(x))),
-        Value::Object(m) => m.iter().fold(2 + m.len().saturating_sub(1), |acc, (k, x)| {
-            acc.saturating_add(k.len() + 3).saturating_add(encoded_size_floor(x))
-        }),
+fn check_bool_expr(e: &Expr, what: &str) -> Result<(), String> {
+    match e {
+        Expr::Lit(Value::Bool(_))
+        | Expr::Ref(_)
+        | Expr::Not(_)
+        | Expr::And(_, _)
+        | Expr::Or(_, _)
+        | Expr::Eq(_, _)
+        | Expr::Ne(_, _)
+        | Expr::Order(_, _, _)
+        | Expr::In(_, _)
+        | Expr::Quant(_, _, _, _) => Ok(()),
+        Expr::Call(f, _) if f.returns_bool() => Ok(()),
+        Expr::Call(f, _) => Err(format!(
+            "{what} must be true or false, found `{}`",
+            f.name()
+        )),
+        Expr::Lit(other) => Err(format!("{what} must be true or false, found {other}")),
+        Expr::List(_) => Err(format!("{what} must be true or false, found a list")),
+        Expr::Concat(_, _) => Err(format!("{what} must be true or false, found a string")),
     }
+}
+
+/// A size never smaller than `v`'s encoded JSON text bytes (escapes only add).
+/// Iterative traversal avoids stack overflow on deeply nested JSON values.
+pub(crate) fn encoded_size_floor(v: &Value) -> usize {
+    let mut total: usize = 0;
+    let mut stack = vec![v];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Null => total = total.saturating_add(4),
+            Value::Bool(_) => total = total.saturating_add(5),
+            Value::Number(n) => total = total.saturating_add(n.to_string().len()),
+            Value::String(s) => total = total.saturating_add(s.len().saturating_add(2)),
+            Value::Array(a) => {
+                total = total.saturating_add(2 + a.len().saturating_sub(1));
+                for x in a {
+                    stack.push(x);
+                }
+            }
+            Value::Object(m) => {
+                total = total.saturating_add(2 + m.len().saturating_sub(1));
+                for (k, x) in m {
+                    total = total.saturating_add(k.len().saturating_add(3));
+                    stack.push(x);
+                }
+            }
+        }
+    }
+    total
 }
 
 fn kind_of(v: &Value) -> &'static str {
@@ -681,22 +757,29 @@ fn eval3(
             env.lookup(p)?
         }
         Expr::Not(a) => Value::Bool(!as_bool(known!(a), "operand of `not`")?),
-        Expr::Call(Func::IsUnknown, args) => Value::Bool(
-            eval3(&args[0], env, limit, true, quant_budget)?
-                .map(|v| as_bool(v, "argument of `is_unknown`"))
-                .transpose()?
-                .is_none(),
-        ),
-        Expr::Call(Func::IfUnknown, args) => match eval3(&args[0], env, limit, true, quant_budget)? {
-            Some(v) => Value::Bool(as_bool(v, "argument 1 of `if_unknown`")?),
-            None => Value::Bool(as_bool(known!(&args[1]), "argument 2 of `if_unknown`")?),
-        },
+        Expr::Call(Func::IsUnknown, args) => {
+            check_bool_expr(&args[0], "argument of `is_unknown`")?;
+            Value::Bool(
+                eval3(&args[0], env, limit, true, quant_budget)?
+                    .map(|v| as_bool(v, "argument of `is_unknown`"))
+                    .transpose()?
+                    .is_none(),
+            )
+        }
+        Expr::Call(Func::IfUnknown, args) => {
+            check_bool_expr(&args[0], "argument 1 of `if_unknown`")?;
+            check_bool_expr(&args[1], "argument 2 of `if_unknown`")?;
+            match eval3(&args[0], env, limit, true, quant_budget)? {
+                Some(v) => Value::Bool(as_bool(v, "argument 1 of `if_unknown`")?),
+                None => Value::Bool(as_bool(known!(&args[1]), "argument 2 of `if_unknown`")?),
+            }
+        }
         Expr::Call(f, args) => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 vals.push(known!(a));
             }
-            f.apply(&vals, args)?
+            f.apply(&vals, args, limit)?
         }
         Expr::List(items) => {
             // Checked element by element, so a list of large values is refused
@@ -937,8 +1020,40 @@ pub fn show(e: &Expr) -> String {
     }
     let list = |xs: &[Expr]| xs.iter().map(show).collect::<Vec<_>>().join(", ");
     match e {
-        Expr::Lit(Value::String(s)) if !s.contains('"') => format!("\"{s}\""),
-        Expr::Lit(Value::String(s)) => format!("'{s}'"),
+        Expr::Lit(Value::String(s))
+            if !s.contains('"')
+                && !s.contains('\\')
+                && !s.contains('\n')
+                && !s.contains('\r')
+                && !s.contains('\t') =>
+        {
+            format!("\"{s}\"")
+        }
+        Expr::Lit(Value::String(s))
+            if !s.contains('\'')
+                && !s.contains('\\')
+                && !s.contains('\n')
+                && !s.contains('\r')
+                && !s.contains('\t') =>
+        {
+            format!("'{s}'")
+        }
+        Expr::Lit(Value::String(s)) => {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    other => out.push(other),
+                }
+            }
+            out.push('"');
+            out
+        }
         Expr::Lit(v) => v.to_string(),
         Expr::Ref(p) => p.join("."),
         Expr::Not(a) => format!("not {}", at(a, 2)),
@@ -1134,5 +1249,105 @@ mod quant_bound_tests {
         let env = MapEnv(m);
         let err = eval(&expr, &env).unwrap_err();
         assert!(err.contains("10000 iterations"), "{err}");
+    }
+
+    #[test]
+    fn whet_r11_kills_expr_returns_bool_and_contains_list_mutants() {
+        // Kills foil-summonr-f2dcbf96 (self.arity() == 2 || self == Func::IsUnknown -> != 2).
+        assert!(!Func::Lower.returns_bool());
+        assert!(!Func::Upper.returns_bool());
+        assert!(!Func::Trim.returns_bool());
+        assert!(!Func::Count.returns_bool());
+        assert!(Func::IsUnknown.returns_bool());
+        assert!(Func::Contains.returns_bool());
+        assert!(Func::StartsWith.returns_bool());
+        assert!(Func::EndsWith.returns_bool());
+
+        // Kills foil-summonr-4801454e (Value::Array(_) if self == Func::Contains && i == 0 -> !=).
+        let mut m = serde_json::Map::new();
+        m.insert("xs".into(), serde_json::json!(["a", "b"]));
+        let env = MapEnv(m);
+
+        let err_contains = eval(&parse_expr("contains(xs, \"a\")").unwrap(), &env).unwrap_err();
+        assert!(
+            err_contains.contains("list") || err_contains.contains("any("),
+            "contains on list must emit list-specific hint: {err_contains}"
+        );
+        let err_starts = eval(&parse_expr("starts_with(xs, \"a\")").unwrap(), &env).unwrap_err();
+        assert!(
+            err_starts.contains("argument 1 of `starts_with` must be a string"),
+            "starts_with on list must emit generic string error: {err_starts}"
+        );
+    }
+
+    #[test]
+    fn bb_r17_0004_expr_unicode_limit_quotes_is_unknown_and_depth() {
+        // 1. Upper/Lower Unicode expansion enforces limits.data_bytes.
+        // U+0390 (ΐ, 2 UTF-8 bytes) uppercases to 6 UTF-8 bytes (3x expansion).
+        let mut m = serde_json::Map::new();
+        m.insert("s".into(), serde_json::json!("\u{0390}".repeat(10)));
+        let env = MapEnv(m);
+        let expr_up = parse_expr("upper(s)").unwrap();
+        let err = eval_with_limit(&expr_up, &env, 32).unwrap_err();
+        assert!(err.contains("limit") || err.contains("bytes"), "{err}");
+        assert!(eval_with_limit(&expr_up, &env, 128).is_ok());
+
+        // 2. lex/show round-trips mixed quotes, backslashes, and newlines.
+        let tricky = "she said \"it's \\fine\nnow\"";
+        let lit = Expr::Lit(Value::String(tricky.into()));
+        let shown = show(&lit);
+        let reparsed = parse_expr(&shown).expect("shown mixed-quote string must parse");
+        assert_eq!(reparsed, lit);
+
+        // 3. IsUnknown/IfUnknown reject statically non-boolean expressions even when referencing withheld values.
+        struct WithheldEnv;
+        impl Env for WithheldEnv {
+            fn lookup(&self, path: &[String]) -> Result<Value, String> {
+                if path == ["w"] {
+                    Err("withheld".into())
+                } else {
+                    Ok(Value::String("hi".into()))
+                }
+            }
+            fn withheld(&self, path: &[String]) -> bool {
+                path == ["w"]
+            }
+        }
+        assert!(eval_truth(&parse_expr("is_unknown(upper(w))").unwrap(), &WithheldEnv, 1024).is_err());
+        assert!(eval_truth(&parse_expr("is_unknown(w + 'a')").unwrap(), &WithheldEnv, 1024).is_err());
+        assert!(eval_truth(&parse_expr("if_unknown(count(w), false)").unwrap(), &WithheldEnv, 1024).is_err());
+        assert!(eval_truth(&parse_expr("if_unknown(w == 'a', 'not-bool')").unwrap(), &WithheldEnv, 1024).is_err());
+
+        // 4. encoded_size_floor handles deeply nested JSON iteratively without stack overflow.
+        let mut deep = Value::Null;
+        for _ in 0..5000 {
+            deep = Value::Array(vec![deep]);
+        }
+        assert!(encoded_size_floor(&deep) >= 10000);
+    }
+
+    #[test]
+    fn whet_r35_lower_and_upper_exact_limit_boundary() {
+        // Kills foil-summonr-8553fc80 (L141: `if size > limit` -> `>=` in Func::Lower)
+        // and foil-summonr-1173a411 (L154: `if size > limit` -> `>=` in Func::Upper).
+        let mut m = serde_json::Map::new();
+        m.insert("s".into(), serde_json::json!("AbCd")); // len 4 -> size = 4 + 2 = 6
+        let env = MapEnv(m);
+
+        let expr_low = parse_expr("lower(s)").unwrap();
+        assert_eq!(
+            eval_with_limit(&expr_low, &env, 6).unwrap(),
+            serde_json::json!("abcd")
+        );
+        let err_low = eval_with_limit(&expr_low, &env, 5).unwrap_err();
+        assert!(err_low.contains("limit") || err_low.contains("bytes"), "{err_low}");
+
+        let expr_up = parse_expr("upper(s)").unwrap();
+        assert_eq!(
+            eval_with_limit(&expr_up, &env, 6).unwrap(),
+            serde_json::json!("ABCD")
+        );
+        let err_up = eval_with_limit(&expr_up, &env, 5).unwrap_err();
+        assert!(err_up.contains("limit") || err_up.contains("bytes"), "{err_up}");
     }
 }

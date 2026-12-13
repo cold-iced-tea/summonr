@@ -1,9 +1,11 @@
 //! Durable result-work coordination. Claims fence commits; they do not fence external systems.
 use crate::rpc::RpcErr;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+
+const MAX_JOB_RESULT_BYTES: usize = 1024 * 1024;
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS jobs(name TEXT PRIMARY KEY, spec TEXT NOT NULL, created INTEGER NOT NULL, creator TEXT);
@@ -43,8 +45,18 @@ pub struct Claim {
 fn db(e: rusqlite::Error) -> RpcErr {
     RpcErr::new("storage_failed", 11, e.to_string())
 }
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 200 && !s.chars().any(char::is_control)
+    !s.is_empty()
+        && s.len() <= 200
+        && s.trim() == s
+        && !s.chars().any(|c| c.is_control() || is_bidi_control(c))
 }
 
 pub fn create(
@@ -143,8 +155,10 @@ pub fn claim(
     let expires = now
         .checked_add(lease_ms)
         .ok_or_else(|| RpcErr::invalid("lease overflow"))?;
-    spec(conn, job)?;
-    let tx = conn.transaction().map_err(db)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db)?;
+    spec(&tx, job)?;
     expire(&tx, job, now)?;
     let items = {
         let mut q=tx.prepare("SELECT id,version,args,generation FROM job_items WHERE job=?1 AND state='ready' ORDER BY ordinal LIMIT ?2").map_err(db)?;
@@ -195,13 +209,23 @@ pub fn check(conn: &Connection, c: &Claim, now: i64) -> Result<(), RpcErr> {
     }
 }
 
-pub fn attach(conn: &Connection, c: &Claim, summon: &str, now: i64) -> Result<(), RpcErr> {
-    check(conn, c, now)?;
-    conn.execute(
-        "UPDATE job_attempts SET summon=?4 WHERE job=?1 AND item=?2 AND generation=?3",
-        params![c.job, c.item, c.generation, summon],
-    )
-    .map_err(db)?;
+pub fn attach(conn: &mut Connection, c: &Claim, summon: &str, now: i64) -> Result<(), RpcErr> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db)?;
+    check(&tx, c, now)?;
+    let updated = tx
+        .execute(
+            "UPDATE job_attempts SET summon=?4 WHERE job=?1 AND item=?2 AND generation=?3 AND owner=?5 AND state='claimed' AND summon IS NULL",
+            params![c.job, c.item, c.generation, summon, c.owner],
+        )
+        .map_err(db)?;
+    if updated != 1 {
+        return Err(RpcErr::conflict(
+            "job claim expired, superseded, or already attached",
+        ));
+    }
+    tx.commit().map_err(db)?;
     Ok(())
 }
 
@@ -212,31 +236,88 @@ pub fn finish(
     result: &Value,
     now: i64,
 ) -> Result<bool, RpcErr> {
-    let tx = conn.transaction().map_err(db)?;
+    let state = match outcome {
+        "returned" => "done",
+        "failed" | "abstained" | "exhausted" | "drifted" | "cancelled" | "stopped"
+        | "interrupted" | "inconclusive" | "denied" | "invalid" => "failed",
+        _ => return Err(RpcErr::invalid(format!("unknown job outcome `{outcome}`"))),
+    };
+    let result_json = result.to_string();
+    if result_json.len() > MAX_JOB_RESULT_BYTES {
+        return Err(RpcErr::invalid(format!(
+            "job result exceeds {MAX_JOB_RESULT_BYTES}-byte limit"
+        )));
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db)?;
+    let current: Option<(String, bool)> = tx
+        .query_row(
+            "SELECT state, result IS NOT NULL FROM job_attempts WHERE job=?1 AND item=?2 AND generation=?3 AND owner=?4",
+            params![c.job, c.item, c.generation, c.owner],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()
+        .map_err(db)?;
+    let Some((attempt_state, has_result)) = current else {
+        return Err(RpcErr::conflict("unknown job attempt"));
+    };
+    if has_result || matches!(attempt_state.as_str(), "done" | "failed" | "stale") {
+        return Err(RpcErr::conflict("attempt was already completed"));
+    }
+    if matches!(attempt_state.as_str(), "expired" | "interrupted") {
+        // Never overwrite terminal expired/interrupted attempts with stale state or result.
+        tx.commit().map_err(db)?;
+        return Ok(false);
+    }
     let valid = match check(&tx, c, now) {
         Ok(()) => true,
         Err(e) if e.code == "state_conflict" => false,
         Err(e) => return Err(e),
     };
-    let state = if outcome == "returned" {
-        "done"
-    } else {
-        "failed"
-    };
-    let recorded=tx.execute("UPDATE job_attempts SET state=?4,result=?5 WHERE job=?1 AND item=?2 AND generation=?3 AND owner=?6 AND result IS NULL",
-        params![c.job,c.item,c.generation,if valid {state} else {"stale"},result.to_string(),c.owner]).map_err(db)?;
+    let recorded = tx
+        .execute(
+            "UPDATE job_attempts SET state=?4,result=?5 WHERE job=?1 AND item=?2 AND generation=?3 AND owner=?6 AND state='claimed' AND result IS NULL",
+            params![
+                c.job,
+                c.item,
+                c.generation,
+                if valid { state } else { "stale" },
+                result_json,
+                c.owner
+            ],
+        )
+        .map_err(db)?;
     if recorded == 0 {
         return Err(RpcErr::conflict("attempt was already completed"));
     }
     if valid {
-        tx.execute("UPDATE job_items SET state=?3,result=?4,owner=NULL,expires=NULL WHERE job=?1 AND id=?2",params![c.job,c.item,state,result.to_string()]).map_err(db)?;
+        tx.execute(
+            "UPDATE job_items SET state=?3,result=?4,owner=NULL,expires=NULL WHERE job=?1 AND id=?2",
+            params![c.job, c.item, state, result_json],
+        )
+        .map_err(db)?;
     }
     tx.commit().map_err(db)?;
     Ok(valid)
 }
 
-pub fn recover(conn: &Connection) -> Result<(), RpcErr> {
-    conn.execute_batch("BEGIN IMMEDIATE; UPDATE job_attempts SET state='interrupted' WHERE state='claimed'; UPDATE job_items SET state='ready',owner=NULL,expires=NULL WHERE state='claimed'; COMMIT;").map_err(db)
+pub fn recover(conn: &mut Connection) -> Result<(), RpcErr> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db)?;
+    tx.execute(
+        "UPDATE job_attempts SET state='interrupted' WHERE state='claimed'",
+        [],
+    )
+    .map_err(db)?;
+    tx.execute(
+        "UPDATE job_items SET state='ready',owner=NULL,expires=NULL WHERE state='claimed'",
+        [],
+    )
+    .map_err(db)?;
+    tx.commit().map_err(db)?;
+    Ok(())
 }
 
 pub fn retry(conn: &Connection, job: &str, item: &str) -> Result<Value, RpcErr> {
@@ -262,8 +343,9 @@ pub fn status(conn: &Connection, job: &str, offset: usize) -> Result<Value, RpcE
         let (state, count) = row.map_err(db)?;
         counts.insert(state, json!(count));
     }
+    let offset_i64 = i64::try_from(offset).map_err(|_| RpcErr::invalid("offset out of range"))?;
     let mut q=conn.prepare("SELECT id,version,state,generation,owner,expires,result FROM job_items WHERE job=?1 ORDER BY ordinal LIMIT 100 OFFSET ?2").map_err(db)?;
-    let rows=q.query_map(params![job,offset as i64],|r|Ok(json!({"id":r.get::<_,String>(0)?,"version":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?,"generation":r.get::<_,i64>(3)?,"owner":r.get::<_,Option<String>>(4)?,"expires":r.get::<_,Option<i64>>(5)?,"record":r.get::<_,Option<String>>(6)?}))).map_err(db)?;
+    let rows=q.query_map(params![job,offset_i64],|r|Ok(json!({"id":r.get::<_,String>(0)?,"version":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?,"generation":r.get::<_,i64>(3)?,"owner":r.get::<_,Option<String>>(4)?,"expires":r.get::<_,Option<i64>>(5)?,"record":r.get::<_,Option<String>>(6)?}))).map_err(db)?;
     let mut items = rows.collect::<Result<Vec<_>, _>>().map_err(db)?;
     for item in &mut items {
         if let Some(raw) = item["record"].as_str() {
@@ -273,8 +355,12 @@ pub fn status(conn: &Connection, job: &str, offset: usize) -> Result<Value, RpcE
     }
     let usage=conn.query_row("SELECT COUNT(*),COALESCE(SUM(s.requests),0),COALESCE(SUM(s.tokens),0) FROM job_attempts a LEFT JOIN summons s ON s.id=a.summon WHERE a.job=?1",[job],|r|Ok(json!({"attempts":r.get::<_,i64>(0)?,"requests":r.get::<_,i64>(1)?,"reported_tokens":r.get::<_,i64>(2)?}))).map_err(db)?;
     let total: i64 = counts.values().filter_map(Value::as_i64).sum();
+    let total_usize = usize::try_from(total.max(0)).unwrap_or(usize::MAX);
+    let next_offset = offset
+        .checked_add(items.len())
+        .filter(|&next| next < total_usize);
     Ok(
-        json!({"job":job,"contract":contract,"counts":counts,"usage":usage,"items":items,"offset":offset,"total":total,"next_offset":if offset+items.len()<total as usize {Some(offset+items.len())} else {None}}),
+        json!({"job":job,"contract":contract,"counts":counts,"usage":usage,"items":items,"offset":offset,"total":total,"next_offset":next_offset}),
     )
 }
 
@@ -414,8 +500,8 @@ mod tests {
         let old = claim(&mut conn, "sorting", "old", 1, 1000, 0)
             .unwrap()
             .remove(0);
-        attach(&conn, &old, "s-old", 0).unwrap();
-        recover(&conn).unwrap();
+        attach(&mut conn, &old, "s-old", 0).unwrap();
+        recover(&mut conn).unwrap();
         assert!(check(&conn, &old, 1).is_err());
         let attempts = attempts(&conn, "sorting", &old.item).unwrap();
         assert_eq!(attempts["latest_attempts"][0]["state"], "interrupted");
@@ -469,5 +555,50 @@ mod tests {
                 .len(),
             20
         );
+    }
+
+    #[test]
+    fn bb_r18_0004_attach_recover_finish_and_status_hardening() {
+        let mut conn = setup();
+        let old = claim(&mut conn, "sorting", "old", 1, 1000, 0)
+            .unwrap()
+            .remove(0);
+
+        // Second attach on the same attempt is rejected (summon IS NULL guard).
+        attach(&mut conn, &old, "s-1", 10).unwrap();
+        assert!(attach(&mut conn, &old, "s-2", 11).is_err());
+
+        // Recover marks claimed attempt as interrupted; late finish must NOT overwrite it to stale.
+        recover(&mut conn).unwrap();
+        assert!(attach(&mut conn, &old, "s-3", 12).is_err());
+        assert!(!finish(&mut conn, &old, "returned", &json!({"late": true}), 13).unwrap());
+        let att = attempts(&conn, "sorting", &old.item).unwrap();
+        assert_eq!(att["latest_attempts"][0]["state"], "interrupted");
+        assert!(att["latest_attempts"][0]["record"].is_null());
+
+        // Unknown outcome is rejected instead of coerced to failed.
+        let c2 = claim(&mut conn, "sorting", "w2", 1, 1000, 20)
+            .unwrap()
+            .remove(0);
+        assert!(finish(&mut conn, &c2, "mystery_outcome", &json!({}), 21).is_err());
+
+        // Recover failure rolls back cleanly without poisoning the SQLite connection.
+        let mut bad_conn = Connection::open_in_memory().unwrap();
+        bad_conn
+            .execute_batch("CREATE TABLE job_attempts(state TEXT);")
+            .unwrap();
+        assert!(recover(&mut bad_conn).is_err());
+        // Connection must NOT be stuck in an open transaction.
+        assert!(bad_conn.is_autocommit());
+
+        // Whitespace-only and BiDi names are rejected.
+        for bad in ["   ", " lead", "trail ", "bidi\u{202E}name"] {
+            assert!(!name(bad), "{bad:?}");
+        }
+
+        // status() with offset near usize::MAX does not overflow/panic.
+        assert!(status(&conn, "sorting", usize::MAX).is_err());
+        let ok = status(&conn, "sorting", i64::MAX as usize).unwrap();
+        assert!(ok["next_offset"].is_null());
     }
 }

@@ -120,17 +120,14 @@ impl Runner for RealRunner {
             .map_err(|_| RpcErr::new("launch_failed", 11, "env stager returned non-UTF-8 path"))?
             .trim()
             .to_string();
-        if path.is_empty() || !path.starts_with("/tmp/.summonr-env.") {
-            return Err(RpcErr::new(
-                "launch_failed",
-                11,
-                "env stager returned an unexpected path",
-            ));
-        }
+        validate_staged_env_path(&path)?;
         Ok(path)
     }
 
     fn cleanup_env_file(&self, target_user: &str, path: &str) {
+        if validate_staged_env_path(path).is_err() {
+            return;
+        }
         let argv = build_sudo_env_argv(target_user, &["rm", "-f", "--", path]);
         let _ = Command::new(&argv[0])
             .args(&argv[1..])
@@ -152,7 +149,32 @@ impl CoreRpc for Client {
     }
 }
 
-/// Build the exact `sudo -n -u USER -- env -i K=V... CMD...` argv.
+/// Validate a staged env file path returned by `mktemp /tmp/.summonr-env.XXXXXX`.
+/// Rejects `..`, path separators after `/tmp/`, and control characters.
+pub(crate) fn validate_staged_env_path(path: &str) -> Result<(), RpcErr> {
+    let Some(suffix) = path.strip_prefix("/tmp/.summonr-env.") else {
+        return Err(RpcErr::new(
+            "launch_failed",
+            11,
+            "env stager returned an unexpected path",
+        ));
+    };
+    if suffix.is_empty()
+        || suffix.contains('/')
+        || suffix.contains('\\')
+        || suffix.contains("..")
+        || suffix.chars().any(char::is_control)
+    {
+        return Err(RpcErr::new(
+            "launch_failed",
+            11,
+            "env stager returned an invalid path",
+        ));
+    }
+    Ok(())
+}
+
+/// Build the exact `sudo -n -u USER -- /usr/bin/env -i K=V... -- CMD...` argv.
 pub(crate) fn build_argv(user: &str, env: &[(String, String)], cmd: &[String]) -> Vec<String> {
     let mut out = vec![
         "sudo".to_string(),
@@ -160,12 +182,13 @@ pub(crate) fn build_argv(user: &str, env: &[(String, String)], cmd: &[String]) -
         "-u".to_string(),
         user.to_string(),
         "--".to_string(),
-        "env".to_string(),
+        "/usr/bin/env".to_string(),
         "-i".to_string(),
     ];
     for (k, v) in env {
         out.push(format!("{k}={v}"));
     }
+    out.push("--".to_string());
     out.extend(cmd.iter().cloned());
     out
 }
@@ -246,9 +269,18 @@ pub(crate) fn build_sudo_env_argv(user: &str, env_args: &[&str]) -> Vec<String> 
 
 /// Build the exact argv used by `launch end` to terminate a possessed process group
 /// under the same `NOPASSWD: /usr/bin/env` sudoers rule (avoiding EPERM from direct kill).
-pub(crate) fn build_terminate_argv(target_user: &str, pgid: i32) -> Vec<String> {
+/// Refuses `pgid <= 1` so `kill -TERM -- -1` can never broadcast to all processes of `target_user`.
+pub(crate) fn build_terminate_argv(target_user: &str, pgid: i32) -> Result<Vec<String>, String> {
+    if pgid <= 1 {
+        return Err(format!(
+            "refusing to signal invalid process group id {pgid} (must be > 1)"
+        ));
+    }
     let neg_pgid = format!("-{pgid}");
-    build_sudo_env_argv(target_user, &["kill", "-TERM", "--", &neg_pgid])
+    Ok(build_sudo_env_argv(
+        target_user,
+        &["kill", "-TERM", "--", &neg_pgid],
+    ))
 }
 
 pub(crate) fn current_username() -> String {
@@ -510,10 +542,7 @@ impl ProcessControl for RealProcessControl {
     }
 
     fn terminate_group(&self, target_user: &str, pgid: i32) -> Result<(), String> {
-        if pgid <= 0 {
-            return Err("invalid process group id".into());
-        }
-        let argv = build_terminate_argv(target_user, pgid);
+        let argv = build_terminate_argv(target_user, pgid)?;
         let out = Command::new(&argv[0])
             .args(&argv[1..])
             .stdin(Stdio::null())
@@ -746,7 +775,14 @@ mod tests {
         )
         .unwrap();
         let argv = build_argv("summonr-agent", &env, &["claude".into(), "-c".into()]);
-        assert!(argv.windows(2).any(|w| w == ["env", "-i"]), "{argv:?}");
+        assert!(
+            argv.windows(2).any(|w| w == ["/usr/bin/env", "-i"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(3).any(|w| w == ["--", "claude", "-c"]),
+            "cmd must follow `--` delimiter: {argv:?}"
+        );
         assert!(
             argv.contains(&"SUMMONR_SOCKET=/run/summonr-agents/agent.sock".to_string()),
             "{argv:?}"
@@ -937,7 +973,7 @@ mod tests {
 
     #[test]
     fn end_terminate_argv_uses_sudo_env_kill() {
-        let argv = build_terminate_argv("summonr-agent", 4321);
+        let argv = build_terminate_argv("summonr-agent", 4321).unwrap();
         assert_eq!(
             argv,
             vec![
@@ -953,6 +989,43 @@ mod tests {
                 "-4321",
             ]
         );
+    }
+
+    #[test]
+    fn bb_r16_0002_possess_argv_delimiter_abs_env_pgid_and_staged_path() {
+        let env = vec![("USER".into(), "summonr-agent".into())];
+        // 1. build_argv uses absolute /usr/bin/env and inserts `--` before cmd so
+        // `LD_PRELOAD=...` or `-S` cannot be interpreted by env.
+        for evil_cmd0 in ["LD_PRELOAD=/work/lib.so", "-S", "--chdir=/tmp"] {
+            let argv = build_argv("summonr-agent", &env, &[evil_cmd0.into(), "arg".into()]);
+            assert_eq!(argv[5], "/usr/bin/env", "{argv:?}");
+            let sep_idx = argv.iter().rposition(|a| a == "--").unwrap();
+            assert_eq!(argv[sep_idx + 1], evil_cmd0, "{argv:?}");
+        }
+
+        // 2. build_terminate_argv refuses pgid <= 1 (never broadcasts kill -TERM -- -1).
+        for bad_pgid in [-5, -1, 0, 1] {
+            let err = build_terminate_argv("summonr-agent", bad_pgid).unwrap_err();
+            assert!(err.contains("must be > 1"), "pgid={bad_pgid}: {err}");
+        }
+        assert!(build_terminate_argv("summonr-agent", 2).is_ok());
+
+        // 3. validate_staged_env_path rejects traversal, separators, and control chars.
+        assert!(validate_staged_env_path("/tmp/.summonr-env.AbC123").is_ok());
+        for bad_path in [
+            "",
+            "/tmp/.summonr-env.",
+            "/tmp/.summonr-env.x/../target",
+            "/tmp/.summonr-env.a/b",
+            "/tmp/.summonr-env.a\\b",
+            "/tmp/.summonr-env.abc\n/etc/passwd",
+            "/etc/passwd",
+        ] {
+            assert!(
+                validate_staged_env_path(bad_path).is_err(),
+                "must reject bad staged path: {bad_path:?}"
+            );
+        }
     }
 
     #[test]

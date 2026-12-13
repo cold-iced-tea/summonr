@@ -22,11 +22,24 @@ const SENSITIVE_ENV: &[&str] = &[
     "SUMMONR_ANTHROPIC_API_KEY",
     "ANTHROPIC_API_KEY",
     "SUMMONR_KEY_PASSPHRASE",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
     "GH_REPO",
     "GH_HOST",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "BASH_ENV",
 ];
 
 /// Minimal non-secret environment variables inherited by child processes.
@@ -43,11 +56,13 @@ pub(crate) const BASE_ENV_ALLOWLIST: &[&str] = &[
 ];
 
 /// Whether `name` is one of the variables Summonr keeps from every program
-/// it runs (its own and its providers' credentials, git config injection).
+/// it runs (its own and its providers' credentials, dynamic loader/shell
+/// hijackers, git config/SSH injection).
 pub fn is_sensitive_env(name: &str, cfg: Option<&Config>) -> bool {
     if SENSITIVE_ENV.contains(&name)
         || name.starts_with("GIT_CONFIG_KEY_")
         || name.starts_with("GIT_CONFIG_VALUE_")
+        || name.starts_with("GIT_SSH")
     {
         return true;
     }
@@ -96,15 +111,16 @@ pub(crate) fn allowlisted_env(extra: &[String], cfg: &Config) -> Result<Vec<(Str
 }
 
 /// Programs run without a terminal: never wait on a credential prompt.
+/// Always sets `GIT_SSH_COMMAND` on the child because child commands clear
+/// inherited host env (`env_clear()`), so inspecting host env would leave
+/// SSH interactive whenever the host happens to have `GIT_SSH_COMMAND` set.
 pub(crate) fn no_prompts(c: &mut Command) {
     c.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
         .env("GH_PROMPT_DISABLED", "1")
         .env("SSH_ASKPASS_REQUIRE", "never")
-        .env("GCM_INTERACTIVE", "never");
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        c.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
-    }
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
 }
 
 /// A command that cannot prompt, read input, inherit ambient secrets, or be
@@ -511,4 +527,93 @@ pub(crate) fn last_error_line(stderr: &str) -> &str {
         .find(|l| !l.trim().is_empty())
         .map(str::trim)
         .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_env_blocks_tokens_and_hijackers_and_no_prompts_sets_ssh_batch_mode() {
+        for var in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "GIT_CONFIG_SYSTEM",
+            "BASH_ENV",
+        ] {
+            assert!(
+                is_sensitive_env(var, None),
+                "expected `{var}` to be treated as sensitive"
+            );
+        }
+        assert!(!is_sensitive_env("PATH", None));
+        assert!(!is_sensitive_env("MY_SAFE_APP_VAR", None));
+
+        // no_prompts must unconditionally set GIT_SSH_COMMAND on the cleared child
+        // command so SSH never falls back to interactive mode.
+        let mut cmd = Command::new("true");
+        cmd.env_clear();
+        no_prompts(&mut cmd);
+        let envs: std::collections::BTreeMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(
+            envs.get("GIT_SSH_COMMAND").map(String::as_str),
+            Some("ssh -oBatchMode=yes")
+        );
+        assert_eq!(envs.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+        assert_eq!(envs.get("SSH_ASKPASS_REQUIRE").map(String::as_str), Some("never"));
+    }
+
+    #[test]
+    fn whet_r31_is_sensitive_env_matches_http_auth_token_env_exactly() {
+        // Kills foil-summonr-f448ac54 (L70: e.token_env == name -> e.token_env != name)
+        let cfg: Config = serde_yaml::from_str(
+            r#"
+http_auth:
+  api:
+    origin: https://api.example.com
+    token_env: API_BEARER_SECRET
+"#,
+        )
+        .unwrap();
+        assert!(is_sensitive_env("API_BEARER_SECRET", Some(&cfg)));
+        assert!(!is_sensitive_env("UNRELATED_SAFE_VAR", Some(&cfg)));
+    }
+
+    #[test]
+    fn whet_r33_is_sensitive_env_matches_provider_api_key_env_exactly() {
+        // Kills foil-summonr-9695a9ac (L71: p.api_key_env.as_deref() == Some(name) -> !=)
+        let cfg: Config = serde_yaml::from_str(
+            r#"
+providers:
+  custom:
+    kind: openai
+    url: https://api.example.com/v1
+    api_key_env: CUSTOM_PROVIDER_KEY
+"#,
+        )
+        .unwrap();
+        assert!(is_sensitive_env("CUSTOM_PROVIDER_KEY", Some(&cfg)));
+        assert!(!is_sensitive_env("UNRELATED_SAFE_VAR", Some(&cfg)));
+    }
+
+    #[test]
+    fn whet_r36_pgid_guard_rejects_zero_pid() {
+        // Kills foil-summonr-8b87074b (L166: (pid > 0).then_some(pid) -> (pid >= 0).then_some(pid))
+        // Take before asserting so Drop never calls kill(-0, SIGKILL) even under mutation.
+        let mut guard = PgidGuard::new(0);
+        let stored = guard.0.take();
+        assert_eq!(stored, None, "PgidGuard::new(0) must store None");
+    }
 }

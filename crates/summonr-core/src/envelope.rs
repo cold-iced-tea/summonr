@@ -12,8 +12,18 @@ pub const REQUEST_PURPOSE: &str = "summonr/request/v1";
 pub const REPLY_PURPOSE: &str = "summonr/response/v1";
 /// How far a request's timestamp may differ from the receiver's clock.
 pub const WINDOW_MS: i64 = 120_000;
+/// Maximum lifetime of an unbound refusal envelope before it is rejected as stale.
+pub const REFUSAL_WINDOW_MS: i64 = 30_000;
+/// Hard ceiling on base64-encoded envelope payload before decoding (4 MiB).
+pub const MAX_ENVELOPE_PAYLOAD_B64_LEN: usize = 4 * 1024 * 1024;
+/// Standard padded base64 length of a 64-byte Ed25519 signature.
+const SIG_B64_LEN: usize = 88;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// A verified request.
 #[derive(Debug)]
@@ -47,7 +57,7 @@ impl Refusal {
             Refusal::KeyMismatch => "payload familiar does not match the signing key".into(),
             Refusal::WrongAudience => "addressed to a different core".into(),
             Refusal::ClockSkew { by_ms } => format!(
-                "clock skew of {} s (window is {} s); check NTP on both devices",
+                "clock skew of {:+} s (window is {} s); check NTP on both devices",
                 by_ms / 1000,
                 WINDOW_MS / 1000
             ),
@@ -83,6 +93,8 @@ struct ReplyPayload {
     purpose: String,
     core: String,
     in_reply_to: String,
+    #[serde(default)]
+    ts: Option<i64>,
     // `Some(Value::Null)` when the result is JSON null; `None` when absent.
     #[serde(default, deserialize_with = "present")]
     result: Option<Value>,
@@ -125,12 +137,22 @@ pub fn seal_request(k: &Keypair, audience: &str, method: &str, params: &Value, n
 }
 
 fn frame_of(frame: &Value) -> Option<(Frame, Vec<u8>, Vec<u8>)> {
-    let f: Frame = serde_json::from_value(frame.get("signed")?.clone()).ok()?;
+    let obj = frame.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let f: Frame = serde_json::from_value(obj.get("signed")?.clone()).ok()?;
     if f.v != 1 {
+        return None;
+    }
+    if f.payload.len() > MAX_ENVELOPE_PAYLOAD_B64_LEN || f.sig.len() != SIG_B64_LEN {
         return None;
     }
     let payload = B64.decode(&f.payload).ok()?;
     let sig = B64.decode(&f.sig).ok()?;
+    if sig.len() != 64 {
+        return None;
+    }
     Some((f, payload, sig))
 }
 
@@ -165,10 +187,10 @@ pub fn open_request(
     }
     if now_ms.abs_diff(p.ts) > WINDOW_MS as u64 {
         return Err(Refusal::ClockSkew {
-            by_ms: now_ms.saturating_sub(p.ts),
+            by_ms: p.ts.saturating_sub(now_ms),
         });
     }
-    if p.nonce.len() != 32 || !p.nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if p.nonce.len() != 32 || !is_lower_hex(&p.nonce) {
         return Err(Refusal::Malformed);
     }
     if seen(&f.key, &p.nonce, p.ts) {
@@ -190,9 +212,22 @@ pub fn seal_reply(core: &Keypair, in_reply_to: &str, outcome: &Result<Value, Rpc
 /// the frame's nonce is unverified, and a copy of a frame that already ran is
 /// refused too, so a refusal bound to that nonce would let anyone on the path
 /// tell the sender "not authenticated" about a request that ran.
+/// The refusal carries a signed timestamp so captured refusals expire promptly
+/// and cannot be replayed indefinitely as a MitM DoS.
 pub fn seal_refusal(core: &Keypair) -> Value {
+    seal_refusal_at(core, crate::util::now_ms())
+}
+
+pub fn seal_refusal_at(core: &Keypair, now_ms: i64) -> Value {
     let generic = RpcErr::new("not_authenticated", 4, "request not authenticated");
-    seal_reply(core, "", &Err(generic))
+    let payload = json!({
+        "purpose": REPLY_PURPOSE,
+        "core": core.public().id(),
+        "in_reply_to": "",
+        "ts": now_ms,
+        "error": {"code": generic.code, "message": generic.message, "exit": generic.exit, "data": generic.data},
+    });
+    wrap(core, REPLY_DOMAIN, &serde_json::to_vec(&payload).expect("JSON values serialize"))
 }
 
 /// What a sender learns from a refusal: some frame was refused, not
@@ -204,6 +239,18 @@ run, check its history before retrying";
 /// Verify a reply against the pinned core key and the request's nonce. The
 /// outer `Err` means the reply itself cannot be trusted.
 pub fn open_reply(frame: &Value, core: &PublicKey, expected_nonce: &str) -> Result<Result<Value, RpcErr>, String> {
+    open_reply_at(frame, core, expected_nonce, crate::util::now_ms())
+}
+
+pub fn open_reply_at(
+    frame: &Value,
+    core: &PublicKey,
+    expected_nonce: &str,
+    now_ms: i64,
+) -> Result<Result<Value, RpcErr>, String> {
+    if expected_nonce.is_empty() {
+        return Err("expected request nonce must not be empty".into());
+    }
     let (f, payload, sig) = frame_of(frame).ok_or("malformed reply")?;
     if f.key != core.id() || !core.verify(REPLY_DOMAIN, &payload, &sig) {
         return Err("reply is not signed by the pinned core key".into());
@@ -213,6 +260,12 @@ pub fn open_reply(frame: &Value, core: &PublicKey, expected_nonce: &str) -> Resu
         return Err("reply has the wrong purpose or core".into());
     }
     if p.in_reply_to.is_empty() && p.result.is_none() && p.error.is_some() {
+        let ts = p
+            .ts
+            .ok_or_else(|| "unbound refusal missing timestamp".to_string())?;
+        if now_ms.abs_diff(ts) > REFUSAL_WINDOW_MS as u64 {
+            return Err("unbound refusal expired or outside freshness window".into());
+        }
         return Ok(Err(RpcErr::new("not_authenticated", 4, UNBOUND_REFUSAL)));
     }
     if p.in_reply_to != expected_nonce {
@@ -422,5 +475,70 @@ mod tests {
         // A request sealed by the core key must not pass as a reply.
         let frame = seal_request(&w.core, &w.core.public().id(), "x", &json!({}), NOW, "abc");
         assert!(open_reply(&frame, &w.core.public(), "abc").is_err());
+    }
+
+    #[test]
+    fn bb_r18_0003_unbound_refusal_expires_and_rejects_missing_ts() {
+        let w = world();
+        let refusal = seal_refusal_at(&w.core, NOW);
+        // Fresh refusal within window is accepted as UNBOUND_REFUSAL.
+        let fresh = open_reply_at(&refusal, &w.core.public(), "req-1", NOW + 1_000)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(fresh.code, "not_authenticated");
+        // Replaying the same refusal after REFUSAL_WINDOW_MS is rejected.
+        assert!(
+            open_reply_at(
+                &refusal,
+                &w.core.public(),
+                "req-2",
+                NOW + REFUSAL_WINDOW_MS + 1
+            )
+            .is_err()
+        );
+        // Legacy unbound refusal without ts is rejected.
+        let legacy = seal_reply(
+            &w.core,
+            "",
+            &Err(RpcErr::new("not_authenticated", 4, "request not authenticated")),
+        );
+        assert!(open_reply_at(&legacy, &w.core.public(), "req-3", NOW).is_err());
+    }
+
+    #[test]
+    fn bb_r18_0003_frame_rejects_sibling_keys_oversized_b64_and_uppercase_nonce() {
+        let w = world();
+        let n = new_nonce();
+        let mut with_sibling = request(&w, NOW, &n);
+        with_sibling["extra"] = json!("smuggled");
+        assert_eq!(
+            open(&w, &with_sibling, NOW, &mut vec![]).unwrap_err(),
+            Refusal::Malformed
+        );
+
+        let oversized = json!({
+            "signed": {
+                "v": 1,
+                "payload": "A".repeat(MAX_ENVELOPE_PAYLOAD_B64_LEN + 4),
+                "key": w.agent.public().id(),
+                "sig": B64.encode([0u8; 64]),
+            }
+        });
+        assert_eq!(
+            open(&w, &oversized, NOW, &mut vec![]).unwrap_err(),
+            Refusal::Malformed
+        );
+
+        let upper_nonce = "A".repeat(32);
+        let upper_frame = request(&w, NOW, &upper_nonce);
+        assert_eq!(
+            open(&w, &upper_frame, NOW, &mut vec![]).unwrap_err(),
+            Refusal::Malformed
+        );
+
+        // Future timestamp produces a signed non-zero clock skew delta.
+        let err = open(&w, &request(&w, NOW + 121_000, &new_nonce()), NOW, &mut vec![]).unwrap_err();
+        assert_eq!(err, Refusal::ClockSkew { by_ms: 121_000 });
+        assert!(err.reason().contains("+121 s"), "{}", err.reason());
     }
 }

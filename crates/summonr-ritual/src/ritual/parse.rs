@@ -124,7 +124,7 @@ fn normalize_expr_refs(src: &str) -> Result<String, String> {
         } else if c.is_alphabetic() || c == '_' {
             let start = i;
             while i < chars.len()
-                && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '-' | '.'))
+                && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '.'))
             {
                 i += 1;
             }
@@ -256,6 +256,13 @@ fn normalize_steps(
                 || s.then.is_some()
                 || s.otherwise.is_some()
                 || s.unknown.is_some()
+                || s.retry.is_some()
+                || s.fallback.is_some()
+                || s.parallel.is_some()
+                || s.on_failure.is_some()
+                || s.keep.is_some()
+                || s.version.is_some()
+                || s.hash.is_some()
             {
                 return Err("`assert` step cannot be combined with other step kinds or modifiers".into());
             }
@@ -464,18 +471,58 @@ pub fn normalize(def: &mut Ritual) -> Result<(), String> {
     Ok(())
 }
 
-/// Reject duplicate map keys anywhere in a YAML or JSON document before
-/// deserializing into `BTreeMap`/`Map` fields.
-struct NoDupKeys;
+/// Maximum nesting depth permitted in ritual YAML/JSON documents.
+pub const MAX_PARSE_DEPTH: usize = 64;
+/// Maximum total visited nodes permitted in ritual YAML/JSON documents
+/// (prevents YAML anchor/alias billion-laughs expansion DoS).
+pub const MAX_PARSE_NODES: usize = 50_000;
 
-impl<'de> serde::de::DeserializeSeed<'de> for NoDupKeys {
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        d.deserialize_any(NoDupKeys)
+/// Reject duplicate map keys, excessive nesting depth, and alias-expansion bombs
+/// anywhere in a YAML or JSON document before deserializing into `Ritual`.
+struct NoDupKeys<'a> {
+    depth: usize,
+    nodes: &'a std::cell::Cell<usize>,
+}
+
+impl<'a> NoDupKeys<'a> {
+    fn new(nodes: &'a std::cell::Cell<usize>) -> Self {
+        Self { depth: 0, nodes }
+    }
+
+    fn step_in<E: serde::de::Error>(&self) -> Result<Self, E> {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_PARSE_DEPTH {
+            return Err(E::custom(format!(
+                "ritual nesting depth exceeds maximum of {MAX_PARSE_DEPTH}"
+            )));
+        }
+        Ok(Self {
+            depth: next_depth,
+            nodes: self.nodes,
+        })
+    }
+
+    fn bump_node<E: serde::de::Error>(&self) -> Result<(), E> {
+        let next = self.nodes.get() + 1;
+        if next > MAX_PARSE_NODES {
+            return Err(E::custom(format!(
+                "ritual node count exceeds maximum of {MAX_PARSE_NODES} (possible YAML alias expansion)"
+            )));
+        }
+        self.nodes.set(next);
+        Ok(())
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for NoDupKeys {
+impl<'de, 'a> serde::de::DeserializeSeed<'de> for NoDupKeys<'a> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        self.bump_node::<D::Error>()?;
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, 'a> serde::de::Visitor<'de> for NoDupKeys<'a> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("any YAML or JSON value")
@@ -489,16 +536,27 @@ impl<'de> serde::de::Visitor<'de> for NoDupKeys {
     fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
     fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element_seed(NoDupKeys)?.is_some() {}
+        let child = self.step_in::<A::Error>()?;
+        while seq
+            .next_element_seed(NoDupKeys {
+                depth: child.depth,
+                nodes: child.nodes,
+            })?
+            .is_some()
+        {}
         Ok(())
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let child = self.step_in::<A::Error>()?;
         let mut seen = std::collections::HashSet::<String>::new();
         while let Some(k) = map.next_key::<String>()? {
             if !seen.insert(k.clone()) {
                 return Err(serde::de::Error::custom(format!("duplicate key `{k}`")));
             }
-            map.next_value_seed(NoDupKeys)?;
+            map.next_value_seed(NoDupKeys {
+                depth: child.depth,
+                nodes: child.nodes,
+            })?;
         }
         Ok(())
     }
@@ -556,63 +614,117 @@ impl OrderedValue {
     }
 }
 
+struct BoundedOrderedValue<'a> {
+    depth: usize,
+    nodes: &'a std::cell::Cell<usize>,
+}
+
+impl<'a> BoundedOrderedValue<'a> {
+    fn new(nodes: &'a std::cell::Cell<usize>) -> Self {
+        Self { depth: 0, nodes }
+    }
+
+    fn step_in<E: serde::de::Error>(&self) -> Result<Self, E> {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_PARSE_DEPTH {
+            return Err(E::custom(format!(
+                "ritual nesting depth exceeds maximum of {MAX_PARSE_DEPTH}"
+            )));
+        }
+        Ok(Self {
+            depth: next_depth,
+            nodes: self.nodes,
+        })
+    }
+
+    fn bump_node<E: serde::de::Error>(&self) -> Result<(), E> {
+        let next = self.nodes.get() + 1;
+        if next > MAX_PARSE_NODES {
+            return Err(E::custom(format!(
+                "ritual node count exceeds maximum of {MAX_PARSE_NODES} (possible YAML alias expansion)"
+            )));
+        }
+        self.nodes.set(next);
+        Ok(())
+    }
+}
+
+impl<'de, 'a> serde::de::DeserializeSeed<'de> for BoundedOrderedValue<'a> {
+    type Value = OrderedValue;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        self.bump_node::<D::Error>()?;
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, 'a> serde::de::Visitor<'de> for BoundedOrderedValue<'a> {
+    type Value = OrderedValue;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any YAML or JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(OrderedValue::Scalar)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(OrderedValue::Scalar)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(OrderedValue::Scalar)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(OrderedValue::Scalar)
+    }
+    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(OrderedValue::String(s.to_string()))
+    }
+    fn visit_string<E>(self, s: String) -> Result<Self::Value, E> {
+        Ok(OrderedValue::String(s))
+    }
+    fn visit_bytes<E>(self, _: &[u8]) -> Result<Self::Value, E> {
+        Ok(OrderedValue::Scalar)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(OrderedValue::Scalar)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(OrderedValue::Scalar)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> Result<Self::Value, A::Error> {
+        let child = self.step_in::<A::Error>()?;
+        let mut out = Vec::new();
+        while let Some(v) = seq.next_element_seed(BoundedOrderedValue {
+            depth: child.depth,
+            nodes: child.nodes,
+        })? {
+            out.push(v);
+        }
+        Ok(OrderedValue::Array(out))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> Result<Self::Value, A::Error> {
+        let child = self.step_in::<A::Error>()?;
+        let mut out = Vec::new();
+        while let Some(k) = map.next_key::<String>()? {
+            let v = map.next_value_seed(BoundedOrderedValue {
+                depth: child.depth,
+                nodes: child.nodes,
+            })?;
+            out.push((k, v));
+        }
+        Ok(OrderedValue::Object(out))
+    }
+}
+
 impl<'de> serde::Deserialize<'de> for OrderedValue {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = OrderedValue;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("any YAML or JSON value")
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Scalar)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Scalar)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Scalar)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Scalar)
-            }
-            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
-                Ok(OrderedValue::String(s.to_string()))
-            }
-            fn visit_string<E>(self, s: String) -> Result<Self::Value, E> {
-                Ok(OrderedValue::String(s))
-            }
-            fn visit_bytes<E>(self, _: &[u8]) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Scalar)
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Scalar)
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(OrderedValue::Scalar)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some(v) = seq.next_element::<OrderedValue>()? {
-                    out.push(v);
-                }
-                Ok(OrderedValue::Array(out))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some((k, v)) = map.next_entry::<String, OrderedValue>()? {
-                    out.push((k, v));
-                }
-                Ok(OrderedValue::Object(out))
-            }
-        }
-        d.deserialize_any(V)
+        use serde::de::DeserializeSeed;
+        let nodes = std::cell::Cell::new(0usize);
+        BoundedOrderedValue::new(&nodes).deserialize(d)
     }
 }
 
@@ -635,9 +747,9 @@ fn extract_order_from_schema(
     depth: usize,
     out: &mut BTreeMap<String, Vec<String>>,
     compact_paths: &mut BTreeSet<String>,
-) {
+) -> Result<(), String> {
     if depth > 32 {
-        return;
+        return Err("schema nesting depth exceeds maximum of 32".into());
     }
     match node {
         OrderedValue::Array(arr) if arr.len() == 1 => {
@@ -647,7 +759,7 @@ fn extract_order_from_schema(
                     .is_some_and(|s| inputs::is_compact_type_token(s.trim()));
             if is_typed_list {
                 let child_ptr = format!("{ptr}/items");
-                extract_order_from_schema(&arr[0], defs, &child_ptr, depth + 1, out, compact_paths);
+                extract_order_from_schema(&arr[0], defs, &child_ptr, depth + 1, out, compact_paths)?;
             }
         }
         OrderedValue::Object(entries) => {
@@ -664,7 +776,7 @@ fn extract_order_from_schema(
                                 depth + 1,
                                 out,
                                 compact_paths,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -676,12 +788,12 @@ fn extract_order_from_schema(
                             "{ptr}/properties/{}",
                             summonr_proto::schema::escape_pointer_segment(pk)
                         );
-                        extract_order_from_schema(pv, defs, &child_ptr, depth + 1, out, compact_paths);
+                        extract_order_from_schema(pv, defs, &child_ptr, depth + 1, out, compact_paths)?;
                     }
                 }
                 if let Some(items) = node.get("items") {
                     let child_ptr = format!("{ptr}/items");
-                    extract_order_from_schema(items, defs, &child_ptr, depth + 1, out, compact_paths);
+                    extract_order_from_schema(items, defs, &child_ptr, depth + 1, out, compact_paths)?;
                 }
             } else {
                 let mut names = Vec::with_capacity(entries.len());
@@ -691,7 +803,7 @@ fn extract_order_from_schema(
                         "{ptr}/properties/{}",
                         summonr_proto::schema::escape_pointer_segment(&name)
                     );
-                    extract_order_from_schema(v, defs, &child_ptr, depth + 1, out, compact_paths);
+                    extract_order_from_schema(v, defs, &child_ptr, depth + 1, out, compact_paths)?;
                     names.push(name);
                 }
                 out.insert(ptr.to_string(), names);
@@ -700,6 +812,7 @@ fn extract_order_from_schema(
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn reorder_compact_required(
@@ -738,9 +851,9 @@ fn apply_schema_orders_to_steps(
     steps: &mut [Step],
     raw_steps: Option<&[OrderedValue]>,
     top_defs: &BTreeMap<String, &OrderedValue>,
-) {
+) -> Result<(), String> {
     let Some(raw_steps) = raw_steps else {
-        return;
+        return Ok(());
     };
     for (step, raw_step) in steps.iter_mut().zip(raw_steps.iter()) {
         if let Some(m) = &mut step.model {
@@ -763,7 +876,7 @@ fn apply_schema_orders_to_steps(
                         0,
                         &mut order,
                         &mut compact_paths,
-                    );
+                    )?;
                     if let Some(schema) = &mut m.schema {
                         reorder_compact_required(schema, &order, &compact_paths);
                     }
@@ -777,17 +890,17 @@ fn apply_schema_orders_to_steps(
             step.steps.as_deref_mut().unwrap_or(&mut []),
             raw_step.get("steps").and_then(OrderedValue::as_array),
             top_defs,
-        );
+        )?;
         apply_schema_orders_to_steps(
             step.then.as_deref_mut().unwrap_or(&mut []),
             raw_step.get("then").and_then(OrderedValue::as_array),
             top_defs,
-        );
+        )?;
         apply_schema_orders_to_steps(
             step.otherwise.as_deref_mut().unwrap_or(&mut []),
             raw_step.get("else").and_then(OrderedValue::as_array),
             top_defs,
-        );
+        )?;
         if let Some(cases) = &mut step.cases {
             if let Some(raw_cases) = raw_step.get("cases") {
                 for (k, branch) in cases.iter_mut() {
@@ -795,7 +908,7 @@ fn apply_schema_orders_to_steps(
                         branch.as_mut_slice(),
                         raw_cases.get(k).and_then(OrderedValue::as_array),
                         top_defs,
-                    );
+                    )?;
                 }
             }
         }
@@ -803,16 +916,17 @@ fn apply_schema_orders_to_steps(
             step.unknown.as_deref_mut().unwrap_or(&mut []),
             raw_step.get("unknown").and_then(OrderedValue::as_array),
             top_defs,
-        );
+        )?;
         apply_schema_orders_to_steps(
             step.fallback.as_deref_mut().unwrap_or(&mut []),
             raw_step.get("fallback").and_then(OrderedValue::as_array),
             top_defs,
-        );
+        )?;
     }
+    Ok(())
 }
 
-fn apply_pending_schema_orders(def: &mut Ritual, raw: &OrderedValue) {
+fn apply_pending_schema_orders(def: &mut Ritual, raw: &OrderedValue) -> Result<(), String> {
     let mut top_defs = BTreeMap::new();
     for key in ["$defs", "defs"] {
         if let Some(entries) = raw.get(key).and_then(OrderedValue::as_object) {
@@ -825,12 +939,12 @@ fn apply_pending_schema_orders(def: &mut Ritual, raw: &OrderedValue) {
         &mut def.steps,
         raw.get("steps").and_then(OrderedValue::as_array),
         &top_defs,
-    );
+    )?;
     apply_schema_orders_to_steps(
         &mut def.finally,
         raw.get("finally").and_then(OrderedValue::as_array),
         &top_defs,
-    );
+    )
 }
 
 fn collect_step_schema_orders(
@@ -873,15 +987,40 @@ fn finalize_parsed(
     normalize(&mut def)?;
     if needs_order {
         let raw = parse_ordered()?;
-        apply_pending_schema_orders(&mut def, &raw);
+        apply_pending_schema_orders(&mut def, &raw)?;
     }
     Ok(def)
 }
 
-pub fn parse_file(text: &str) -> Result<Ritual, String> {
+/// Hard upper bound on ritual YAML/JSON definition source size (1 MiB).
+pub const MAX_RITUAL_SOURCE_BYTES: usize = 1024 * 1024;
+
+/// Parse an untrusted YAML/JSON document into a `serde_json::Value` with hard
+/// bounds on nesting depth, total visited nodes (preventing YAML alias/anchor
+/// billion-laughs expansion), and duplicate mapping keys.
+pub fn parse_yaml_value(text: &str) -> Result<Value, String> {
     use serde::de::DeserializeSeed;
+    let nodes = std::cell::Cell::new(0usize);
     let de = serde_yaml::Deserializer::from_str(text);
-    NoDupKeys.deserialize(de).map_err(|e| format_yaml_error(&e))?;
+    NoDupKeys::new(&nodes)
+        .deserialize(de)
+        .map_err(|e| format_yaml_error(&e))?;
+    serde_yaml::from_str(text).map_err(|e| format_yaml_error(&e))
+}
+
+pub fn parse_file(text: &str) -> Result<Ritual, String> {
+    if text.len() > MAX_RITUAL_SOURCE_BYTES {
+        return Err(format!(
+            "ritual source exceeds maximum size of {MAX_RITUAL_SOURCE_BYTES} bytes (got {} bytes)",
+            text.len()
+        ));
+    }
+    use serde::de::DeserializeSeed;
+    let nodes = std::cell::Cell::new(0usize);
+    let de = serde_yaml::Deserializer::from_str(text);
+    NoDupKeys::new(&nodes)
+        .deserialize(de)
+        .map_err(|e| format_yaml_error(&e))?;
     let def: Ritual = serde_yaml::from_str(text).map_err(|e| {
         definition_error(&format_yaml_error(&e))
     })?;
@@ -892,6 +1031,13 @@ pub fn parse_file(text: &str) -> Result<Ritual, String> {
 
 /// JSON is parsed strictly as JSON; builders are never executed here.
 pub fn parse_definition(path: &Path, text: &str) -> Result<Ritual, String> {
+    if text.len() > MAX_RITUAL_SOURCE_BYTES {
+        return Err(format!(
+            "{}: ritual source exceeds maximum size of {MAX_RITUAL_SOURCE_BYTES} bytes (got {} bytes)",
+            path.display(),
+            text.len()
+        ));
+    }
     let json_err = |e: &serde_json::Error, detail: &dyn std::fmt::Display| {
         format!(
             "{}: line {}, column {}: invalid JSON definition: {detail}",
@@ -903,10 +1049,12 @@ pub fn parse_definition(path: &Path, text: &str) -> Result<Ritual, String> {
     let def: Ritual = match path.extension().and_then(|s| s.to_str()) {
         Some("json") => {
             use serde::de::DeserializeSeed;
+            let nodes = std::cell::Cell::new(0usize);
             let mut de = serde_json::Deserializer::from_str(text);
-            NoDupKeys
+            NoDupKeys::new(&nodes)
                 .deserialize(&mut de)
                 .map_err(|e| json_err(&e, &e))?;
+            de.end().map_err(|e| json_err(&e, &e))?;
             serde_json::from_str(text).map_err(|e| json_err(&e, &definition_error(&e)))?
         }
         Some("py") => {
@@ -1005,4 +1153,103 @@ pub fn prepare_with_reader(
     }
     pin_steps(&mut def.steps, resolve)?;
     pin_steps(&mut def.finally, resolve)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whet_r29_normalize_ref_two_segment_steps_shorthand() {
+        // Kills foil-summonr-b7ed3a49 (L6: `segs.len() >= 2` -> `segs.len() > 2`).
+        assert_eq!(normalize_ref("steps.fetch"), "steps.fetch.output");
+        assert_eq!(normalize_ref("steps.fetch.output"), "steps.fetch.output");
+        assert_eq!(normalize_ref("steps.fetch.field"), "steps.fetch.output.field");
+        assert_eq!(normalize_ref("inputs.text"), "inputs.text");
+    }
+
+    #[test]
+    fn r22_0003_normalize_expr_refs_preserves_minus_operator() {
+        assert_eq!(
+            normalize_expr_refs("steps.count-1 > 0").unwrap(),
+            "steps.count.output-1 > 0"
+        );
+        assert_eq!(
+            normalize_expr_refs("steps.a-steps.b").unwrap(),
+            "steps.a.output-steps.b.output"
+        );
+        // Braced hyphenated step reference still normalizes cleanly
+        assert_eq!(
+            normalize_expr_refs("${steps.my-step} > 0").unwrap(),
+            "steps.my-step.output > 0"
+        );
+    }
+
+    #[test]
+    fn r22_0003_assert_rejects_forbidden_modifiers() {
+        for modifier in [
+            "on_failure: continue",
+            "retry: 2",
+            "fallback:\n      - fail: nope",
+            "parallel: 2",
+            "keep: [a]",
+            "version: 1",
+            "hash: abcdef",
+        ] {
+            let yaml = format!(
+                "ritual: bad-assert\nmana: {{requests: 0}}\nsteps:\n  - assert: \"true\"\n    {modifier}\nreturn: {{ok: true}}\n"
+            );
+            let err = parse_file(&yaml).unwrap_err();
+            assert!(
+                err.contains("`assert` step cannot be combined"),
+                "expected assert modifier rejection for `{modifier}`, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn r22_0003_yaml_json_depth_alias_and_trailing_garbage_rejected() {
+        // 1. Deeply nested YAML (> MAX_PARSE_DEPTH) is rejected
+        let mut deep_yaml = String::from("ritual: deep\nmana: {requests: 0}\nsteps: []\nreturn: ");
+        for _ in 0..(MAX_PARSE_DEPTH + 5) {
+            deep_yaml.push_str("{a: ");
+        }
+        deep_yaml.push('1');
+        for _ in 0..(MAX_PARSE_DEPTH + 5) {
+            deep_yaml.push('}');
+        }
+        let err = parse_file(&deep_yaml).unwrap_err();
+        assert!(err.contains("nesting depth exceeds"), "{err}");
+
+        // 2. YAML billion-laughs anchor/alias bomb is rejected by MAX_PARSE_NODES
+        let bomb = "a: &a [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]\n\
+                    b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n\
+                    c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n\
+                    d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n\
+                    e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\n";
+        let err = parse_file(bomb).unwrap_err();
+        assert!(err.contains("node count exceeds"), "{err}");
+
+        // 3. JSON with trailing garbage after root object is rejected via de.end()
+        let trailing_json = r#"{"ritual":"x","mana":{"requests":0},"steps":[],"return":{"ok":true}} trailing"#;
+        let err = parse_definition(Path::new("bad.json"), trailing_json).unwrap_err();
+        assert!(err.contains("invalid JSON definition"), "{err}");
+    }
+
+    #[test]
+    fn whet_r35_is_bare_ref_first_char_boundary() {
+        // Kills foil-summonr-3c6a7a5d (L22: `(first.is_ascii_alphabetic() || first == '_')` -> `first != '_'`):
+        assert!(is_bare_ref("_inputs.x"));
+        assert!(is_bare_ref("inputs.x"));
+        assert!(!is_bare_ref("123"));
+        assert!(!is_bare_ref("-foo"));
+
+        let mut price = "$100".to_string();
+        normalize_template_str(&mut price);
+        assert_eq!(price, "$100");
+
+        let mut underscored = "$_a".to_string();
+        normalize_template_str(&mut underscored);
+        assert_eq!(underscored, "${_a}");
+    }
 }

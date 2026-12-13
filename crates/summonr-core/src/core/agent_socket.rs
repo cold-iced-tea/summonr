@@ -8,7 +8,9 @@
 use super::*;
 use crate::util::AgentsConfig;
 use std::ffi::CString;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 /// Seam for OS user/group/uid lookups so tests can exercise every path without
@@ -141,11 +143,11 @@ impl ResolvedAgents {
     }
 }
 
-fn chown_group(path: &std::path::Path, gid: u32) -> Result<(), String> {
-    let cpath = CString::new(path.to_string_lossy().as_bytes())
+fn lchown_group(path: &std::path::Path, gid: u32) -> Result<(), String> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| format!("invalid path {}", path.display()))?;
-    // SAFETY: `chown` with uid = -1 changes only the group ownership.
-    let rc = unsafe { libc::chown(cpath.as_ptr(), u32::MAX, gid) };
+    // SAFETY: `lchown` with uid = -1 changes only the group ownership and does not follow symlinks.
+    let rc = unsafe { libc::lchown(cpath.as_ptr(), u32::MAX, gid) };
     if rc != 0 {
         let err = std::io::Error::last_os_error();
         return Err(format!(
@@ -156,25 +158,95 @@ fn chown_group(path: &std::path::Path, gid: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn fchown_group(file: &std::fs::File, path: &std::path::Path, gid: u32) -> Result<(), String> {
+    // SAFETY: `fchown` operates on an open directory fd without following symlinks.
+    let rc = unsafe { libc::fchown(file.as_raw_fd(), u32::MAX, gid) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "cannot set group {gid} on {}: {err} (is your user a member of the group?)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn fchmod_mode(file: &std::fs::File, path: &std::path::Path, mode: libc::mode_t) -> Result<(), String> {
+    // SAFETY: `fchmod` operates on an open directory fd without following symlinks.
+    let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("cannot chmod {}: {err}", path.display()));
+    }
+    Ok(())
+}
+
 /// Create the `0750` group-owned agent socket directory and bind `agent.sock`
 /// with mode `0660` and group `resolved.gid`.
 pub(super) fn bind_agent_socket(resolved: &ResolvedAgents) -> Result<(UnixListener, PathBuf), String> {
-    std::fs::create_dir_all(&resolved.dir)
-        .map_err(|e| format!("cannot create {}: {e}", resolved.dir.display()))?;
-    chown_group(&resolved.dir, resolved.gid)?;
-    std::fs::set_permissions(&resolved.dir, std::fs::Permissions::from_mode(0o750))
-        .map_err(|e| format!("cannot chmod {}: {e}", resolved.dir.display()))?;
+    match std::fs::symlink_metadata(&resolved.dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "refusing to use non-directory or symlink at {}",
+                    resolved.dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&resolved.dir)
+                .map_err(|e| format!("cannot create {}: {e}", resolved.dir.display()))?;
+        }
+        Err(e) => {
+            return Err(format!("cannot inspect {}: {e}", resolved.dir.display()));
+        }
+    }
+
+    // Pin the directory fd (O_DIRECTORY | O_NOFOLLOW) and keep it 0700 while
+    // binding, chowning, and chmodding agent.sock so no other user can observe
+    // or race the socket under a permissive default umask.
+    let dir_fd = crate::util::open_dir_nofollow(&resolved.dir)?;
+    fchmod_mode(&dir_fd, &resolved.dir, 0o700)?;
+    fchown_group(&dir_fd, &resolved.dir, resolved.gid)?;
 
     let sock = resolved.socket_path();
-    if UnixStream::connect(&sock).is_ok() {
-        return Err(format!("an agent socket is already active at {}", sock.display()));
+    match std::fs::symlink_metadata(&sock) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return Err(format!(
+                    "refusing to remove non-socket at {}",
+                    sock.display()
+                ));
+            }
+            if UnixStream::connect(&sock).is_ok() {
+                return Err(format!(
+                    "an agent socket is already active at {}",
+                    sock.display()
+                ));
+            }
+            std::fs::remove_file(&sock)
+                .map_err(|e| format!("cannot remove stale {}: {e}", sock.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot inspect {}: {e}", sock.display())),
     }
-    let _ = std::fs::remove_file(&sock);
+
     let listener = UnixListener::bind(&sock)
         .map_err(|e| format!("cannot bind {}: {e}", sock.display()))?;
-    chown_group(&sock, resolved.gid)?;
-    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o660))
-        .map_err(|e| format!("cannot chmod {}: {e}", sock.display()))?;
+    let bound_meta = std::fs::symlink_metadata(&sock)
+        .map_err(|e| format!("cannot inspect bound {}: {e}", sock.display()))?;
+    if bound_meta.file_type().is_symlink() || !bound_meta.file_type().is_socket() {
+        return Err(format!("bound path {} is not a socket", sock.display()));
+    }
+    if let Err(e) = lchown_group(&sock, resolved.gid) {
+        let _ = std::fs::remove_file(&sock);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o660)) {
+        let _ = std::fs::remove_file(&sock);
+        return Err(format!("cannot chmod {}: {e}", sock.display()));
+    }
+    fchmod_mode(&dir_fd, &resolved.dir, 0o750)?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     Ok((listener, sock))
 }
@@ -728,5 +800,63 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(denied.exit, 3);
+    }
+
+    /// Bandit Bob R10 #3 (`summonr-wave3-bb-r10-0003`):
+    /// `bind_agent_socket` must refuse symlinks at `agents.dir`, refuse to
+    /// unlink regular files or symlinks at `agent.sock`, and bind cleanly with
+    /// `0750` dir / `0660` socket permissions.
+    #[test]
+    fn bb_r10_0003_bind_agent_socket_rejects_symlinks_and_non_sockets() {
+        let dir = crate::store::test_support::TempDir::new("s-as");
+        let gid = unsafe { libc::getegid() };
+
+        // 1. Symlink at `resolved.dir` is refused without touching target.
+        let real_target = dir.join("real-target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let link_dir = dir.join("link-agents");
+        std::os::unix::fs::symlink(&real_target, &link_dir).unwrap();
+        let res_link_dir = ResolvedAgents {
+            gid,
+            group: "self".into(),
+            dir: link_dir.clone(),
+            by_uid: std::collections::HashMap::new(),
+        };
+        let err = bind_agent_socket(&res_link_dir).unwrap_err();
+        assert!(err.contains("refusing"), "{err}");
+
+        // 2. Regular file at `agent.sock` is refused and NOT unlinked.
+        let agents_dir = dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let sock_path = agents_dir.join("agent.sock");
+        std::fs::write(&sock_path, "precious").unwrap();
+        let res_reg = ResolvedAgents {
+            gid,
+            group: "self".into(),
+            dir: agents_dir.clone(),
+            by_uid: std::collections::HashMap::new(),
+        };
+        let err = bind_agent_socket(&res_reg).unwrap_err();
+        assert!(err.contains("non-socket"), "{err}");
+        assert_eq!(std::fs::read_to_string(&sock_path).unwrap(), "precious");
+
+        // 3. Symlink at `agent.sock` is refused and neither symlink nor target is unlinked.
+        std::fs::remove_file(&sock_path).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep-me").unwrap();
+        std::os::unix::fs::symlink(&victim, &sock_path).unwrap();
+        let err = bind_agent_socket(&res_reg).unwrap_err();
+        assert!(err.contains("non-socket"), "{err}");
+        assert!(std::fs::symlink_metadata(&sock_path).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        // 4. Clean bind produces 0750 directory and 0660 socket.
+        std::fs::remove_file(&sock_path).unwrap();
+        let (_listener, bound_path) = bind_agent_socket(&res_reg).unwrap();
+        assert_eq!(bound_path, sock_path);
+        let dir_mode = std::fs::symlink_metadata(&agents_dir).unwrap().permissions().mode() & 0o777;
+        let sock_mode = std::fs::symlink_metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o750);
+        assert_eq!(sock_mode, 0o660);
     }
 }

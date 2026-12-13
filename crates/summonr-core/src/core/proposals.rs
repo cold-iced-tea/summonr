@@ -667,18 +667,14 @@ impl Core {
             return Err(RpcErr::new("not_authorized", 4, REVIEW_UNAVAILABLE));
         }
 
-        // A familiar's first unusable child name, answered in its words.
-        let principal_who = if familiar.is_some() {
-            Some(principal::require_principal()?)
-        } else {
-            None
-        };
+        // Enforce child `Act::Run` for every principal (owner, operator, Agent, familiar).
+        let principal_who = principal::require_principal()?;
         let missing = std::cell::RefCell::new(None::<String>);
         let resolve = |name: &str, version: Option<u32>| {
-            let found = if principal_who.as_ref().is_some_and(|p_who| {
-                self.authorize(p_who, &principal::Act::Run { ritual: name })
-                    .is_err()
-            }) {
+            let found = if self
+                .authorize(&principal_who, &principal::Act::Run { ritual: name })
+                .is_err()
+            {
                 Ok(None)
             } else {
                 self.load_ritual(name, version)
@@ -818,10 +814,7 @@ impl Core {
             // Submitting runs the proposer's candidate, so it runs only on
             // what the proposer may already see. The proof against every
             // run and the baseline is made when the owner opens the review.
-            let restricted = principal_who
-                .clone()
-                .or_else(|| principal::require_principal().ok())
-                .filter(|who| !self.can_see_all(who));
+            let restricted = (!self.can_see_all(&principal_who)).then_some(principal_who.clone());
             let (proof, proof_summary) = self.compute_transmutation_proof(
                 &def.ritual,
                 *base_v,
@@ -925,18 +918,71 @@ impl Core {
         })
     }
 
+    fn proposal_ritual_name(&self, id: &str) -> Result<Option<String>, RpcErr> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT name FROM ritual_proposals WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_error)
+    }
+
+    fn require_proposal_ritual_scope(
+        &self,
+        who: &principal::PrincipalId,
+        id: &str,
+    ) -> Result<(), RpcErr> {
+        if matches!(who, principal::PrincipalId::Owner) {
+            return Ok(());
+        }
+        let eff = self.effective_principal(who)?;
+        if let Some(ritual) = self.proposal_ritual_name(id)? {
+            if !eff.scope.allows_ritual(&ritual) {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("ritual `{ritual}` is outside your scope"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn proposal_list(&self, params: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let eff = self.effective_principal(&who)?;
         let _: requests::Empty = decode(params)?;
-        self.db.proposal_list(MAX_PENDING)
+        let raw = self.db.proposal_list(MAX_PENDING)?;
+        if matches!(who, principal::PrincipalId::Owner) {
+            return Ok(raw);
+        }
+        let filtered: Vec<Value> = raw
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ritual| eff.scope.allows_ritual(ritual))
+            })
+            .cloned()
+            .collect();
+        Ok(Value::Array(filtered))
     }
 
     pub(super) fn proposal_show(self: &Arc<Self>, params: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let Id { id } = decode(params)?;
+        self.require_proposal_ritual_scope(&who, &id)?;
         self.complete_proof(&id)?;
         let mut shown = self.db.proposal(&id)?;
         // A proof holds other principals' inputs and outputs. Whoever cannot
         // see every run reads the review without it.
-        if principal::require_principal().is_ok_and(|who| !self.can_see_all(&who)) {
+        if !self.can_see_all(&who) {
             if let Some(review) = shown["review"].as_object_mut() {
                 let had_proof = review.remove("transmutation_proof").is_some();
                 for key in ["proof_summary", "proof_digest", "proposer_proof_summary"] {
@@ -1025,14 +1071,16 @@ impl Core {
     }
 
     pub(super) fn proposal_decide(self: &Arc<Self>, params: Value, accept: bool) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         if accept {
             let Accept { id, confirm } = decode(params)?;
+            self.require_proposal_ritual_scope(&who, &id)?;
             // What is accepted is what the full proof was made for.
             self.complete_proof(&id)?;
-            let who = principal::require_principal()?;
             return self.save_ritual_as(&who, inscribe::SaveSource::Proposal { id: &id, confirm });
         }
         let Id { id } = decode(params)?;
+        self.require_proposal_ritual_scope(&who, &id)?;
         self.proposal_decide_inner(&id, false, false)
     }
 
@@ -2431,5 +2479,41 @@ steps:
         let accepted = home.call("proposal_accept", json!({"id": pid})).unwrap();
         assert_eq!(accepted["version"], 1);
         assert_eq!(accepted["status"], "accepted");
+    }
+
+    #[test]
+    fn whet_r23_proposal_submit_exact_boundary_lengths() {
+        use crate::requests::Validate;
+        // Kills foil-summonr-fd6e1bec (proposals.rs:L30): definition.len() == MAX_PROPOSAL_DEFINITION_BYTES.
+        assert!(Submit {
+            definition: "p".repeat(MAX_PROPOSAL_DEFINITION_BYTES),
+            revises_version: None,
+            revises_hash: None,
+        }
+        .validate()
+        .is_ok());
+        assert!(Submit {
+            definition: "p".repeat(MAX_PROPOSAL_DEFINITION_BYTES + 1),
+            revises_version: None,
+            revises_hash: None,
+        }
+        .validate()
+        .is_err());
+
+        // Kills foil-summonr-fd589ae2 (proposals.rs:L40): revises_hash.len() == 128.
+        assert!(Submit {
+            definition: "ritual: ok".into(),
+            revises_version: Some(1),
+            revises_hash: Some("h".repeat(128)),
+        }
+        .validate()
+        .is_ok());
+        assert!(Submit {
+            definition: "ritual: ok".into(),
+            revises_version: Some(1),
+            revises_hash: Some("h".repeat(129)),
+        }
+        .validate()
+        .is_err());
     }
 }

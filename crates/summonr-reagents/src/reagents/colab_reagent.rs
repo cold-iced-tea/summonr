@@ -103,18 +103,24 @@ fn validate_remote_path(p: &str) -> Result<String, Fail> {
     Ok(trimmed.to_string())
 }
 
-fn validate_proxy_url(raw: &str) -> Result<String, Fail> {
-    let parsed = url::Url::parse(raw).map_err(|_| Fail::Failed("colab runtime returned an invalid proxy URL".into()))?;
+fn validate_proxy_url(raw: &str, cfg: Option<&crate::util::Config>) -> Result<String, Fail> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| Fail::Failed("colab runtime returned an invalid proxy URL".into()))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(Fail::Failed("colab runtime proxy URL must not embed credentials".into()));
+        return Err(Fail::Failed(
+            "colab runtime proxy URL must not embed credentials".into(),
+        ));
     }
     let is_loopback = matches!(
         parsed.host_str(),
         Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
     );
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
-        return Err(Fail::Failed("colab runtime proxy URL must use https://".into()));
+        return Err(Fail::Failed(
+            "colab runtime proxy URL must use https://".into(),
+        ));
     }
+    crate::reagents::http_reagent::check_egress(cfg, &parsed)?;
     Ok(raw.trim_end_matches('/').to_string())
 }
 
@@ -227,7 +233,7 @@ fn fetch_runtime_connection(
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
         .ok_or_else(|| Fail::Failed("get_runtime response missing connectionInfo.token".into()))?;
-    Ok((validate_proxy_url(url)?, token.to_string()))
+    Ok((validate_proxy_url(url, auth.config)?, token.to_string()))
 }
 
 fn is_retryable_capacity(msg: &str) -> bool {
@@ -448,35 +454,59 @@ fn acquire_runtime(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Re
     }))
 }
 
+fn read_bounded_regular_file(local_path: &Path, max_bytes: usize) -> Result<Vec<u8>, Fail> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(local_path)
+        .map_err(|e| Fail::Failed(format!("cannot open `{}`: {e}", local_path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| Fail::Failed(format!("cannot stat `{}`: {e}", local_path.display())))?;
+    if !meta.is_file() {
+        return Err(Fail::Invalid(format!(
+            "colab.upload local_path `{}` must be a regular file",
+            local_path.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(Fail::Invalid(format!(
+            "colab.upload file exceeds 50 MiB limit ({} bytes)",
+            meta.len()
+        )));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Fail::Failed(format!("cannot read `{}`: {e}", local_path.display())))?;
+    if bytes.len() > max_bytes {
+        return Err(Fail::Invalid("colab.upload file exceeds 50 MiB limit".into()));
+    }
+    Ok(bytes)
+}
+
+fn colab_http_agent(rem: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout_connect(rem.min(Duration::from_secs(30)))
+        .timeout(rem)
+        .build()
+}
+
 fn upload(colab: &ColabConfig, mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Result<Value, Fail> {
     let runtime = args["runtime"].as_str().unwrap_or("");
     let local_arg = args["local_path"].as_str().unwrap_or("");
     let remote_path = validate_remote_path(args["remote_path"].as_str().unwrap_or(""))?;
     let local_path = resolve_under_root(&colab.upload_root, local_arg, true)?;
 
-    let meta = std::fs::metadata(&local_path)
-        .map_err(|e| Fail::Failed(format!("cannot stat `{}`: {e}", local_path.display())))?;
-    if meta.len() as usize > MAX_TRANSFER_BYTES {
-        return Err(Fail::Invalid(format!(
-            "colab.upload file exceeds 50 MiB limit ({} bytes)",
-            meta.len()
-        )));
-    }
-    let bytes = std::fs::read(&local_path)
-        .map_err(|e| Fail::Failed(format!("cannot read `{}`: {e}", local_path.display())))?;
-    if bytes.len() > MAX_TRANSFER_BYTES {
-        return Err(Fail::Invalid("colab.upload file exceeds 50 MiB limit".into()));
-    }
+    let bytes = read_bounded_regular_file(&local_path, MAX_TRANSFER_BYTES)?;
     let digest = sha256_hex(&bytes);
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let (proxy_url, proxy_token) = fetch_runtime_connection(mcp, runtime, auth)?;
     let target = format!("{proxy_url}/api/contents/{remote_path}");
     let rem = remaining_timeout(auth)?.unwrap_or(Duration::from_secs(120));
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(rem.min(Duration::from_secs(30)))
-        .timeout(rem)
-        .build();
+    let agent = colab_http_agent(rem);
     let body = json!({
         "type": "file",
         "format": "base64",
@@ -516,11 +546,7 @@ fn download(colab: &ColabConfig, mcp: &McpReagentConfig, args: &Value, auth: &Au
     let (proxy_url, proxy_token) = fetch_runtime_connection(mcp, runtime, auth)?;
     let target = format!("{proxy_url}/files/{remote_path}");
     let rem = remaining_timeout(auth)?.unwrap_or(Duration::from_secs(120));
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(rem.min(Duration::from_secs(30)))
-        .timeout(rem)
-        .build();
+    let agent = colab_http_agent(rem);
     let resp = agent
         .get(&target)
         .set("X-Colab-Runtime-Proxy-Token", &proxy_token)
@@ -890,5 +916,67 @@ mod tests {
         assert!(matches!(err, Fail::Denied(_)), "expected Denied, got {err:?}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn colab_security_egress_no_ambient_proxy_and_bounded_regular_file_upload() {
+        // 1. validate_proxy_url enforces http_reagent::check_egress.
+        let mut private_cfg = crate::util::Config::default();
+        private_cfg.egress.block_private_ips = true;
+        let err_loopback = validate_proxy_url("http://127.0.0.1:9999", Some(&private_cfg))
+            .expect_err("egress block_private_ips must block loopback proxy_url");
+        assert!(
+            matches!(err_loopback, Fail::Denied(_)),
+            "expected Denied for loopback, got {err_loopback:?}"
+        );
+
+        let mut allow_cfg = crate::util::Config::default();
+        allow_cfg.egress.block_private_ips = false;
+        allow_cfg.egress.allow_hosts = vec!["allowed.colab.example".into()];
+        let err_evil = validate_proxy_url("https://evil.example/proxy", Some(&allow_cfg))
+            .expect_err("egress allow_hosts must block non-allowlisted proxy_url");
+        assert!(
+            matches!(err_evil, Fail::Denied(_)),
+            "expected Denied for non-allowlisted host, got {err_evil:?}"
+        );
+        let ok_url = validate_proxy_url("https://allowed.colab.example/", Some(&allow_cfg))
+            .expect("allowlisted https proxy_url should pass");
+        assert_eq!(ok_url, "https://allowed.colab.example");
+
+        // 2. read_bounded_regular_file rejects FIFOs (without hanging), directories,
+        // symlinks (O_NOFOLLOW), and oversized files.
+        let dir = summonr_test_support::TempDir::new("summonr-colab-upload-sec");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("pipe.fifo");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        let err_fifo = read_bounded_regular_file(&fifo, 1024)
+            .expect_err("FIFO must be rejected immediately without hanging");
+        assert!(
+            matches!(err_fifo, Fail::Invalid(_)),
+            "expected Invalid for FIFO, got {err_fifo:?}"
+        );
+
+        let err_dir = read_bounded_regular_file(&dir, 1024)
+            .expect_err("directory must be rejected");
+        assert!(matches!(err_dir, Fail::Invalid(_)));
+
+        let reg = dir.join("ok.bin");
+        std::fs::write(&reg, b"0123456789").unwrap();
+        let link = dir.join("sym.bin");
+        std::os::unix::fs::symlink(&reg, &link).unwrap();
+        assert!(
+            read_bounded_regular_file(&link, 1024).is_err(),
+            "symlink must be rejected by O_NOFOLLOW"
+        );
+
+        let err_big = read_bounded_regular_file(&reg, 5)
+            .expect_err("file exceeding max_bytes must be rejected");
+        assert!(matches!(err_big, Fail::Invalid(_)));
+
+        let got = read_bounded_regular_file(&reg, 10).unwrap();
+        assert_eq!(got, b"0123456789");
     }
 }

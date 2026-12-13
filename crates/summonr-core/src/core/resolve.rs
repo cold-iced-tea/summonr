@@ -55,8 +55,8 @@ impl Core {
     }
 
     pub(super) fn load_file(&self, path: &Path) -> Result<Ritual, RpcErr> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        let who = principal::require_principal()?;
+        let text = self.read_host_file(&who, path)?;
         let mut def = ritual::parse_definition(path, &text)
             .map_err(|e| RpcErr::invalid(format!("{}: {e}", path.display())))?;
         ritual::prepare(
@@ -72,28 +72,23 @@ impl Core {
         self.compile_as(p, None)
     }
 
-    /// Compile an inline definition. With `familiar` (its caller and allowed
-    /// rituals), `ritual:` steps resolve only against those rituals, and any
-    /// other name answers as missing, in the familiar's words.
+    /// Compile an inline definition. `ritual:` child steps resolve only against
+    /// rituals the active principal is authorized to run (`Act::Run`), hiding
+    /// out-of-scope children as missing (and in the familiar's words when
+    /// `familiar` is `Some`).
     pub(crate) fn compile_as(&self, p: Value, familiar: Option<&str>) -> Result<Value, RpcErr> {
         let p: requests::Compile = decode(p)?;
         let all = self.resolver();
-        let principal_who = if familiar.is_some() {
-            Some(principal::require_principal()?)
-        } else {
-            None
-        };
+        let principal_who = principal::require_principal()?;
         let missing = std::cell::RefCell::new(None::<String>);
         let resolver = |n: &str, v: Option<u32>| {
-            let found = match principal_who.as_ref() {
-                Some(p_who)
-                    if self
-                        .authorize(p_who, &principal::Act::Run { ritual: n })
-                        .is_err() =>
-                {
-                    None
-                }
-                _ => all(n, v),
+            let found = if self
+                .authorize(&principal_who, &principal::Act::Run { ritual: n })
+                .is_err()
+            {
+                None
+            } else {
+                all(n, v)
             };
             if found.is_none() {
                 missing.borrow_mut().get_or_insert_with(|| n.to_string());
@@ -207,7 +202,7 @@ impl Core {
     ) -> Result<Resolved, RpcErr> {
         let principal = principal::require_principal()?;
         if !standing_grants {
-            for child in self.call_tree(&def) {
+            for child in self.call_tree(&def)? {
                 self.authorize(&principal, &principal::Act::Run { ritual: &child })?;
             }
         }
@@ -221,6 +216,9 @@ impl Core {
         }
         if let Some(t) = &spec.limits.time {
             crate::util::parse_duration(t).map_err(RpcErr::invalid)?;
+        }
+        if let Some(ct) = &spec.limits.cleanup_time {
+            crate::util::parse_duration(ct).map_err(RpcErr::invalid)?;
         }
         let effects =
             ritual::validate_ritual(&def, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
@@ -283,6 +281,17 @@ impl Core {
                 .transpose()
                 .map_err(RpcErr::invalid)?;
             def.mana.time = Some(format!("{}ms", lower(existing, Some(incoming)).unwrap()));
+        }
+        if let Some(ct) = &spec.limits.cleanup_time {
+            let incoming = crate::util::parse_duration(ct).map_err(RpcErr::invalid)?;
+            let existing = def
+                .mana
+                .cleanup_time
+                .as_deref()
+                .map(crate::util::parse_duration)
+                .transpose()
+                .map_err(RpcErr::invalid)?;
+            def.mana.cleanup_time = Some(format!("{}ms", lower(existing, Some(incoming)).unwrap()));
         }
         let inputs = ritual::resolve_inputs(&def, &spec.args).map_err(RpcErr::invalid)?;
         if signed::is_agent(&spec.caller) {

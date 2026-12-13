@@ -1,7 +1,7 @@
 import io
 import json
 import unittest
-from summonr import Ritual, Str, Int, List, Object
+from summonr import Ritual, Str, Int, List, Object, contains
 
 
 class BuilderTests(unittest.TestCase):
@@ -86,6 +86,42 @@ class BuilderTests(unittest.TestCase):
         d=r.definition()
         self.assertEqual(d['steps'][0]['model']['abstain_if'],'output.label == "abstain"')
         self.assertEqual(d['steps'][0]['model']['prompt'],'${inputs.text}')
+
+    def test_r20_0005_escapes_template_injection_rejects_dup_ids_accepts_object_and_missing_select(self):
+        r = Ritual('demo', reagents={'file': {'version': 1}})
+        # Literal `${...}` strings must be escaped to `$${...}` so they cannot inject templates.
+        r.op('file.read', id='step1', path='${inputs.secret}')
+        step = r.definition()['steps'][0]
+        self.assertEqual(step['arguments']['path'], '$${inputs.secret}')
+        # Reagent dict missing 'select' must be populated cleanly without KeyError.
+        self.assertEqual(r.definition()['reagents']['file']['select'], ['read'])
+        self.assertEqual(r.definition()['reagents']['file']['version'], 1)
+
+        # Duplicate explicit step IDs must be rejected.
+        with self.assertRaises(ValueError):
+            r.call('other', id='step1', path='second')
+
+        # Object() and Object({...}) inputs must be accepted.
+        r.input('bare_cfg', Object())
+        self.assertEqual(r.definition()['inputs']['bare_cfg'], {'type': 'object'})
+        r.input('typed_cfg', Object({'a': {'type': 'string'}}), user_only=True)
+        self.assertEqual(
+            r.definition()['inputs']['typed_cfg'],
+            {
+                'type': 'object',
+                'user_only': True,
+                'schema': {
+                    'type': 'object',
+                    'required': ['a'],
+                    'additionalProperties': False,
+                    'properties': {'a': {'type': 'string'}},
+                },
+            },
+        )
+
+        # Literal-only helper expressions (owner=None) must work inside when().
+        with r.when(contains('hello', 'ell')):
+            r.data.value(1, id='lit_expr_ok')
 
 
 if __name__=='__main__':unittest.main()

@@ -140,8 +140,8 @@ impl BatchCounts {
             unverified: outcome(Outcome::Unverified),
             selected,
             processed,
-            remaining: selected - processed,
-            interrupted: items.len() - processed,
+            remaining: selected.saturating_sub(processed),
+            interrupted: items.len().saturating_sub(processed),
             returned: outcome(Outcome::Returned),
             abstained: outcome(Outcome::Abstained),
             invalid: outcome(Outcome::Invalid),
@@ -252,5 +252,50 @@ mod tests {
         };
         let c = BatchCounts::from_items(2, &[item(vec![applied]), item(vec![simulated])]);
         assert_eq!((c.simulated, c.applied), (1, 1));
+    }
+
+    #[test]
+    fn bb_r19_0005_batch_counts_does_not_underflow_when_processed_exceeds_selected() {
+        let item = BatchItem {
+            item: "i".into(),
+            status: Outcome::Returned,
+            error: None,
+            outputs: Map::new(),
+            steps: BTreeMap::new(),
+            effects: vec![],
+            interrupted: false,
+        };
+        let c = BatchCounts::from_items(0, &[item.clone(), item]);
+        assert_eq!(c.selected, 0);
+        assert_eq!(c.processed, 2);
+        assert_eq!(c.remaining, 0);
+        assert_eq!(c.interrupted, 0);
+    }
+
+    #[test]
+    fn whet_r31_batch_counts_tallies_exact_outcome_buckets() {
+        // Kills foil-summonr-ef8f6317 (L112: i.status == o -> i.status != o)
+        let mk = |status| BatchItem {
+            item: "i".into(),
+            status,
+            error: None,
+            outputs: Map::new(),
+            steps: BTreeMap::new(),
+            effects: vec![],
+            interrupted: false,
+        };
+        let c = BatchCounts::from_items(
+            3,
+            &[
+                mk(Outcome::Returned),
+                mk(Outcome::Failed),
+                mk(Outcome::Abstained),
+            ],
+        );
+        assert_eq!(c.returned, 1);
+        assert_eq!(c.failed, 1);
+        assert_eq!(c.abstained, 1);
+        assert_eq!(c.invalid, 0);
+        assert_eq!(c.unverified, 0);
     }
 }

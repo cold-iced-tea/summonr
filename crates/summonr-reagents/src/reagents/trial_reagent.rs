@@ -252,4 +252,11 @@ mod tests {
         let tail2 = out2["tail"].as_str().unwrap();
         assert_eq!(tail2, "GH=|AWS=|SSH=/tmp/fake-ssh-agent.sock", "allowlisted var missing: {tail2}");
     }
+
+    #[test]
+    fn whet_r33_trial_schema_matches_run_only() {
+        // Kills foil-summonr-4cd704bf (L87: (name == "run").then(...) -> !=)
+        assert!(Trial.schema("run").is_some());
+        assert!(Trial.schema("other").is_none());
+    }
 }

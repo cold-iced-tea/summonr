@@ -2361,3 +2361,83 @@ costs:
         let refused = run.charge_price("c", "dirs.calc", &json!({})).unwrap_err();
         assert!(matches!(refused, Fail::Exhausted(_)), "{refused:?}");
     }
+
+    #[test]
+    fn bb_r19_0006_taint_checks_fail_closed_and_hold_preserves_parent_outputs() {
+        let scope = Scope {
+            inputs: json!({}),
+            frames: vec![Frame::default()],
+            input_tainted: HashSet::new(),
+            caller_abstained: false,
+            input_abstain: HashSet::new(),
+            input_partial_failure: HashSet::new(),
+            input_secret: HashSet::new(),
+            withheld_read: WithheldRead::default(),
+            data_bytes: 1024 * 1024,
+        };
+
+        // 1. Malformed template syntax must fail CLOSED (true) for all three IFC checks.
+        let malformed = json!("${steps.model_out.output");
+        assert!(scope.value_is_model_tainted(&malformed));
+        assert!(scope.value_is_abstain_marked(&malformed));
+        assert!(scope.value_is_partial_failure(&malformed));
+
+        // 2. Deeply nested JSON (>64 levels) must fail CLOSED without stack overflow.
+        let mut deep = json!("safe");
+        for _ in 0..80 {
+            deep = json!([deep]);
+        }
+        assert!(scope.value_is_model_tainted(&deep));
+        assert!(scope.value_is_abstain_marked(&deep));
+        assert!(scope.value_is_partial_failure(&deep));
+
+        // 3. Valid untainted template remains false.
+        let clean = json!("hello ${inputs.name}");
+        assert!(!scope.value_is_model_tainted(&clean));
+        assert!(!scope.value_is_abstain_marked(&clean));
+        assert!(!scope.value_is_partial_failure(&clean));
+
+        // 4. Held write inside a nested `each` loop preserves enclosing parent-frame outputs.
+        let f = Fixture::new();
+        let root = f.root.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let def = definition(json!({
+            "ritual": "nested-hold-parent-outputs",
+            "reagents": {"file": {"select": ["write_text"]}, "data": {"select": ["trim"]}},
+            "steps": [
+                {"id": "outer_step", "operation": "data.trim", "arguments": {"text": " parent_val "}},
+                {
+                    "id": "loop",
+                    "each": "x in [\"a\"]",
+                    "steps": [
+                        {
+                            "id": "w",
+                            "operation": "file.write_text",
+                            "hold": true,
+                            "arguments": {"root": root_str, "path": "out.txt", "text": "${x}"}
+                        }
+                    ]
+                }
+            ]
+        }));
+        let mut run = f.run(def, None);
+        run.grants = Arc::new(vec![crate::reagent::need(
+            "file",
+            "write_text",
+            &[("root", &root_str)],
+            &[],
+        )]);
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Returned, "{:?}", fin.error);
+        let db = f.core.db.lock().unwrap();
+        let because_raw: String = db
+            .query_row("SELECT because FROM petitions LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let because: Value = serde_json::from_str(&because_raw).unwrap();
+        assert_eq!(
+            because["outer_step"],
+            json!("parent_val"),
+            "held write in nested loop must preserve outer_step in because: {because}"
+        );
+    }

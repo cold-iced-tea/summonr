@@ -12,6 +12,10 @@ pub use summonr_proto::config::{
     DEFAULT_SIGHT_MAX_BYTES as DEFAULT_MAX_BYTES,
     DEFAULT_SIGHT_MAX_PER_STEP as DEFAULT_MAX_PER_STEP,
 };
+/// Maximum allowed image width or height in pixels (prevents decompression bombs).
+pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
+/// Maximum allowed total pixel area `width * height` (100 megapixels).
+pub const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 
 const TOOLS: &[ToolSpec] = &[ToolSpec::read(
     "sight",
@@ -40,7 +44,7 @@ pub fn sniff(b: &[u8]) -> Result<(&'static str, u32, u32), Fail> {
     let be32 = |i: usize| b.get(i..i + 4).map(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]));
     let le24 = |i: usize| b.get(i..i + 3).map(|x| u32::from(x[0]) | u32::from(x[1]) << 8 | u32::from(x[2]) << 16);
     let (mime, w, h) = if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        if b.get(12..16) != Some(b"IHDR") {
+        if b.get(8..12) != Some(&[0, 0, 0, 13]) || b.get(12..16) != Some(b"IHDR") {
             return Err(unsupported());
         }
         ("image/png", be32(16), be32(20))
@@ -76,7 +80,18 @@ pub fn sniff(b: &[u8]) -> Result<(&'static str, u32, u32), Fail> {
         return Err(unsupported());
     };
     match (w, h) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => Ok((mime, w, h)),
+        (Some(w), Some(h)) if w > 0 && h > 0 => {
+            let area = u64::from(w).checked_mul(u64::from(h));
+            if w > MAX_IMAGE_DIMENSION
+                || h > MAX_IMAGE_DIMENSION
+                || area.is_none_or(|px| px > MAX_IMAGE_PIXELS)
+            {
+                return Err(Fail::Invalid(format!(
+                    "image dimensions {w}x{h} exceed maximum allowed pixel limits"
+                )));
+            }
+            Ok((mime, w, h))
+        }
         _ => Err(unsupported()),
     }
 }
@@ -85,14 +100,17 @@ pub fn sniff(b: &[u8]) -> Result<(&'static str, u32, u32), Fail> {
 fn jpeg_dimensions(b: &[u8]) -> Option<(u32, u32)> {
     let mut i = 2;
     loop {
-        while *b.get(i)? != 0xff {
-            i += 1;
+        if *b.get(i)? != 0xff {
+            return None;
         }
         while *b.get(i)? == 0xff {
             i += 1;
         }
         let marker = *b.get(i)?;
         i += 1;
+        if marker == 0x00 {
+            return None;
+        }
         if marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
             continue;
         }
@@ -100,13 +118,16 @@ fn jpeg_dimensions(b: &[u8]) -> Option<(u32, u32)> {
             return None;
         }
         let len = usize::from(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]));
+        if len < 2 || i.checked_add(len).is_none_or(|end| end > b.len()) {
+            return None;
+        }
         if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            if len < 8 {
+                return None;
+            }
             let h = u32::from(u16::from_be_bytes([*b.get(i + 3)?, *b.get(i + 4)?]));
             let w = u32::from(u16::from_be_bytes([*b.get(i + 5)?, *b.get(i + 6)?]));
             return Some((w, h));
-        }
-        if len < 2 {
-            return None;
         }
         i += len;
     }
@@ -118,7 +139,10 @@ fn read_image_bytes(root: &str, path: &str, max: u64, auth: Option<&Authority>) 
     let (parent, leaf) = open_parent_and_leaf(root, path)?;
     let mut file = open_at(&parent, leaf, false)?;
     let st = fstat_fd(&file, leaf)?;
-    if (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size as u64 > max {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(Fail::Invalid(format!("`{leaf}` is not a regular file")));
+    }
+    if st.st_size < 0 || st.st_size as u64 > max {
         return Err(Fail::Invalid(format!(
             "image is {} bytes, over the {max}-byte limit",
             st.st_size
@@ -140,7 +164,12 @@ pub fn load_verified(handle: &Value, max_bytes: u64) -> Result<Vec<u8>, Fail> {
             .and_then(Value::as_str)
             .ok_or_else(|| Fail::Invalid(format!("image handle lacks `{k}`")))
     };
-    let (root, path, sha) = (field("root")?, field("path")?, field("sha256")?);
+    let (root, path, sha, expected_mime) = (
+        field("root")?,
+        field("path")?,
+        field("sha256")?,
+        field("mime")?,
+    );
     let data = match read_image_bytes(root, path, max_bytes, None) {
         // The handle was issued within the limit; a file now over it is not
         // the file that was read.
@@ -159,6 +188,17 @@ pub fn load_verified(handle: &Value, max_bytes: u64) -> Result<Vec<u8>, Fail> {
     };
     if crate::util::sha256_hex(&data) != sha {
         return Err(Fail::Failed(format!("stale image `{path}`: contents changed since it was read")));
+    }
+    let (actual_mime, _, _) = sniff(&data).map_err(|e| {
+        Fail::Failed(format!(
+            "stale image `{path}`: no longer a valid image ({})",
+            e.message()
+        ))
+    })?;
+    if actual_mime != expected_mime {
+        return Err(Fail::Failed(format!(
+            "stale image `{path}`: MIME type changed from `{expected_mime}` to `{actual_mime}`"
+        )));
     }
     Ok(data)
 }
@@ -465,5 +505,73 @@ pub(crate) mod tests {
             Err(Fail::Failed(m)) => assert!(m.contains("stale image"), "{m}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn bb_r18_0005_refuses_fifo_decompression_bombs_polyglot_jpeg_and_mime_spoof() {
+        // 1. Named FIFO must be refused as non-regular file (never blocks or reads).
+        let dir = tmp();
+        let root = dir.to_str().unwrap();
+        let fifo_path = dir.join("pipe.png");
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        match read_image_bytes(root, "pipe.png", DEFAULT_MAX_BYTES, None) {
+            Err(Fail::Invalid(m)) => assert!(m.contains("not a regular file"), "{m}"),
+            other => panic!("expected non-regular file refusal, got {other:?}"),
+        }
+
+        // 2. 24-byte PNG declaring u32::MAX x u32::MAX pixels must be rejected.
+        let mut png_bomb = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_bomb.extend_from_slice(&u32::MAX.to_be_bytes());
+        png_bomb.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(sniff(&png_bomb), Err(Fail::Invalid(_))));
+
+        // 3. 30-byte WebP VP8X declaring 16777216 x 16777216 pixels must be rejected.
+        let mut webp_bomb = b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+        webp_bomb.extend_from_slice(&[0x00, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        assert!(matches!(sniff(&webp_bomb), Err(Fail::Invalid(_))));
+
+        // 4. JPEG with polyglot non-0xFF bytes between markers must be rejected.
+        let polyglot_jpeg = vec![
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, // APP0 len=2
+            b'J', b'U', b'N', b'K', // polyglot garbage between markers
+            0xff, 0xc0, 0x00, 0x08, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01,
+        ];
+        assert!(sniff(&polyglot_jpeg).is_err());
+
+        // 5. JPEG with truncated SOF (len < 8 or extending past EOF) must be rejected.
+        let trunc_sof = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x07, 0x08, 0x00, 0x01, 0x00, 0x01];
+        assert!(sniff(&trunc_sof).is_err());
+
+        // 6. load_verified rejects handle whose MIME disagrees with actual bytes.
+        std::fs::write(dir.join("real.png"), PNG_1X1).unwrap();
+        let mut forged_handle = json!({
+            "kind": "image",
+            "root": root,
+            "path": "real.png",
+            "sha256": crate::util::sha256_hex(PNG_1X1),
+            "mime": "image/jpeg",
+            "bytes": PNG_1X1.len(),
+            "width": 1,
+            "height": 1,
+        });
+        assert!(matches!(
+            load_verified(&forged_handle, DEFAULT_MAX_BYTES),
+            Err(Fail::Failed(m)) if m.contains("MIME type changed")
+        ));
+        forged_handle["mime"] = json!("image/png");
+        assert_eq!(load_verified(&forged_handle, DEFAULT_MAX_BYTES).unwrap(), PNG_1X1);
+    }
+
+    #[test]
+    fn whet_r33_sniff_rejects_png_with_wrong_ihdr_len() {
+        // Kills foil-summonr-54fc9b5a (L47: b.get(8..12) != Some(&[0,0,0,13]) || b.get(12..16) != Some(b"IHDR") -> &&)
+        let mut bad_png = Vec::new();
+        bad_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bad_png.extend_from_slice(&[0, 0, 0, 14]); // invalid IHDR length (must be 13)
+        bad_png.extend_from_slice(b"IHDR");
+        bad_png.extend_from_slice(&1u32.to_be_bytes());
+        bad_png.extend_from_slice(&1u32.to_be_bytes());
+        assert!(sniff(&bad_png).is_err());
     }
 }

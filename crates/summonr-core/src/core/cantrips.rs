@@ -87,6 +87,14 @@ fn cantrip_owner(familiar: Option<&str>) -> Result<String, RpcErr> {
     })
 }
 
+fn is_local_owner(familiar: Option<&str>) -> Result<bool, RpcErr> {
+    Ok(familiar.is_none()
+        && matches!(
+            principal::require_principal()?,
+            principal::PrincipalId::Owner
+        ))
+}
+
 impl Core {
     /// Learn (save or update) a strictly pure deterministic cantrip in the
     /// caller's isolated namespace. Requires no grants or owner approval
@@ -180,9 +188,10 @@ impl Core {
     ) -> Result<Value, RpcErr> {
         self.storage_health()?;
         let _: requests::Empty = decode(params)?;
-        let filter_owner = match familiar {
-            Some(f) => Some(cantrip_owner(Some(f))?),
-            None => None,
+        let filter_owner = if is_local_owner(familiar)? {
+            None
+        } else {
+            Some(cantrip_owner(familiar)?)
         };
         let db = self.db.lock().unwrap();
         let mut st = db
@@ -223,6 +232,7 @@ impl Core {
     ) -> Result<Value, RpcErr> {
         self.storage_health()?;
         let CastReq { name, args } = decode(params)?;
+        let is_owner = is_local_owner(familiar)?;
         let owner = cantrip_owner(familiar)?;
 
         let row: Option<(String, String, String)> = {
@@ -245,7 +255,7 @@ impl Core {
                     )
                     .optional()
                     .map_err(storage_error)?;
-                if exact.is_some() || familiar.is_some() {
+                if exact.is_some() || !is_owner {
                     exact
                 } else {
                     // Local owner may cast a unique cantrip learned by any familiar.
@@ -315,10 +325,24 @@ impl Core {
     ) -> Result<Value, RpcErr> {
         self.storage_health()?;
         let ForgetReq { name, owner } = decode(params)?;
-        let target_owner = match (familiar, owner) {
-            (Some(f), _) => cantrip_owner(Some(f))?,
-            (None, Some(o)) => o,
-            (None, None) => cantrip_owner(None)?,
+        let is_owner = is_local_owner(familiar)?;
+        let target_owner = if is_owner {
+            match owner {
+                Some(o) => o,
+                None => cantrip_owner(None)?,
+            }
+        } else {
+            let own = cantrip_owner(familiar)?;
+            if let Some(ref requested) = owner {
+                if requested != &own {
+                    return Err(RpcErr::new(
+                        "not_authorized",
+                        4,
+                        format!("cannot forget cantrips owned by `{requested}`"),
+                    ));
+                }
+            }
+            own
         };
         self.db.tx_immediate(|tx| {
             let deleted = tx.execute(
@@ -632,5 +656,49 @@ steps:
             .unwrap();
         assert_eq!(forgot["forgotten"], true);
         assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn whet_r23_cantrip_request_exact_boundary_lengths() {
+        use crate::requests::Validate;
+        // Kills foil-summonr-97152e9f (cantrips.rs:L27): definition.len() == MAX_CANTRIP_DEFINITION_BYTES.
+        assert!(LearnReq {
+            definition: "a".repeat(MAX_CANTRIP_DEFINITION_BYTES),
+        }
+        .validate()
+        .is_ok());
+        assert!(LearnReq {
+            definition: "a".repeat(MAX_CANTRIP_DEFINITION_BYTES + 1),
+        }
+        .validate()
+        .is_err());
+
+        // Kills foil-summonr-c3a1fab6 (cantrips.rs:L47): CastReq name.len() == 128.
+        assert!(CastReq {
+            name: "c".repeat(128),
+            args: Map::new(),
+        }
+        .validate()
+        .is_ok());
+        assert!(CastReq {
+            name: "c".repeat(129),
+            args: Map::new(),
+        }
+        .validate()
+        .is_err());
+
+        // Kills foil-summonr-c5698e2e (cantrips.rs:L64): ForgetReq name.len() == 128.
+        assert!(ForgetReq {
+            name: "f".repeat(128),
+            owner: None,
+        }
+        .validate()
+        .is_ok());
+        assert!(ForgetReq {
+            name: "f".repeat(129),
+            owner: None,
+        }
+        .validate()
+        .is_err());
     }
 }

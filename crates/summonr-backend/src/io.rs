@@ -164,8 +164,41 @@ impl Gated {
         Self { policy: Gate::Sealed, inner }
     }
 
+    fn is_remote_git(operation: &str) -> bool {
+        matches!(
+            operation,
+            "git.push" | "git.delete_remote_branch" | "git.fetch" | "git.remote_head"
+        )
+    }
+
     fn local(operation: &str) -> bool {
-        matches!(operation.split('.').next(), Some("git" | "file" | "trial" | "cmd"))
+        match operation.split_once('.') {
+            Some(("git", op)) => matches!(
+                op,
+                "repos"
+                    | "log"
+                    | "status"
+                    | "ahead_behind"
+                    | "merged"
+                    | "head"
+                    | "worktrees"
+                    | "branches"
+                    | "info"
+                    | "worktree_for"
+                    | "branch_exists"
+                    | "cleanup_plan"
+                    | "merge_ff"
+                    | "delete_branch"
+                    | "remove_worktree"
+                    | "worktree_add"
+                    | "commit"
+                    | "hash_paths"
+                    | "diff"
+                    | "apply_patch"
+            ),
+            Some(("file" | "trial" | "cmd", _)) => true,
+            _ => false,
+        }
     }
 
     /// Only the built-in `data` reagent's pure tools; never a configured
@@ -192,7 +225,8 @@ impl Io for Gated {
         match self.policy {
             Gate::Simulate => is_write(cfg, operation),
             Gate::Sandboxed => {
-                (is_write(cfg, operation) && !Self::local(operation))
+                ((is_write(cfg, operation) || Self::is_remote_git(operation))
+                    && !Self::local(operation))
                     || (self.offline() && is_exec(cfg, operation))
             }
             // Every operation but a pure `data` one is suppressed, so the
@@ -266,7 +300,7 @@ impl Scripted {
         let mut left: Vec<(String, usize)> = self
             .answers
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter(|(_, q)| !q.is_empty())
             .map(|(k, q)| (k.clone(), q.len()))
@@ -277,7 +311,10 @@ impl Scripted {
 
     /// Steps that asked for an answer the script did not have, in order.
     pub fn missed(&self) -> Vec<String> {
-        self.missed.lock().unwrap().clone()
+        self.missed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -305,12 +342,15 @@ impl Io for Scripted {
         let answer = self
             .answers
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(key)
             .and_then(VecDeque::pop_front)
             .or_else(|| self.defaults.get(key).cloned());
         let Some(answer) = answer else {
-            self.missed.lock().unwrap().push(key.to_string());
+            self.missed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(key.to_string());
             return Err(format!("drill gave no answer for model step `{key}`"));
         };
         let content = match answer {
@@ -387,28 +427,74 @@ pub struct Recording {
     inner: Arc<dyn Io>,
     path: PathBuf,
     cassette: Mutex<Cassette>,
+    record_error: Mutex<Option<String>>,
 }
 
 impl Recording {
     /// Saves the empty cassette at once, so an unwritable path fails before
-    /// any step runs. An existing file is replaced only if it is a cassette.
+    /// any step runs. An existing file is replaced only if it is a regular
+    /// cassette file (never a symlink or non-regular file).
     pub fn new(inner: Arc<dyn Io>, path: PathBuf) -> Result<Self, String> {
-        if path.exists() {
-            cassette::load(&path)
-                .map_err(|e| format!("will not record over a file that is not a cassette: {e}"))?;
-        }
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         let cassette = Cassette::default();
-        cassette::save(&path, &cassette).map_err(|e| format!("cannot record to {e}"))?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(format!(
+                        "will not record over a symlink or non-regular file: {}",
+                        path.display()
+                    ));
+                }
+                cassette::load(&path).map_err(|e| {
+                    format!("will not record over a file that is not a cassette: {e}")
+                })?;
+                cassette::save(&path, &cassette).map_err(|e| format!("cannot record to {e}"))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Atomically create the new cassette file with O_CREAT | O_EXCL | O_NOFOLLOW
+                // to prevent symlink TOCTOU overwrite between check and creation.
+                let body = serde_json::to_vec_pretty(&cassette).map_err(|e| e.to_string())?;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true).mode(0o600);
+                #[cfg(unix)]
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                let mut f = opts
+                    .open(&path)
+                    .map_err(|e| format!("cannot record to {}: {e}", path.display()))?;
+                f.write_all(&body)
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&path);
+                        format!("cannot record to {}: {e}", path.display())
+                    })?;
+            }
+            Err(e) => {
+                return Err(format!("cannot record to {}: {e}", path.display()));
+            }
+        }
         Ok(Recording {
             inner,
             path,
             cassette: Mutex::new(cassette),
+            record_error: Mutex::new(None),
         })
+    }
+
+    /// Last cassette persistence error encountered during recording, if any.
+    pub fn record_error(&self) -> Option<String> {
+        self.record_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Append and save under one lock so file order matches call order.
     fn append(&self, entry: Entry) -> Result<(), String> {
-        let mut c = self.cassette.lock().unwrap();
+        let mut c = self
+            .cassette
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         c.entries.push(entry);
         cassette::save(&self.path, &c).map_err(|e| format!("cassette could not be saved: {e}"))
     }
@@ -478,14 +564,18 @@ impl Io for Recording {
             Ok(v) => (Some(v.clone()), None),
             Err(e) => (None, Some(cassette::RecordedError::from_fail(e))),
         };
-        self.append(Entry::Tool {
+        if let Err(err) = self.append(Entry::Tool {
             operation: operation.to_string(),
-            request_hash: cassette::tool_hash(operation, args),
+            request_hash: cassette::tool_hash_with_root(root, operation, args),
             arguments: args.clone(),
             output,
             error,
-        })
-        .map_err(reagent::Fail::Failed)?;
+        }) {
+            *self
+                .record_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
+        }
         result
     }
 }
@@ -523,8 +613,16 @@ impl Replay {
         cassette::load(path).map(Self::new)
     }
 
+    pub fn parse(path: &std::path::Path, text: &str) -> Result<Self, cassette::LoadError> {
+        cassette::parse_str(path, text).map(Self::new)
+    }
+
     fn pop(&self, hash: &str) -> Option<Entry> {
-        self.queues.lock().unwrap().get_mut(hash)?.pop_front()
+        self.queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(hash)?
+            .pop_front()
     }
 
     /// Recorded model calls and read tool calls that were never consumed
@@ -532,7 +630,10 @@ impl Replay {
     /// Recorded writes (always simulated on replay) and pure tools (computed
     /// live on replay) are excluded.
     pub fn unused_entries(&self, cfg: Option<&crate::util::Config>) -> BTreeMap<String, usize> {
-        let queues = self.queues.lock().unwrap();
+        let queues = self
+            .queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for q in queues.values() {
             for entry in q {
@@ -635,7 +736,7 @@ impl Io for Replay {
         }
         reagent::authorize(root, operation, args, auth)?;
         refuse_exec(operation, auth)?;
-        let hash = cassette::tool_hash(operation, args);
+        let hash = cassette::tool_hash_with_root(root, operation, args);
         match self.pop(&hash) {
             Some(Entry::Tool {
                 output: Some(output),
@@ -833,8 +934,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("c.json");
         let rec = Recording::new(Arc::new(Live), path.clone()).unwrap();
-        // A directory where the temp file must go makes the next save fail.
-        std::fs::create_dir(dir.join("c.json.tmp")).unwrap();
+        // Removing the parent directory makes the next cassette save fail.
+        std::fs::remove_dir_all(&dir).unwrap();
         let selected = Mutex::new(HashSet::new());
         let auth = reagent::Authority {
             grants: &[],
@@ -843,19 +944,19 @@ mod tests {
             selected: &selected,
             expected_digest: None,
             config: None, summon_id: None, floor: None };
-        // An ungranted read is refused, and the refusal is recorded.
+        // An ungranted read is refused: the denial must never be discarded,
+        // and the cassette save failure is surfaced via record_error().
         match rec.call(
             None,
             "http.get_text",
             &json!({"url":"http://127.0.0.1:9/x"}),
             &auth,
         ) {
-            Err(reagent::Fail::Failed(m)) => {
-                assert!(m.starts_with("cassette could not be saved"), "{m}");
-            }
-            other => panic!("expected save failure, got {other:?}"),
+            Err(reagent::Fail::Denied(_)) => {}
+            other => panic!("expected preserved denial, got {other:?}"),
         }
-        std::fs::remove_dir_all(&dir).ok();
+        let rec_err = rec.record_error().expect("save failure must be recorded");
+        assert!(rec_err.starts_with("cassette could not be saved"), "{rec_err}");
     }
 
     fn auth_with<'a>(
@@ -871,14 +972,18 @@ mod tests {
             config: None, summon_id: None, floor: None }
     }
 
-    fn tool_entry(op: &str, args: Value, output: Value) -> Entry {
+    fn tool_entry_with_root(root: Option<&str>, op: &str, args: Value, output: Value) -> Entry {
         Entry::Tool {
             operation: op.into(),
-            request_hash: cassette::tool_hash(op, &args),
+            request_hash: cassette::tool_hash_with_root(root, op, &args),
             arguments: args,
             output: Some(output),
             error: None,
         }
+    }
+
+    fn tool_entry(op: &str, args: Value, output: Value) -> Entry {
+        tool_entry_with_root(None, op, args, output)
     }
 
     #[test]
@@ -1007,8 +1112,8 @@ mod tests {
         let read = json!({"message":"001"});
         let c = Cassette {
             entries: vec![
-                tool_entry("mail.search", search.clone(), json!([{"id":"001"}])),
-                tool_entry("mail.read", read.clone(), json!({"id":"001","body":"body"})),
+                tool_entry_with_root(Some(rootstr), "mail.search", search.clone(), json!([{"id":"001"}])),
+                tool_entry_with_root(Some(rootstr), "mail.read", read.clone(), json!({"id":"001","body":"body"})),
             ],
             ..Cassette::default()
         };
@@ -1326,5 +1431,112 @@ mod tests {
         assert_eq!(r2.content, "recovered");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn r22_0002_sandboxed_simulates_remote_git_and_allows_local_git() {
+        let gated = Gated::sandboxed(Arc::new(Live));
+        assert!(!gated.offline());
+        // Remote git mutations and remote reads must be simulated under Gate::Sandboxed
+        assert!(gated.simulates("git.push", None));
+        assert!(gated.simulates("git.delete_remote_branch", None));
+        assert!(gated.simulates("git.fetch", None));
+        assert!(gated.simulates("git.remote_head", None));
+        // Local git mutations remain local under Gate::Sandboxed
+        assert!(!gated.simulates("git.commit", None));
+        assert!(!gated.simulates("git.apply_patch", None));
+        assert!(!gated.simulates("git.merge_ff", None));
+    }
+
+    #[test]
+    fn r22_0002_recording_new_rejects_symlinks_and_preserves_call_outcomes() {
+        struct Succeeds;
+        impl Io for Succeeds {
+            fn chat(
+                &self,
+                _base_url: &str,
+                _model: &str,
+                _step: &str,
+                _req: backend::ChatReq,
+            ) -> Result<backend::ChatResp, String> {
+                Err("unused".into())
+            }
+
+            fn call(
+                &self,
+                _root: Option<&str>,
+                _operation: &str,
+                _args: &Value,
+                _auth: &reagent::Authority,
+            ) -> Result<Value, reagent::Fail> {
+                Ok(json!({"executed": true}))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("r22-0002-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Dangling symlink must be rejected by Recording::new (never overwritten)
+        let target = dir.join("victim.txt");
+        let link = dir.join("cassette-link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = Recording::new(Arc::new(Succeeds), link.clone()).err().unwrap();
+        assert!(err.contains("symlink"), "expected symlink error, got: {err}");
+        assert!(!target.exists(), "dangling symlink target must not be created");
+
+        // Symlink to existing non-cassette file must also be rejected
+        std::fs::write(&target, "precious data").unwrap();
+        let err = Recording::new(Arc::new(Succeeds), link.clone()).err().unwrap();
+        assert!(err.contains("symlink"), "expected symlink error, got: {err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious data");
+
+        // Recording::call must preserve executed Ok outcome even when cassette save fails
+        let rec_dir = dir.join("sub");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let rec_path = rec_dir.join("c.json");
+        let rec = Recording::new(Arc::new(Succeeds), rec_path).unwrap();
+        std::fs::remove_dir_all(&rec_dir).unwrap();
+        let selected = Mutex::new(HashSet::new());
+        let auth = auth_with(&[], &selected);
+        let out = rec
+            .call(Some("/work/a"), "http.get_text", &json!({"url": "https://example.com"}), &auth)
+            .expect("executed side-effect outcome must not be discarded on save failure");
+        assert_eq!(out["executed"], true);
+        assert!(rec.record_error().is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn r22_0002_replay_binds_root_into_tool_hash() {
+        let op = "http.get_text";
+        let args = json!({"url": "https://example.com/status"});
+        let c = Cassette {
+            cassette_version: cassette::CASSETTE_VERSION_CURRENT,
+            entries: vec![Entry::Tool {
+                operation: op.into(),
+                request_hash: cassette::tool_hash_with_root(Some("/work/ws-a"), op, &args),
+                arguments: args.clone(),
+                output: Some(json!({"body": "from-ws-a"})),
+                error: None,
+            }],
+        };
+        let replay = Replay::new(c);
+        let grants = vec![reagent::need(
+            "http",
+            "get_text",
+            &[("origin", "https://example.com")],
+            &[],
+        )];
+        let selected = Mutex::new(HashSet::new());
+        let auth = auth_with(&grants, &selected);
+
+        // Different root must NOT match ws-a's recorded tool entry
+        let miss = replay.call(Some("/work/ws-b"), op, &args, &auth);
+        assert!(miss.is_err(), "cross-workspace replay must fail: {miss:?}");
+
+        // Matching root succeeds
+        let hit = replay.call(Some("/work/ws-a"), op, &args, &auth).unwrap();
+        assert_eq!(hit["body"], "from-ws-a");
     }
 }

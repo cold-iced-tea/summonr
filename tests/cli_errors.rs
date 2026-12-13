@@ -403,10 +403,18 @@ fn run_dispatch_phases_order_and_routing() {
     assert_eq!(help_body["ok"], true);
     assert!(help_body["data"]["commands"].is_array());
 
-    // 2. MCP early returns happen before possession check (bad transport & bad clause combos).
-    let mcp_bad_transport = home
+    // 2. Possession boundary runs BEFORE mcp dispatch: a dead SUMMONR_SOCKET fails closed
+    //    with exit 8 rather than dispatching `mcp`; owner sessions still validate mcp syntax (exit 2).
+    let mcp_possessed_dead = home
         .cmd()
         .env("SUMMONR_SOCKET", &dead_sock)
+        .args(["mcp", "http", "127.0.0.1:0", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(mcp_possessed_dead.status.code(), Some(8), "{mcp_possessed_dead:?}");
+
+    let mcp_bad_transport = home
+        .cmd()
         .args(["mcp", "bogus", "--json"])
         .output()
         .unwrap();
@@ -417,7 +425,6 @@ fn run_dispatch_phases_order_and_routing() {
 
     let mcp_bad_clause = home
         .cmd()
-        .env("SUMMONR_SOCKET", &dead_sock)
         .args(["mcp", "http", "--name", "alice", "--json"])
         .output()
         .unwrap();
@@ -2156,4 +2163,46 @@ return:
     assert_eq!(ens["data"]["count"], 2, "{ens}");
     assert!(ens_dir.join(format!("{pure_id}.scry-trace.json")).exists());
     assert!(ens_dir.join(format!("{held_id}.scry-trace.json")).exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn diogenes_0019_0020_dev_full_stdout_and_stderr_never_panic() {
+    use std::fs::OpenOptions;
+    use std::process::{Command, Stdio};
+
+    let Ok(dev_full) = OpenOptions::new().write(true).open("/dev/full") else {
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_summonr");
+
+    // 1. Diogenes 0019: stdout -> /dev/full must exit cleanly (exit 1, never 101 panic).
+    for args in [&["--version"][..], &["help"][..]] {
+        let out_full = dev_full.try_clone().unwrap();
+        let out = Command::new(bin)
+            .args(args)
+            .stdout(Stdio::from(out_full))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let code = out.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(code, 101, "stdout /dev/full panicked for {args:?}: {stderr}");
+        assert_ne!(code, 0, "stdout /dev/full must report non-zero exit for {args:?}");
+        assert!(!stderr.contains("panicked at"), "unexpected panic for {args:?}: {stderr}");
+    }
+
+    // 2. Diogenes 0020: stderr -> /dev/full on CLI error paths must return normal error exit (never 101 panic).
+    for args in [&["no-such-cmd"][..], &["compile", "/nonexistent_xyz_diogenes"][..]] {
+        let err_full = dev_full.try_clone().unwrap();
+        let out = Command::new(bin)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(err_full))
+            .output()
+            .unwrap();
+        let code = out.status.code().unwrap_or(-1);
+        assert_ne!(code, 101, "stderr /dev/full panicked for {args:?}");
+        assert_ne!(code, 0, "stderr /dev/full must preserve error exit for {args:?}");
+    }
 }

@@ -64,9 +64,11 @@ impl From<rusqlite::Error> for RpcErr {
 pub struct Client {
     stream: UnixStream,
     next: u64,
-    signer: Option<(crate::keys::Keypair, crate::keys::PublicKey)>,
+    signer: Option<(std::sync::Arc<crate::keys::Keypair>, crate::keys::PublicKey)>,
     presence_key: Option<std::path::PathBuf>,
 }
+
+const MAX_CORE_PUB_BYTES: u64 = 4096;
 
 pub const VERSION_FIX: &str = "install the same binary everywhere, then `summonr core restart`";
 pub const MCP_AUTOSTART: &str = "SUMMONR_INTERNAL_MCP_AUTOSTART";
@@ -102,24 +104,79 @@ pub(crate) fn binary_path() -> Option<String> {
     path.ok().map(|p| p.to_string_lossy().into_owned())
 }
 
+fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+fn read_bounded_regular_file(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = open_regular_nofollow(path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds maximum size ({max_bytes} bytes)", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds maximum size ({max_bytes} bytes)", path.display()),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 pub(crate) fn open_core_log(paths: &Paths) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
+    let path = paths.state.join("core.log");
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(paths.state.join("core.log"))
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
 }
 
 fn startup_refusal(paths: &Paths, offset: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut log = std::fs::File::open(paths.state.join("core.log")).ok()?;
+    let mut log = open_regular_nofollow(&paths.state.join("core.log")).ok()?;
     log.seek(SeekFrom::Start(offset)).ok()?;
     let mut text = String::new();
     log.take(8192).read_to_string(&mut text).ok()?;
-    // Ignore progress messages preceding the final error from this launch.
-    let (_, message) = text.rsplit_once("summonr core: ")?;
-    Some(message.trim_end().to_string())
+    // Only trust lines that begin with the core's own prefix so embedded
+    // substrings in untrusted stderr cannot spoof a startup refusal, while
+    // preserving multi-line recovery hints emitted by the core itself.
+    let mut start = None;
+    let mut pos = 0usize;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("summonr core: ") {
+            start = Some(pos + "summonr core: ".len());
+        }
+        pos += line.len();
+    }
+    let msg = text[start?..].trim_end();
+    (!msg.is_empty()).then(|| msg.to_string())
 }
 
 pub(crate) fn core_version_info() -> Value {
@@ -251,7 +308,7 @@ impl Client {
             )
         })?;
         let pub_path = paths.config.join("core.pub");
-        let pub_text = std::fs::read_to_string(&pub_path).map_err(|e| {
+        let pub_text = read_bounded_regular_file(&pub_path, MAX_CORE_PUB_BYTES).map_err(|e| {
             RpcErr::new(
                 "not_authenticated",
                 4,
@@ -265,7 +322,7 @@ impl Client {
                 format!("invalid {}: {e}", pub_path.display()),
             )
         })?;
-        self.signer = Some((key, core_pub));
+        self.signer = Some((std::sync::Arc::new(key), core_pub));
         Ok(self)
     }
 
@@ -341,21 +398,51 @@ impl Client {
         .with_signer_from_env(paths)
     }
 
+    fn build_tether_client(&self, summon: &str) -> Result<Client, RpcErr> {
+        let unreachable = |e: String| {
+            RpcErr::new("core_unavailable", 8, format!("cannot tether {summon}: {e}"))
+        };
+        let addr = self
+            .stream
+            .peer_addr()
+            .map_err(|e| unreachable(e.to_string()))?;
+        let path = addr
+            .as_pathname()
+            .ok_or_else(|| unreachable("the core socket has no path".into()))?;
+        let stream = UnixStream::connect(path).map_err(|e| unreachable(e.to_string()))?;
+        Ok(Client {
+            stream,
+            next: 1,
+            signer: self.signer.clone(),
+            presence_key: self.presence_key.clone(),
+        })
+    }
+
     /// Connect to the core, starting it if no socket answers.
     /// Tie `summon` to this process: a second connection waits on it with
     /// `cancel_on_drop`, so if this process ends before the summon does (it
     /// was killed, interrupted, or stopped waiting), the core cancels it.
     pub fn tether(&self, summon: &str) -> Result<(), RpcErr> {
-        let unreachable = |e: String| RpcErr::new("core_unavailable", 8, format!("cannot tether {summon}: {e}"));
-        let addr = self.stream.peer_addr().map_err(|e| unreachable(e.to_string()))?;
-        let path = addr.as_pathname().ok_or_else(|| unreachable("the core socket has no path".into()))?;
-        let stream = UnixStream::connect(path).map_err(|e| unreachable(e.to_string()))?;
-        let mut held = Client { stream, next: 1, signer: None, presence_key: None };
+        let mut held = self.build_tether_client(summon)?;
         let id = summon.to_string();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), RpcErr>>(1);
         std::thread::spawn(move || {
-            let _ = held.call("wait", serde_json::json!({"summon": id, "cancel_on_drop": true}));
+            let res = held.call(
+                "wait",
+                serde_json::json!({"summon": id, "cancel_on_drop": true}),
+            );
+            if let Err(e) = res {
+                let _ = tx.try_send(Err(e.clone()));
+                note_warning(
+                    format!("tether for {id} failed ({}): {}", e.code, e.message),
+                    JSON_OUTPUT.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
         });
-        Ok(())
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(Err(e)) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Connect to an already-serving core socket without spawning a new one.
@@ -578,5 +665,85 @@ impl Client {
             }
         });
         Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn bb_r16_0006_tether_preserves_signer_and_presence_and_hardens_log_pubkey_io() {
+        let root = std::env::temp_dir().join(crate::util::new_id("summonr-rpc-r16"));
+        let paths = Paths {
+            runtime: root.join("run"),
+            state: root.join("state"),
+            config: root.join("config"),
+        };
+        std::fs::create_dir_all(&paths.runtime).unwrap();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        std::fs::create_dir_all(&paths.config).unwrap();
+
+        // 1. open_core_log and startup_refusal reject symlinked core.log.
+        let target = root.join("victim.log");
+        std::fs::write(&target, "summonr core: spoofed\n").unwrap();
+        std::os::unix::fs::symlink(&target, paths.state.join("core.log")).unwrap();
+        assert!(open_core_log(&paths).is_err(), "open_core_log must reject symlink");
+        assert!(startup_refusal(&paths, 0).is_none(), "startup_refusal must reject symlink");
+
+        // 2. startup_refusal ignores embedded `summonr core: ` substrings on untrusted lines.
+        std::fs::remove_file(paths.state.join("core.log")).unwrap();
+        std::fs::write(
+            paths.state.join("core.log"),
+            "ritual stderr: summonr core: spoofed error\n",
+        )
+        .unwrap();
+        assert!(
+            startup_refusal(&paths, 0).is_none(),
+            "embedded substring must not spoof startup_refusal"
+        );
+        std::fs::write(
+            paths.state.join("core.log"),
+            "ritual stderr: summonr core: spoofed\nsummonr core: real startup refusal\n",
+        )
+        .unwrap();
+        assert_eq!(
+            startup_refusal(&paths, 0).as_deref(),
+            Some("real startup refusal")
+        );
+
+        // 3. read_bounded_regular_file rejects symlinks and oversized core.pub.
+        let real_pub = root.join("real.pub");
+        std::fs::write(&real_pub, "ed25519:AAAA").unwrap();
+        let sym_pub = paths.config.join("core.pub");
+        std::os::unix::fs::symlink(&real_pub, &sym_pub).unwrap();
+        assert!(read_bounded_regular_file(&sym_pub, MAX_CORE_PUB_BYTES).is_err());
+        std::fs::remove_file(&sym_pub).unwrap();
+        std::fs::write(&sym_pub, "x".repeat((MAX_CORE_PUB_BYTES + 10) as usize)).unwrap();
+        assert!(read_bounded_regular_file(&sym_pub, MAX_CORE_PUB_BYTES).is_err());
+
+        // 4. Client::build_tether_client preserves signer and presence_key.
+        let sock_path = paths.runtime.join("test.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        let stream = UnixStream::connect(&sock_path).unwrap();
+        let kp = crate::keys::generate();
+        let core_pub = crate::keys::generate().public();
+        let presence = root.join("id_ed25519_sk");
+        let client = Client {
+            stream,
+            next: 1,
+            signer: Some((std::sync::Arc::new(kp), core_pub)),
+            presence_key: Some(presence.clone()),
+        };
+        let tether_client = client.build_tether_client("s-test").unwrap();
+        assert!(tether_client.signer.is_some(), "tether must preserve signer");
+        assert_eq!(
+            tether_client.signer.as_ref().unwrap().1.id(),
+            core_pub.id()
+        );
+        assert_eq!(tether_client.presence_key.as_ref(), Some(&presence));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

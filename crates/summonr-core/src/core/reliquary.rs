@@ -212,7 +212,16 @@ impl Core {
     }
 
     pub(super) fn reliquary_publish(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let eff = self.effective_principal(&who)?;
         let p: PublishArgs = requests::decode_raw(p)?;
+        if !eff.scope.allows_ritual(&p.ritual) {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!("ritual `{}` is outside your scope", p.ritual),
+            ));
+        }
         let (v, h, def) = self
             .load_ritual(&p.ritual, p.version)?
             .ok_or_else(|| self.no_ritual_err(&p.ritual, ""))?;
@@ -225,6 +234,15 @@ impl Core {
         let mut children = Vec::new();
         let mut evidence = Vec::new();
         self.collect_closure(&def, &mut visited, &mut children, &mut evidence)?;
+        for child in &children {
+            if !eff.scope.allows_ritual(&child.name) {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("child ritual `{}` is outside your scope", child.name),
+                ));
+            }
+        }
         if let Some(ev) = self.pack_evidence_for(&p.ritual, v)? {
             evidence.push(ev);
         }
@@ -244,18 +262,31 @@ impl Core {
         };
         let signed = reliquary::sign_pack(&self.key, manifest);
         let pack_json = serde_json::to_string(&signed).unwrap_or_default();
-        self.persisted(self.db.lock().unwrap().execute(
-            "INSERT OR REPLACE INTO reliquary_packs (name, version, hash, author_key, pack_json, created, retracted)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
-            params![
-                signed.manifest.name,
-                signed.manifest.version,
-                signed.manifest_hash,
-                signed.manifest.author_key,
-                pack_json,
-                created,
-            ],
-        ));
+        self.db.tx(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO reliquary_packs (name, version, hash, author_key, pack_json, created, retracted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                params![
+                    signed.manifest.name,
+                    signed.manifest.version,
+                    signed.manifest_hash,
+                    signed.manifest.author_key,
+                    pack_json,
+                    created,
+                ],
+            )?;
+            self.audit_mutation(
+                tx,
+                "reliquary.publish",
+                &signed.manifest.name,
+                json!({
+                    "version": signed.manifest.version,
+                    "hash": signed.manifest_hash,
+                    "children": signed.manifest.children.len(),
+                }),
+            )?;
+            Ok(())
+        })?;
         Ok(json!({
             "pack": signed.manifest.name,
             "version": signed.manifest.version,
@@ -267,22 +298,44 @@ impl Core {
     }
 
     pub(super) fn reliquary_retract(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let eff = self.effective_principal(&who)?;
         let p: RetractArgs = requests::decode_raw(p)?;
+        if !eff.scope.allows_ritual(&p.name) {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!("ritual `{}` is outside your scope", p.name),
+            ));
+        }
         let mut pack = self.load_local_pack(&p.name, p.version)?;
         let reason = p.reason.unwrap_or_else(|| "retracted by author".into());
         pack.manifest.retracted = Some(reason.clone());
         let signed = reliquary::sign_pack(&self.key, pack.manifest);
         let pack_json = serde_json::to_string(&signed).unwrap_or_default();
-        self.persisted(self.db.lock().unwrap().execute(
-            "UPDATE reliquary_packs SET hash=?3, pack_json=?4, retracted=?5 WHERE name=?1 AND version=?2",
-            params![
-                signed.manifest.name,
-                signed.manifest.version,
-                signed.manifest_hash,
-                pack_json,
-                reason,
-            ],
-        ));
+        self.db.tx(|tx| {
+            tx.execute(
+                "UPDATE reliquary_packs SET hash=?3, pack_json=?4, retracted=?5 WHERE name=?1 AND version=?2",
+                params![
+                    signed.manifest.name,
+                    signed.manifest.version,
+                    signed.manifest_hash,
+                    pack_json,
+                    reason,
+                ],
+            )?;
+            self.audit_mutation(
+                tx,
+                "reliquary.retract",
+                &signed.manifest.name,
+                json!({
+                    "version": signed.manifest.version,
+                    "hash": signed.manifest_hash,
+                    "reason": reason,
+                }),
+            )?;
+            Ok(())
+        })?;
         Ok(json!({
             "pack": signed.manifest.name,
             "version": signed.manifest.version,
@@ -326,14 +379,48 @@ impl Core {
     }
 
     pub(super) fn reliquary_local_catalog(&self) -> Result<Value, RpcErr> {
+        self.reliquary_local_catalog_scoped(None)
+    }
+
+    fn reliquary_local_catalog_scoped(
+        &self,
+        scope: Option<&summonr_authority::scope::Scope>,
+    ) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare(
             "SELECT name, version, hash, author_key, pack_json, created, retracted
              FROM reliquary_packs ORDER BY name, version DESC",
         )?;
         let rows = st.query_map([], |r| {
+            let name: String = r.get(0)?;
+            let version: u32 = r.get(1)?;
+            let hash: String = r.get(2)?;
+            let author_key: String = r.get(3)?;
             let pack_json: String = r.get(4)?;
+            let created: i64 = r.get(5)?;
+            let retracted: Option<String> = r.get(6)?;
+            Ok((name, version, hash, author_key, pack_json, created, retracted))
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            let (name, version, hash, author_key, pack_json, created, retracted) = row?;
             let parsed: Option<SignedPack> = serde_json::from_str(&pack_json).ok();
+            if let Some(sc) = scope {
+                if !sc.allows_ritual(&name) {
+                    continue;
+                }
+                let Some(ref pack) = parsed else {
+                    continue;
+                };
+                if !pack
+                    .manifest
+                    .children
+                    .iter()
+                    .all(|c| sc.allows_ritual(&c.name))
+                {
+                    continue;
+                }
+            }
             let (desc, children, evidence) = parsed
                 .map(|p| {
                     (
@@ -343,27 +430,28 @@ impl Core {
                     )
                 })
                 .unwrap_or_default();
-            Ok(json!({
-                "name": r.get::<_, String>(0)?,
-                "version": r.get::<_, u32>(1)?,
-                "hash": r.get::<_, String>(2)?,
-                "author_key": r.get::<_, String>(3)?,
+            items.push(json!({
+                "name": name,
+                "version": version,
+                "hash": hash,
+                "author_key": author_key,
                 "description": desc,
                 "children": children,
                 "evidence": evidence,
-                "created": r.get::<_, i64>(5)?,
-                "retracted": r.get::<_, Option<String>>(6)?,
-            }))
-        })?;
-        let items: Vec<Value> = rows.collect::<Result<_, _>>()?;
+                "created": created,
+                "retracted": retracted,
+            }));
+        }
         Ok(Value::Array(items))
     }
 
     pub(super) fn reliquary_list(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let eff = self.effective_principal(&who)?;
         let p: ListArgs = requests::decode_raw(p)?;
         match p.peer {
             None => {
-                let packs = self.reliquary_local_catalog()?;
+                let packs = self.reliquary_local_catalog_scoped(Some(&eff.scope))?;
                 let db = self.db.lock().unwrap();
                 let mut st = db.prepare("SELECT peer, added FROM reliquary_peers ORDER BY peer")?;
                 let peers: Vec<Value> = st
@@ -374,7 +462,19 @@ impl Core {
                 Ok(json!({"packs": packs, "peers": peers}))
             }
             Some(peer) => {
-                let packs = self.reliquary_send(&peer, "reliquary_catalog", json!({}))?;
+                let raw_packs = self.reliquary_send(&peer, "reliquary_catalog", json!({}))?;
+                let packs = match raw_packs {
+                    Value::Array(arr) => Value::Array(
+                        arr.into_iter()
+                            .filter(|item| {
+                                item.get("name")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|n| eff.scope.allows_ritual(n))
+                            })
+                            .collect(),
+                    ),
+                    other => other,
+                };
                 Ok(json!({"peer": peer, "packs": packs}))
             }
         }
@@ -413,8 +513,32 @@ impl Core {
     }
 
     pub(super) fn reliquary_show(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let eff = self.effective_principal(&who)?;
         let p: PackRefArgs = requests::decode_raw(p)?;
+        if !eff.scope.allows_ritual(&p.name) {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!(
+                    "principal `{who}` is not permitted to inspect reliquary pack `{}`",
+                    p.name
+                ),
+            ));
+        }
         let (pack, key) = self.fetch_verified_pack(p.peer.as_deref(), &p.name, p.version)?;
+        for child in &pack.manifest.children {
+            if !eff.scope.allows_ritual(&child.name) {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!(
+                        "principal `{who}` is not permitted to inspect child ritual `{}` of reliquary pack `{}`",
+                        child.name, pack.manifest.name
+                    ),
+                ));
+            }
+        }
         let effects = self.preview_pack_effects(&pack)?;
         Ok(json!({
             "pack": pack.manifest.name,
@@ -434,8 +558,25 @@ impl Core {
 
     pub(super) fn reliquary_export(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
+        let eff = self.effective_principal(&who)?;
         let p: ExportArgs = requests::decode_raw(p)?;
+        if !eff.scope.allows_ritual(&p.name) {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!("ritual `{}` is outside your scope", p.name),
+            ));
+        }
         let pack = self.load_local_pack(&p.name, p.version)?;
+        for child in &pack.manifest.children {
+            if !eff.scope.allows_ritual(&child.name) {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("child ritual `{}` is outside your scope", child.name),
+                ));
+            }
+        }
         reliquary::verify_pack(&pack, &self.key.public())
             .map_err(|e| RpcErr::new("verification_failed", 15, e))?;
         if let Some(ref file) = p.file {
@@ -453,7 +594,17 @@ impl Core {
                     f.write_all(text.as_bytes())
                         .map_err(|e| RpcErr::invalid(format!("cannot write {file}: {e}")))
                 },
-                |_| None,
+                |_| {
+                    Some((
+                        "reliquary.export",
+                        pack.manifest.name.clone(),
+                        json!({
+                            "version": pack.manifest.version,
+                            "hash": pack.manifest_hash,
+                            "file": file,
+                        }),
+                    ))
+                },
             )?;
             Ok(json!({
                 "pack": pack.manifest.name,
@@ -462,6 +613,19 @@ impl Core {
                 "file": file,
             }))
         } else {
+            self.db.tx(|tx| {
+                self.audit_mutation(
+                    tx,
+                    "reliquary.export",
+                    &pack.manifest.name,
+                    json!({
+                        "version": pack.manifest.version,
+                        "hash": pack.manifest_hash,
+                        "stdout": true,
+                    }),
+                )?;
+                Ok(())
+            })?;
             Ok(json!({
                 "name": pack.manifest.name,
                 "version": pack.manifest.version,
@@ -600,6 +764,33 @@ impl Core {
             }
         }
 
+        fn rewrite_child_refs(
+            steps: &mut [ritual::Step],
+            remapped: &BTreeMap<(String, u32), (u32, String)>,
+        ) -> bool {
+            let mut changed = false;
+            for step in steps {
+                if let (Some(name), Some(old_v)) = (step.ritual.as_ref(), step.version) {
+                    if let Some((new_v, new_hash)) = remapped.get(&(name.clone(), old_v)) {
+                        if *new_v != old_v {
+                            step.version = Some(*new_v);
+                            changed = true;
+                        }
+                        if step.hash.as_deref().is_some_and(|h| h != new_hash.as_str()) {
+                            step.hash = Some(new_hash.clone());
+                            changed = true;
+                        }
+                    }
+                }
+                for sub in step.child_blocks_mut() {
+                    if rewrite_child_refs(sub, remapped) {
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        }
+
         // Inscribe missing or changed rituals in topological order (children
         // first, root last), and record the author's evidence, as one
         // change: a pack is saved whole or not at all.
@@ -610,13 +801,26 @@ impl Core {
             // the pack's last version of it is in `inscribed`.
             let mut was_current: BTreeMap<&str, Option<String>> = BTreeMap::new();
             let mut last_saved: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut remapped: BTreeMap<(String, u32), (u32, String)> = BTreeMap::new();
             for pr in &all_rituals {
+                let mut def = pr.definition.clone();
+                let mut rewritten = rewrite_child_refs(&mut def.steps, &remapped);
+                if rewrite_child_refs(&mut def.finally, &remapped) {
+                    rewritten = true;
+                }
+                let local_hash = if rewritten {
+                    ritual::content_hash(&def)
+                } else {
+                    pr.hash.clone()
+                };
+
                 let existing = Store::ritual_in(tx, &pr.name, None)?;
                 was_current
                     .entry(pr.name.as_str())
                     .or_insert_with(|| existing.as_ref().map(|(_, h, _)| h.clone()));
                 if let Some((existing_v, existing_h, _)) = existing {
-                    if existing_h == pr.hash {
+                    if existing_h == local_hash {
+                        remapped.insert((pr.name.clone(), pr.version), (existing_v, existing_h.clone()));
                         inscribed.push(json!({"ritual": pr.name, "version": existing_v, "hash": existing_h, "status": "unchanged"}));
                         continue;
                     }
@@ -630,13 +834,14 @@ impl Core {
                     }
                 }
                 let next_v = Store::next_ritual_version(tx, &pr.name)?;
-                let def_json = serde_json::to_string(&pr.definition).unwrap_or_default();
+                let def_json = serde_json::to_string(&def).unwrap_or_default();
                 tx.execute(
                     "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![pr.name, next_v, pr.hash, def_json, now],
+                    params![pr.name, next_v, local_hash, def_json, now],
                 )?;
+                remapped.insert((pr.name.clone(), pr.version), (next_v, local_hash.clone()));
                 last_saved.insert(pr.name.as_str(), inscribed.len());
-                inscribed.push(json!({"ritual": pr.name, "version": next_v, "hash": pr.hash,
+                inscribed.push(json!({"ritual": pr.name, "version": next_v, "hash": local_hash,
                     "status": "inscribed", "reactivated_grants": 0}));
             }
             // Grants never travel, but ones made here earlier for the

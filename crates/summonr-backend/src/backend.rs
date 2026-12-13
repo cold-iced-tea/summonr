@@ -123,7 +123,11 @@ pub const UNCAPPED_OUTPUT_ROOM: u64 = 2048;
 /// would allocate a KV cache for it: hundreds of thousands of tokens for many
 /// current models, far beyond a small GPU.
 pub fn ollama_num_ctx(needed: u64, window: u64) -> u64 {
-    needed.max(MIN_NUM_CTX).next_power_of_two().min(window)
+    needed
+        .max(MIN_NUM_CTX)
+        .checked_next_power_of_two()
+        .unwrap_or(u64::MAX)
+        .min(window)
 }
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 256;
 
@@ -450,9 +454,112 @@ fn resolve_protocol(backend: &str) -> Result<(Protocol, Option<String>), String>
 
 pub use summonr_proto::util::{split_model, validate_settings};
 
+/// Maximum response body size accepted from a model backend (16 MiB).
+const MAX_BACKEND_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum error body bytes read from a failing backend HTTP response (16 KiB).
+const MAX_BACKEND_ERROR_BYTES: u64 = 16 * 1024;
+/// Maximum characters retained in a redacted backend error message.
+const MAX_BACKEND_ERROR_CHARS: usize = 16 * 1024;
+/// Maximum concurrent/abandoned detached HTTPS helper threads.
+const MAX_HTTPS_HELPER_THREADS: usize = 64;
+
+static ACTIVE_HTTPS_HELPER_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct HttpsHelperGuard;
+
+impl HttpsHelperGuard {
+    fn try_acquire() -> Result<Self, String> {
+        use std::sync::atomic::Ordering;
+        let mut cur = ACTIVE_HTTPS_HELPER_THREADS.load(Ordering::SeqCst);
+        loop {
+            if cur >= MAX_HTTPS_HELPER_THREADS {
+                return Err(
+                    "too many concurrent or abandoned HTTPS backend requests; try again later"
+                        .into(),
+                );
+            }
+            match ACTIVE_HTTPS_HELPER_THREADS.compare_exchange(
+                cur,
+                cur + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for HttpsHelperGuard {
+    fn drop(&mut self) {
+        ACTIVE_HTTPS_HELPER_THREADS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "proxy-authorization" | "x-api-key" | "api-key" | "cookie"
+    )
+}
+
+pub(crate) fn redact_backend_error(raw: &str, headers: &[(&str, &str)]) -> String {
+    let mut out = raw.to_string();
+    for (k, v) in headers {
+        if !is_sensitive_header(k) || v.is_empty() {
+            continue;
+        }
+        out = out.replace(v, "[REDACTED]");
+        if let Some(tok) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")) {
+            let tok = tok.trim();
+            if !tok.is_empty() {
+                out = out.replace(tok, "[REDACTED]");
+            }
+        }
+    }
+    // Also redact common echoed bearer tokens even if not in request headers.
+    for prefix in ["Bearer ", "bearer "] {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let start = search_from + rel + prefix.len();
+            let end = out[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']'))
+                .map_or(out.len(), |i| start + i);
+            if end > start && &out[start..end] != "[REDACTED]" {
+                out.replace_range(start..end, "[REDACTED]");
+                search_from = start + "[REDACTED]".len();
+            } else {
+                search_from = end;
+            }
+        }
+    }
+    if let Some((at, _)) = out.char_indices().nth(MAX_BACKEND_ERROR_CHARS) {
+        out.truncate(at);
+        out.push_str("...[truncated]");
+    }
+    out
+}
+
+fn read_bounded_bytes(
+    reader: impl std::io::Read,
+    limit: u64,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    reader.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+    let exceeded = buf.len() as u64 > limit;
+    if exceeded {
+        buf.truncate(limit as usize);
+    }
+    Ok((buf, exceeded))
+}
+
 fn agent(timeout: Option<Duration>) -> ureq::Agent {
     let timeout = timeout.unwrap_or(Duration::from_secs(1800));
     ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(timeout.min(Duration::from_secs(5)))
         .timeout(timeout)
         .build()
@@ -507,11 +614,13 @@ fn http_with_headers_raw(
     // helper thread and this one returns as soon as the run is cancelled.
     // The abandoned request keeps its connection until the backend answers
     // or the timeout ends it (a server may go on generating until then).
+    let guard = HttpsHelperGuard::try_acquire()?;
     let (tx, rx) = std::sync::mpsc::channel();
     let (method, url) = (method.to_string(), url.to_string());
     let body = body.map(str::to_owned);
     let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     std::thread::spawn(move || {
+        let _guard = guard;
         let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let _ = tx.send(http_blocking_raw(&method, &url, body.as_deref(), &headers, timeout));
     });
@@ -545,14 +654,43 @@ fn http_blocking_raw(
         None => req.call(),
     };
     match res {
-        Ok(r) => r
-            .into_json::<Value>()
-            .map_err(|e| format!("backend sent unreadable JSON: {e}")),
-        Err(ureq::Error::Status(code, r)) => Err(format!(
-            "backend returned {code}: {}",
-            r.into_string().unwrap_or_default().trim()
+        Ok(r) => {
+            if (300..400).contains(&r.status()) {
+                return Err(format!(
+                    "backend returned redirect status {} (redirects are disabled)",
+                    r.status()
+                ));
+            }
+            let (bytes, exceeded) = read_bounded_bytes(r.into_reader(), MAX_BACKEND_RESPONSE_BYTES)
+                .map_err(|e| redact_backend_error(&format!("backend read failed: {e}"), headers))?;
+            if exceeded {
+                return Err(format!(
+                    "backend response exceeded maximum size ({MAX_BACKEND_RESPONSE_BYTES} bytes)"
+                ));
+            }
+            serde_json::from_slice::<Value>(&bytes)
+                .map_err(|e| format!("backend sent unreadable JSON: {e}"))
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let body_text = match read_bounded_bytes(r.into_reader(), MAX_BACKEND_ERROR_BYTES) {
+                Ok((bytes, exceeded)) => {
+                    let mut text = String::from_utf8_lossy(&bytes).trim().to_string();
+                    if exceeded {
+                        text.push_str("...[truncated]");
+                    }
+                    text
+                }
+                Err(_) => String::new(),
+            };
+            Err(format!(
+                "backend returned {code}: {}",
+                redact_backend_error(&body_text, headers)
+            ))
+        }
+        Err(e) => Err(redact_backend_error(
+            &format!("backend unreachable at {url}: {e}"),
+            headers,
         )),
-        Err(e) => Err(format!("backend unreachable at {url}: {e}")),
     }
 }
 
@@ -983,17 +1121,22 @@ fn resolve_generation_cap(
     if protocol == Protocol::Command {
         return Ok(None);
     }
-    let explicit = match (settings.get("max_tokens"), settings.get("num_predict")) {
-        (Some(v), _) => {
-            let n = v.as_i64().ok_or("max_tokens must be an integer")?;
-            (n >= 1).then_some(n as u64)
+    let mut explicit: Option<u64> = None;
+    if let Some(v) = settings.get("max_tokens") {
+        let n = v.as_i64().ok_or("max_tokens must be an integer")?;
+        if n < 1 {
+            return Err("max_tokens must be at least 1".into());
         }
-        (None, Some(v)) => {
-            let n = v.as_i64().ok_or("num_predict must be an integer")?;
-            (n >= 0).then_some(n as u64)
+        explicit = Some(n as u64);
+    }
+    if let Some(v) = settings.get("num_predict") {
+        let n = v.as_i64().ok_or("num_predict must be an integer")?;
+        if n < 1 {
+            return Err("num_predict must be at least 1".into());
         }
-        (None, None) => None,
-    };
+        let np = n as u64;
+        explicit = Some(explicit.map_or(np, |m| m.min(np)));
+    }
     let cap = [(remaining_tokens, "mana"), (provider_tokens, "provider"), (explicit, "ritual")]
         .into_iter()
         .filter_map(|(tokens, source)| tokens.map(|tokens| (tokens, source)))
@@ -1586,7 +1729,7 @@ mod tests {
 
     #[test]
     fn generation_cap_respects_remaining_mana_and_explicit_smaller_limits() {
-        for (requested, expected) in [(None, 7), (Some(-1), 7), (Some(100), 7), (Some(3), 3)] {
+        for (requested, expected) in [(None, 7), (Some(100), 7), (Some(3), 3)] {
             let settings = requested
                 .map(|n| BTreeMap::from([("num_predict".into(), json!(n))]))
                 .unwrap_or_default();
@@ -2277,5 +2420,250 @@ steps:
             raw_prompt.find("\\\"reason\\\":{").unwrap() < raw_prompt.find("\\\"category\\\":{").unwrap(),
             "Prompt-mode schema must emit reason before category: {raw_prompt}"
         );
+    }
+
+    #[test]
+    fn ollama_num_ctx_saturates_without_overflow_above_half_u64_max() {
+        let huge = (1u64 << 63) + 1;
+        assert_eq!(ollama_num_ctx(huge, 32_768), 32_768);
+        assert_eq!(ollama_num_ctx(u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn resolve_generation_cap_rejects_zero_or_negative_and_picks_stricter_cap() {
+        for (k, v) in [
+            ("max_tokens", 0),
+            ("max_tokens", -5),
+            ("num_predict", 0),
+            ("num_predict", -1),
+        ] {
+            let settings = BTreeMap::from([(k.to_string(), json!(v))]);
+            let Err(err) = resolve_generation_cap(
+                Protocol::Http(HttpProto::OpenAi),
+                &settings,
+                Some(100),
+                None,
+            ) else {
+                panic!("non-positive generation cap `{k}={v}` must fail closed")
+            };
+            assert!(err.contains("at least 1"), "unexpected error: {err}");
+        }
+        // When both max_tokens and num_predict are set, the stricter one wins.
+        let both = BTreeMap::from([
+            ("max_tokens".to_string(), json!(200)),
+            ("num_predict".to_string(), json!(32)),
+        ]);
+        let cap = resolve_generation_cap(
+            Protocol::Http(HttpProto::OpenAi),
+            &both,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cap.tokens, 32);
+    }
+
+    #[test]
+    fn http_blocking_raw_disables_redirects_and_redacts_error_secrets() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Redirect (302) must be rejected without following.
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let err = http_blocking_raw(
+            "POST",
+            &format!("http://{redirect_addr}/v1/chat/completions"),
+            Some("{}"),
+            &[("Authorization", "Bearer super-secret-key")],
+            Some(Duration::from_secs(5)),
+        )
+        .expect_err("302 redirect must fail closed");
+        assert!(err.contains("redirect"), "expected redirect error, got: {err}");
+        redirect_handle.join().unwrap();
+
+        // 2. Error response echoing Authorization/x-api-key must be redacted and bounded.
+        let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let err_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = err_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = format!(
+                    "echoed Bearer super-secret-key and key-xyz-999 {}",
+                    "x".repeat(32_000)
+                );
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let err = http_blocking_raw(
+            "POST",
+            &format!("http://{err_addr}/v1/chat/completions"),
+            Some("{}"),
+            &[
+                ("Authorization", "Bearer super-secret-key"),
+                ("x-api-key", "key-xyz-999"),
+            ],
+            Some(Duration::from_secs(5)),
+        )
+        .expect_err("500 response must return Err");
+        assert!(!err.contains("super-secret-key"), "Bearer token leaked: {err}");
+        assert!(!err.contains("key-xyz-999"), "x-api-key leaked: {err}");
+        assert!(err.contains("[REDACTED]"), "expected redaction marker: {err}");
+        assert!(
+            err.len() <= MAX_BACKEND_ERROR_BYTES as usize + 128,
+            "error message must be bounded, got len {}",
+            err.len()
+        );
+        err_handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_bounded_bytes_enforces_cap() {
+        let data = vec![b'a'; 1024];
+        let (buf, exceeded) = read_bounded_bytes(&data[..], 100).unwrap();
+        assert!(exceeded);
+        assert_eq!(buf.len(), 100);
+        let (buf2, exceeded2) = read_bounded_bytes(&data[..50], 100).unwrap();
+        assert!(!exceeded2);
+        assert_eq!(buf2.len(), 50);
+    }
+
+    #[test]
+    fn whet_r31_elide_base64_64_context_window_exact_and_seed_warning() {
+        // Kills foil-summonr-e4761fcd (L87: run.chars().count() >= 64 -> > 64)
+        let exact_64 = "A".repeat(64);
+        assert_eq!(elide_base64_runs(&exact_64), "[sight:redacted]");
+        let short_63 = "A".repeat(63);
+        assert_eq!(elide_base64_runs(&short_63), short_63);
+
+        // Kills foil-summonr-bee42df2 (L199: required_tokens > window.tokens -> >=)
+        let cfg = crate::util::Config::default();
+        let mut settings = BTreeMap::new();
+        settings.insert("num_ctx".into(), json!(10));
+        let user_27 = "a".repeat(27); // 27 / 3 = 9 prompt tokens + 1 min output = 10 == window.tokens
+        let budget = check_context_window(
+            &cfg,
+            "mock/keyword",
+            &settings,
+            "",
+            &user_27,
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+        )
+        .expect("exact required_tokens == window.tokens must fit")
+        .expect("window must be resolved from num_ctx");
+        assert_eq!(budget.window.tokens, 10);
+
+        // Kills foil-summonr-aa2032cd (L407: seed == Some(SeedMode::Ignored) -> !=)
+        let mut seed_settings = BTreeMap::new();
+        seed_settings.insert("seed".into(), json!(42));
+        let ignored = crate::util::AttunementLevel {
+            seed: Some(crate::util::SeedMode::Ignored),
+            ..Default::default()
+        };
+        assert!(
+            attunement_seed_warning("prov", Some(ignored), &seed_settings)
+                .is_some_and(|w| w.contains("seed is not honored"))
+        );
+        let honored = crate::util::AttunementLevel {
+            seed: Some(crate::util::SeedMode::Honored),
+            ..Default::default()
+        };
+        assert!(attunement_seed_warning("prov", Some(honored), &seed_settings).is_none());
+    }
+
+    #[test]
+    fn whet_r33_https_guard_redaction_and_read_bounded_boundaries() {
+        // Kills foil-summonr-bbda20a6 (L476: cur >= MAX_HTTPS_HELPER_THREADS -> >)
+        // Kills foil-summonr-b8bcb2bc (L484: cur + 1 -> cur + 0)
+        {
+            let mut guards = Vec::with_capacity(MAX_HTTPS_HELPER_THREADS);
+            for _ in 0..MAX_HTTPS_HELPER_THREADS {
+                guards.push(
+                    HttpsHelperGuard::try_acquire()
+                        .expect("acquiring up to MAX_HTTPS_HELPER_THREADS must succeed"),
+                );
+            }
+            assert!(
+                HttpsHelperGuard::try_acquire().is_err(),
+                "acquiring beyond MAX_HTTPS_HELPER_THREADS must fail"
+            );
+            drop(guards);
+        }
+
+        // Kills foil-summonr-9f9837b1 (L511: !is_sensitive_header(k) || v.is_empty() -> &&)
+        let non_sensitive = redact_backend_error(
+            "request req-123 failed",
+            &[("X-Request-Id", "req-123"), ("Authorization", "")],
+        );
+        assert_eq!(non_sensitive, "request req-123 failed");
+
+        // Kills foil-summonr-e9783fe8 (L528: c.is_whitespace() || matches!(...) -> &&)
+        let bearer_trailing = redact_backend_error("Bearer secret123 trailing", &[]);
+        assert_eq!(bearer_trailing, "Bearer [REDACTED] trailing");
+
+        // Kills foil-summonr-7fe16b2d (L530: end > start -> end >= start)
+        let bearer_empty = redact_backend_error("Bearer  next", &[]);
+        assert_eq!(bearer_empty, "Bearer  next");
+
+        // Kills foil-summonr-a833d99f (L552: buf.len() as u64 > limit -> >=)
+        let (buf, exceeded) = read_bounded_bytes(b"hello".as_slice(), 5).unwrap();
+        assert_eq!(buf, b"hello");
+        assert!(!exceeded);
+    }
+
+    #[test]
+    fn whet_r36_parse_ollama_context_window_boundaries() {
+        // Kills foil-summonr-cba07ccf (L816: *k == "context_length" -> !=)
+        let with_other_key = serde_json::json!({
+            "model_info": {
+                "llama.context_length": 8192,
+                "general.parameter_count": 4096
+            }
+        });
+        assert_eq!(parse_ollama_context_window(&with_other_key), Some(8192));
+
+        // Kills foil-summonr-05eb379e (L817: model_info n > 0 -> n >= 0)
+        let zero_model_ctx = serde_json::json!({
+            "model_info": { "context_length": 0 }
+        });
+        assert_eq!(parse_ollama_context_window(&zero_model_ctx), None);
+
+        // Kills foil-summonr-6067a098 (L826: parts.next() == Some("num_ctx") -> !=)
+        let params_with_other = serde_json::json!({
+            "parameters": "top_k 40\nnum_ctx 4096"
+        });
+        assert_eq!(parse_ollama_context_window(&params_with_other), Some(4096));
+
+        // Kills foil-summonr-41c90ab7 (L830: param_num_ctx n > 0 -> n >= 0)
+        let params_zero = serde_json::json!({
+            "parameters": "num_ctx 0"
+        });
+        assert_eq!(parse_ollama_context_window(&params_zero), None);
+
+        // Kills foil-summonr-9d257136 (L840: field_num_ctx n > 0 -> n >= 0)
+        let field_zero = serde_json::json!({
+            "num_ctx": 0
+        });
+        assert_eq!(parse_ollama_context_window(&field_zero), None);
     }
 }

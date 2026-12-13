@@ -37,10 +37,18 @@ fn lower_u(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+fn cleanup_time_ms(m: &ritual::Mana) -> Result<Option<u64>, String> {
+    m.cleanup_time
+        .as_deref()
+        .map(crate::util::parse_duration)
+        .transpose()
+}
+
 /// The stricter of two sets of limits, field by field.
 fn stricter(a: &ritual::Mana, b: &ritual::Mana) -> Result<ritual::Mana, String> {
     let time = lower_u(a.time_ms()?, b.time_ms()?).map(|ms| format!("{ms}ms"));
     let cost = lower_u(a.cost_microusd()?, b.cost_microusd()?).map(crate::util::fmt_cost_microusd);
+    let cleanup_time = lower_u(cleanup_time_ms(a)?, cleanup_time_ms(b)?).map(|ms| format!("{ms}ms"));
     Ok(ritual::Mana {
         tool_calls: lower_u(a.tool_calls, b.tool_calls),
         items: lower_u(a.items, b.items),
@@ -48,7 +56,7 @@ fn stricter(a: &ritual::Mana, b: &ritual::Mana) -> Result<ritual::Mana, String> 
         tokens: lower_u(a.tokens, b.tokens),
         time,
         cost,
-        cleanup_time: a.cleanup_time.clone(),
+        cleanup_time,
     })
 }
 
@@ -57,6 +65,7 @@ fn local_limits(raw: Option<String>) -> Result<ritual::Mana, String> {
         .map_err(|e| e.to_string())?.unwrap_or_default();
     limits.time_ms()?;
     limits.cost_microusd()?;
+    cleanup_time_ms(&limits)?;
     Ok(limits)
 }
 
@@ -256,23 +265,49 @@ impl Core {
 
     /// Tighten this side's per-call limits for a pact it is the callee of.
     pub(in crate::core) fn pact_limit(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = super::principal::require_principal()?;
         let Limit { pact, limits } = parse(p)?;
-        let row = self.pact_row(&pact)?;
+        let row = self.pact_row_visible(&who, &pact, true)?;
         if row.side != "callee" {
             return Err(RpcErr::invalid("only the callee sets local limits; the caller's limits are the pact's"));
         }
         self.db.tx(|tx| {
             let t = terms_of(tx, &row.id)?;
             let per = &t.ceilings.per_call;
+            let existing_raw: Option<String> = tx.query_row(
+                "SELECT local_limits FROM pacts WHERE id=?1",
+                params![row.id],
+                |r| r.get(0),
+            )?;
+            let existing = local_limits(existing_raw).map_err(RpcErr::storage)?;
+            let new_time = limits.time_ms().map_err(RpcErr::invalid)?;
+            let new_cost = limits.cost_microusd().map_err(RpcErr::invalid)?;
+            let new_cleanup = cleanup_time_ms(&limits).map_err(RpcErr::invalid)?;
             let looser = |mine: Option<u64>, theirs: Option<u64>| matches!((mine, theirs), (Some(m), Some(p)) if m > p);
             if looser(limits.tool_calls, per.tool_calls)
                 || looser(limits.items, per.items)
                 || looser(limits.requests, per.requests)
                 || looser(limits.tokens, per.tokens)
-                || looser(limits.time_ms().map_err(RpcErr::invalid)?, per.time_ms().map_err(RpcErr::invalid)?)
-                || looser(limits.cost_microusd().map_err(RpcErr::invalid)?, per.cost_microusd().map_err(RpcErr::invalid)?)
+                || looser(new_time, per.time_ms().map_err(RpcErr::invalid)?)
+                || looser(new_cost, per.cost_microusd().map_err(RpcErr::invalid)?)
+                || looser(new_cleanup, cleanup_time_ms(per).map_err(RpcErr::invalid)?)
             {
                 return Err(RpcErr::invalid("local limits may only tighten the pact's per-call ceilings; loosening needs a revised pact"));
+            }
+            let loosens_existing = |mine: Option<u64>, prev: Option<u64>| match (mine, prev) {
+                (_, None) => false,
+                (None, Some(_)) => true,
+                (Some(m), Some(p)) => m > p,
+            };
+            if loosens_existing(limits.tool_calls, existing.tool_calls)
+                || loosens_existing(limits.items, existing.items)
+                || loosens_existing(limits.requests, existing.requests)
+                || loosens_existing(limits.tokens, existing.tokens)
+                || loosens_existing(new_time, existing.time_ms().map_err(RpcErr::storage)?)
+                || loosens_existing(new_cost, existing.cost_microusd().map_err(RpcErr::storage)?)
+                || loosens_existing(new_cleanup, cleanup_time_ms(&existing).map_err(RpcErr::storage)?)
+            {
+                return Err(RpcErr::invalid("local limits may only tighten existing local limits; clearing or loosening is refused"));
             }
             tx.execute("UPDATE pacts SET local_limits=?2 WHERE id=?1", params![row.id, serde_json::to_string(&limits).unwrap()])?;
             self.audit_mutation(tx, "pact.limit", &row.id, json!({"limits":limits}))?;
@@ -404,9 +439,20 @@ impl Core {
             idempotency_key: Some(format!("pact:{pact}:{call}")),
             ..Spec::default()
         };
+        let caller_key = match self.other_key(&t) {
+            Ok(k) => k,
+            Err(err) => {
+                return self.deliver(
+                    pact,
+                    call,
+                    json!({"outcome":"refused","error":err.message,"usage":{}}),
+                );
+            }
+        };
         let _principal = super::principal::PrincipalGuard::enter(
             super::principal::PrincipalId::Pact(row.name.clone()),
         );
+        let _counterparty_key = super::principal::CounterpartyKeyGuard::enter(caller_key);
         match self.invoke_spec(spec, None, Some(agreer)) {
             Ok(out) => {
                 self.db

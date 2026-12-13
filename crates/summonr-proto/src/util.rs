@@ -129,39 +129,63 @@ pub fn canonical_sha256(value: &serde_json::Value) -> String {
 }
 
 /// `value` as JSON with object keys sorted at every depth and no whitespace.
+/// Uses an explicit heap stack (no recursion, immune to stack-overflow DoS)
+/// and normalizes `-0.0` floats to `0.0`.
 pub fn canonical_json(value: &serde_json::Value) -> String {
-    fn write(v: &serde_json::Value, out: &mut String) {
-        use serde_json::Value;
-        match v {
-            Value::Object(m) => {
+    use serde_json::Value;
+
+    enum Frame<'a> {
+        Val(&'a Value),
+        Raw(&'static str),
+        Key(&'a str),
+    }
+
+    let mut out = String::new();
+    let mut stack = vec![Frame::Val(value)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Raw(s) => out.push_str(s),
+            Frame::Key(k) => {
+                out.push_str(&Value::String(k.to_string()).to_string());
+                out.push(':');
+            }
+            Frame::Val(Value::Object(m)) => {
+                out.push('{');
+                stack.push(Frame::Raw("}"));
                 let mut keys: Vec<&String> = m.keys().collect();
                 keys.sort();
-                out.push('{');
-                for (i, k) in keys.into_iter().enumerate() {
+                for (i, k) in keys.into_iter().enumerate().rev() {
+                    stack.push(Frame::Val(&m[k]));
+                    stack.push(Frame::Key(k.as_str()));
                     if i > 0 {
-                        out.push(',');
+                        stack.push(Frame::Raw(","));
                     }
-                    out.push_str(&Value::String(k.clone()).to_string());
-                    out.push(':');
-                    write(&m[k], out);
                 }
-                out.push('}');
             }
-            Value::Array(a) => {
+            Frame::Val(Value::Array(a)) => {
                 out.push('[');
-                for (i, x) in a.iter().enumerate() {
+                stack.push(Frame::Raw("]"));
+                for (i, x) in a.iter().enumerate().rev() {
+                    stack.push(Frame::Val(x));
                     if i > 0 {
-                        out.push(',');
+                        stack.push(Frame::Raw(","));
                     }
-                    write(x, out);
                 }
-                out.push(']');
             }
-            other => out.push_str(&other.to_string()),
+            Frame::Val(Value::Number(n)) => {
+                if !n.is_i64()
+                    && !n.is_u64()
+                    && n.as_f64()
+                        .is_some_and(|f| f == 0.0 && f.is_sign_negative())
+                {
+                    out.push_str("0.0");
+                } else {
+                    out.push_str(&n.to_string());
+                }
+            }
+            Frame::Val(other) => out.push_str(&other.to_string()),
         }
     }
-    let mut out = String::new();
-    write(value, &mut out);
     out
 }
 
@@ -298,13 +322,34 @@ pub fn parse_step_petition_ttl(raw: &str) -> Result<u64, String> {
     }
 }
 
-/// Pure lexical check that a file/sight `root` is an absolute path without NUL or dot segments.
+/// Whether `c` is an invisible, BiDi-override, line/paragraph separator,
+/// or Unicode Tag smuggling character.
+fn is_bidi_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Pure lexical check that a file/sight `root` is an absolute path without NUL,
+/// dot segments, backslashes, control characters, or BiDi/invisible characters.
 pub fn validate_root(root: &str) -> Result<(), String> {
     if !std::path::Path::new(root).is_absolute()
         || root.contains('\0')
+        || root.contains('\\')
+        || root.chars().any(|c| c.is_control() || is_bidi_or_invisible(c))
         || root.split('/').any(|x| x == ".." || x == ".")
     {
-        return Err("file root must be an absolute directory without dot components".into());
+        return Err(
+            "file root must be an absolute directory without dot components, backslashes, or control/invisible characters"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -447,7 +492,15 @@ pub fn now_iso() -> String {
 }
 
 pub fn fmt_ago(ms: i64) -> String {
-    let s = ((now_ms() - ms).max(0) / 1000) as u64;
+    let now = now_ms();
+    let diff_ms: u64 = if now <= ms {
+        0
+    } else {
+        (i128::from(now) - i128::from(ms))
+            .try_into()
+            .unwrap_or(u64::MAX)
+    };
+    let s = diff_ms / 1000;
     match s {
         0..=59 => format!("{s}s ago"),
         60..=3599 => format!("{}m ago", s / 60),
@@ -479,29 +532,21 @@ pub fn sanitize_terminal(text: &str) -> String {
     sanitize_terminal_inner(text, true)
 }
 
-/// Strict variant used for raw source review (`proposal show`), which also
-/// renders `\t` visibly as `⟦U+0009⟧`.
+/// Strict variant used for raw source review (`proposal show`) and single-line
+/// presence banners, which also renders `\t` and `\n` visibly as `⟦U+0009⟧`/`⟦U+000A⟧`.
 pub fn sanitize_terminal_strict(text: &str) -> String {
     sanitize_terminal_inner(text, false)
 }
 
-fn sanitize_terminal_inner(text: &str, keep_tab: bool) -> String {
+fn sanitize_terminal_inner(text: &str, keep_layout_ws: bool) -> String {
     let hidden = |c: char| -> bool {
-        if keep_tab && c == '\t' {
+        if keep_layout_ws && (c == '\t' || c == '\n') {
             return false;
         }
         matches!(
             c,
-            '\u{0}'..='\u{9}'
-                | '\u{B}'..='\u{1F}'
-                | '\u{7F}'..='\u{9F}'
-                | '\u{61C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '⟦'
-        )
+            '\u{0}'..='\u{1F}' | '\u{7F}'..='\u{9F}' | '⟦'
+        ) || is_bidi_or_invisible(c)
     };
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -588,4 +633,66 @@ fn canonical_nested_unicode_fixed_vector() {
         canonical_sha256(&v),
         "7544ffdcab63fdf881639265027da54a1e2ea598ae3c3377f9c4d05ced1dfb1f"
     );
+}
+
+#[test]
+fn r20_0006_canonical_json_handles_deep_nesting_and_negative_zero() {
+    assert_eq!(
+        canonical_json(&serde_json::json!(-0.0)),
+        canonical_json(&serde_json::json!(0.0))
+    );
+    assert_eq!(
+        canonical_sha256(&serde_json::json!({"x": -0.0})),
+        canonical_sha256(&serde_json::json!({"x": 0.0}))
+    );
+
+    // Build a 10,000-deep nested array and verify canonical_sha256 does not stack overflow.
+    let depth = 10_000usize;
+    let mut v = serde_json::Value::Null;
+    for _ in 0..depth {
+        v = serde_json::Value::Array(vec![v]);
+    }
+    let out = canonical_json(&v);
+    assert_eq!(out.len(), depth * 2 + 4);
+    let _hash = canonical_sha256(&v);
+    // Dismantle iteratively so Value's recursive Drop cannot overflow on small test stacks.
+    while let serde_json::Value::Array(mut arr) = v {
+        v = arr.pop().unwrap_or(serde_json::Value::Null);
+    }
+}
+
+#[test]
+fn r20_0006_sanitize_terminal_escapes_zwsp_tags_and_strict_newlines() {
+    let raw = "ok\nFAKE\u{E0041}\u{200B}\u{2028}\u{2029}\u{2060}\u{FEFF}";
+    let strict = sanitize_terminal_strict(raw);
+    assert!(!strict.contains('\n'), "strict must escape newline: {strict}");
+    assert!(!strict.contains('\u{E0041}'));
+    assert!(!strict.contains('\u{200B}'));
+    assert!(!strict.contains('\u{2028}'));
+    assert!(!strict.contains('\u{2029}'));
+    assert!(!strict.contains('\u{2060}'));
+    assert!(!strict.contains('\u{FEFF}'));
+    assert!(strict.contains("⟦U+000A⟧"));
+    assert!(strict.contains("⟦U+E0041⟧"));
+    assert!(strict.contains("⟦U+200B⟧"));
+
+    let normal = sanitize_terminal(raw);
+    assert!(normal.contains('\n'), "non-strict keeps \\n");
+    assert!(!normal.contains('\u{E0041}'));
+    assert!(!normal.contains('\u{200B}'));
+}
+
+#[test]
+fn r20_0006_validate_root_rejects_backslash_control_bidi_and_fmt_ago_no_panic() {
+    assert!(validate_root("/work/a\\b").is_err());
+    assert!(validate_root("/work/a\x1bb").is_err());
+    assert!(validate_root("/work/a\u{202E}b").is_err());
+    assert!(validate_root("/work/a\u{200B}b").is_err());
+    assert!(validate_root("/work/a\u{E0041}b").is_err());
+    assert!(validate_root("/work/clean/path").is_ok());
+
+    let ago_min = fmt_ago(i64::MIN);
+    assert!(ago_min.ends_with("d ago"), "unexpected fmt_ago(i64::MIN): {ago_min}");
+    let ago_max = fmt_ago(i64::MAX);
+    assert_eq!(ago_max, "0s ago");
 }

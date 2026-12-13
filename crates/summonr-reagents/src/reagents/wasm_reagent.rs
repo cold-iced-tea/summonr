@@ -11,24 +11,111 @@ use crate::reagent::Fail;
 use crate::reagents::proc;
 use crate::util::{sha256_hex, WasmReagentConfig};
 use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const WASM_MAGIC_V1: &[u8; 8] = b"\0asm\x01\0\0\0";
+const MAX_WASM_MODULE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Verify that `cfg.module` exists, begins with the WebAssembly v1 magic header,
-/// and matches its pinned `cfg.sha256` digest.
-pub(crate) fn verify_module(cfg: &WasmReagentConfig) -> Result<(), String> {
-    let bytes = std::fs::read(&cfg.module)
+fn is_wasmtime_runtime(runtime: &str) -> bool {
+    runtime == "wasmtime" || runtime.ends_with("/wasmtime")
+}
+
+/// RAII handle holding a private, immutable copy of a verified Wasm module so
+/// the runtime executes the exact bytes that passed SHA-256 verification.
+struct PinnedModule {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl PinnedModule {
+    fn create(bytes: &[u8]) -> Result<Self, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "summonr-wasm-pin-{}",
+            crate::util::new_id("mod")
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("cannot create pinned wasm dir: {e}"))?;
+        let path = dir.join("module.wasm");
+        let write_res = (|| -> Result<(), String> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| format!("cannot create pinned wasm file: {e}"))?;
+            f.write_all(bytes)
+                .map_err(|e| format!("cannot write pinned wasm file: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("cannot sync pinned wasm file: {e}"))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
+                .map_err(|e| format!("cannot seal pinned wasm file: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        Ok(Self { dir, path })
+    }
+}
+
+impl Drop for PinnedModule {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn read_and_verify_module_bounded(
+    cfg: &WasmReagentConfig,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let expected = cfg.sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("wasm_reagent `sha256` must be a 64-character lowercase hex digest".into());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&cfg.module)
+        .map_err(|e| format!("cannot open wasm module `{}`: {e}", cfg.module))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat wasm module `{}`: {e}", cfg.module))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "wasm module `{}` must be a regular file",
+            cfg.module
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "wasm module `{}` exceeds {} byte limit ({} bytes)",
+            cfg.module,
+            max_bytes,
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read wasm module `{}`: {e}", cfg.module))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "wasm module `{}` exceeds {} byte limit",
+            cfg.module, max_bytes
+        ));
+    }
     if bytes.len() < WASM_MAGIC_V1.len() || &bytes[..8] != WASM_MAGIC_V1 {
         return Err(format!(
             "module `{}` is not a valid WebAssembly binary (missing \\0asm v1 header)",
             cfg.module
         ));
-    }
-    let expected = cfg.sha256.trim().to_ascii_lowercase();
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("wasm_reagent `sha256` must be a 64-character lowercase hex digest".into());
     }
     let actual = sha256_hex(&bytes);
     if actual != expected {
@@ -37,7 +124,67 @@ pub(crate) fn verify_module(cfg: &WasmReagentConfig) -> Result<(), String> {
             cfg.module
         ));
     }
-    Ok(())
+    Ok(bytes)
+}
+
+/// Verify that `cfg.module` is a bounded regular file, begins with the
+/// WebAssembly v1 magic header, and matches its pinned `cfg.sha256` digest.
+#[cfg(test)]
+pub(crate) fn verify_module(cfg: &WasmReagentConfig) -> Result<(), String> {
+    read_and_verify_module_bounded(cfg, MAX_WASM_MODULE_BYTES).map(|_| ())
+}
+
+fn build_runtime_args(
+    cfg: &WasmReagentConfig,
+    runtime: &str,
+    module_arg: &str,
+) -> Result<Vec<String>, String> {
+    let mut args_owned: Vec<String> = Vec::new();
+    if is_wasmtime_runtime(runtime) {
+        args_owned.push("run".into());
+        for dir in &cfg.preopen_dirs {
+            if dir.starts_with('-') {
+                return Err(format!(
+                    "invalid wasm preopen_dirs entry `{dir}`: must not start with `-`"
+                ));
+            }
+            args_owned.push("--dir".into());
+            args_owned.push(dir.clone());
+        }
+        if let Some(fuel) = cfg.fuel {
+            args_owned.push("-W".into());
+            args_owned.push("consume-fuel=y".into());
+            args_owned.push("--fuel".into());
+            args_owned.push(fuel.to_string());
+        }
+        if let Some(mb) = cfg.max_memory_mb {
+            if mb == 0 {
+                return Err("wasm_reagent `max_memory_mb` must be at least 1".into());
+            }
+            let bytes = mb.saturating_mul(1024 * 1024);
+            // Cap linear memory growth strictly at `bytes` by reserving `bytes`,
+            // disallowing extra growth reservation, and forbidding memory relocation.
+            args_owned.push("-W".into());
+            args_owned.push(format!("memory-reservation={bytes}"));
+            args_owned.push("-W".into());
+            args_owned.push("memory-reservation-for-growth=0".into());
+            args_owned.push("-W".into());
+            args_owned.push("memory-may-move=n".into());
+        }
+        args_owned.push("--".into());
+        args_owned.push(module_arg.to_string());
+    } else {
+        if !cfg.preopen_dirs.is_empty() || cfg.fuel.is_some() || cfg.max_memory_mb.is_some() {
+            return Err(format!(
+                "custom wasm runtime `{runtime}` cannot enforce wasmtime-specific sandbox constraints (`preopen_dirs`, `fuel`, `max_memory_mb`); use `wasmtime` or clear unsupported constraints"
+            ));
+        }
+        // Separate options from the module path so a path starting with `-`
+        // cannot be parsed as a runtime flag.
+        args_owned.push("--".into());
+        args_owned.push(module_arg.to_string());
+    }
+    Ok(args_owned)
 }
 
 /// Invoke one tool inside a pinned, capability-sandboxed WASI module.
@@ -47,7 +194,8 @@ pub(crate) fn call_tool(
     args: &Value,
     deadline_remaining: Option<Duration>,
 ) -> Result<Value, String> {
-    verify_module(cfg)?;
+    let verified_bytes = read_and_verify_module_bounded(cfg, MAX_WASM_MODULE_BYTES)?;
+    let pinned = PinnedModule::create(&verified_bytes)?;
 
     let cfg_timeout = Duration::from_millis(cfg.timeout_ms.unwrap_or(10_000).max(100));
     let timeout = match deadline_remaining {
@@ -62,33 +210,8 @@ pub(crate) fn call_tool(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("wasmtime");
 
-    let mut args_owned: Vec<String> = Vec::new();
-    if runtime.ends_with("wasmtime") {
-        args_owned.push("run".into());
-        for dir in &cfg.preopen_dirs {
-            if dir.starts_with('-') {
-                return Err(format!("invalid wasm preopen_dirs entry `{dir}`: must not start with `-`"));
-            }
-            args_owned.push("--dir".into());
-            args_owned.push(dir.clone());
-        }
-        if let Some(fuel) = cfg.fuel {
-            args_owned.push("-W".into());
-            args_owned.push("consume-fuel=y".into());
-            args_owned.push("--fuel".into());
-            args_owned.push(fuel.to_string());
-        }
-        if let Some(mb) = cfg.max_memory_mb {
-            let bytes = mb.saturating_mul(1024 * 1024);
-            args_owned.push("-W".into());
-            args_owned.push(format!("memory-reservation={bytes}"));
-        }
-        args_owned.push("--".into());
-        args_owned.push(cfg.module.clone());
-    } else {
-        // Custom WASI runner receives `<module>` as its sole positional argument.
-        args_owned.push(cfg.module.clone());
-    }
+    let pinned_path_str = pinned.path.to_string_lossy().into_owned();
+    let args_owned = build_runtime_args(cfg, runtime, &pinned_path_str)?;
     let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
     let req_payload = json!({"tool": tool, "arguments": args}).to_string();
     // stderr gets the same cap as stdout, never more than 16 KiB. Passing
@@ -156,14 +279,15 @@ mod tests {
                 targets: None,
             },
         );
+        let is_wt = is_wasmtime_runtime(&runtime);
         WasmReagentConfig {
             module: module_path.display().to_string(),
             sha256,
             runtime: Some(runtime),
             tools,
             preopen_dirs: vec![],
-            max_memory_mb: Some(64),
-            fuel: Some(100_000),
+            max_memory_mb: if is_wt { Some(64) } else { None },
+            fuel: if is_wt { Some(100_000) } else { None },
             timeout_ms: Some(3_000),
             max_output_bytes: Some(65_536),
         }
@@ -374,5 +498,86 @@ mod tests {
         assert_eq!(out["home"], "", "EnvPolicy::Empty must not pass HOME");
         assert_eq!(out["prompt"], "", "EnvPolicy::Empty must not pass GIT_TERMINAL_PROMPT");
         assert_eq!(out["ssh"], "", "EnvPolicy::Empty must not pass SSH_ASKPASS_REQUIRE");
+    }
+
+    #[test]
+    fn wasm_security_bounds_toctou_memory_cap_and_custom_runtime_fail_closed() {
+        let dir = summonr_test_support::TempDir::new("summonr-wasm-sec");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. FIFO rejected immediately without hanging.
+        let fifo = dir.join("mod.fifo");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let cfg_fifo = make_wasm_cfg(&fifo, "0".repeat(64), "wasmtime".into());
+        let err_fifo = verify_module(&cfg_fifo).expect_err("FIFO must be rejected");
+        assert!(err_fifo.contains("regular file"), "unexpected err: {err_fifo}");
+
+        // 2. Oversized module rejected by bounded reader.
+        let wasm_file = dir.join("mod.wasm");
+        let mut payload = WASM_MAGIC_V1.to_vec();
+        payload.extend_from_slice(&[0u8; 64]);
+        std::fs::write(&wasm_file, &payload).unwrap();
+        let digest = sha256_hex(&payload);
+        let cfg_wt = make_wasm_cfg(&wasm_file, digest.clone(), "wasmtime".into());
+        let err_size = read_and_verify_module_bounded(&cfg_wt, 16)
+            .expect_err("module exceeding byte cap must be rejected");
+        assert!(err_size.contains("exceeds 16 byte limit"), "unexpected err: {err_size}");
+
+        // 3. Wasmtime memory cap enforces hard linear-memory ceiling (no growth / no move).
+        let wt_args = build_runtime_args(&cfg_wt, "wasmtime", "/pinned/module.wasm").unwrap();
+        let cap = 64u64 * 1024 * 1024;
+        assert!(wt_args.contains(&format!("memory-reservation={cap}")));
+        assert!(wt_args.contains(&"memory-reservation-for-growth=0".to_string()));
+        assert!(wt_args.contains(&"memory-may-move=n".to_string()));
+        assert_eq!(wt_args[wt_args.len() - 2], "--");
+        assert_eq!(wt_args[wt_args.len() - 1], "/pinned/module.wasm");
+
+        let mut cfg_zero_mem = cfg_wt.clone();
+        cfg_zero_mem.max_memory_mb = Some(0);
+        assert!(
+            build_runtime_args(&cfg_zero_mem, "wasmtime", "/pinned/module.wasm").is_err(),
+            "max_memory_mb=0 must be rejected"
+        );
+
+        // 4. Non-wasmtime runtimes (including suffix-spoofed `evil-wasmtime`) fail closed
+        // when wasmtime-only sandbox constraints are set, and pass `-- <module>` otherwise.
+        assert!(!is_wasmtime_runtime("evil-wasmtime"));
+        assert!(is_wasmtime_runtime("wasmtime"));
+        assert!(is_wasmtime_runtime("/usr/bin/wasmtime"));
+
+        let mut cfg_custom = make_wasm_cfg(&wasm_file, digest.clone(), "/usr/bin/custom-wasi".into());
+        cfg_custom.fuel = Some(1000);
+        assert!(build_runtime_args(&cfg_custom, "/usr/bin/custom-wasi", "/p.wasm").is_err());
+        cfg_custom.fuel = None;
+        cfg_custom.max_memory_mb = Some(16);
+        assert!(build_runtime_args(&cfg_custom, "/usr/bin/custom-wasi", "/p.wasm").is_err());
+        cfg_custom.max_memory_mb = None;
+        cfg_custom.preopen_dirs = vec!["/work".into()];
+        assert!(build_runtime_args(&cfg_custom, "/usr/bin/custom-wasi", "/p.wasm").is_err());
+        cfg_custom.preopen_dirs.clear();
+        let custom_args =
+            build_runtime_args(&cfg_custom, "/usr/bin/custom-wasi", "-weird.wasm").unwrap();
+        assert_eq!(custom_args, vec!["--", "-weird.wasm"]);
+
+        // 5. call_tool passes a pinned immutable copy (not cfg.module) and cleans it up.
+        let runner = dir.join("check-pinned.sh");
+        crate::util::write_executable(
+            &runner,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"arg1\":\"%s\",\"arg2\":\"%s\"}\\n' \"$1\" \"$2\"\n",
+        );
+        let cfg_pin = make_wasm_cfg(&wasm_file, digest, runner.display().to_string());
+        let out = call_tool(&cfg_pin, "calc", &json!({}), None).unwrap();
+        assert_eq!(out["arg1"], "--");
+        let passed_path = out["arg2"].as_str().unwrap();
+        assert_ne!(
+            passed_path,
+            wasm_file.display().to_string(),
+            "runner must execute pinned copy, not mutable cfg.module path"
+        );
+        assert!(
+            !std::path::Path::new(passed_path).exists(),
+            "pinned temp module must be cleaned up after call_tool"
+        );
     }
 }
