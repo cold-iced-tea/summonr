@@ -4329,7 +4329,7 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
     std::fs::create_dir_all(&dir).unwrap();
     let root = dir.to_str().unwrap();
 
-    // 1. Compile refuses unhandled `on_failure: continue` whose `.values` flows to `return:` or write.
+    // 1. A partial result that feeds no write is returned, with its record saying what was left out.
     let bad = json!({
         "ritual": "silent-clean-bug",
         "inputs": {"rows": {"type": "list"}},
@@ -4340,14 +4340,15 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
         ],
         "return": {"items": "${steps.scan.values}"}
     });
-    let err = home
-        .call("compile", json!({"definition": serde_json::to_string(&bad).unwrap()}))
-        .unwrap_err()
-        .message;
-    assert!(
-        err.contains("on_failure: continue") && err.contains("steps.scan.counts.failed"),
-        "expected silent-clean compile refusal: {err}"
-    );
+    home.call("compile", json!({"definition": serde_json::to_string(&bad).unwrap()})).unwrap();
+    home.inscribe_def(bad, false);
+    let partial = home.run(json!({"target": "silent-clean-bug", "args": {"rows": [{"a": 1}, {"b": 2}]}}));
+    // Nothing is written, so nothing is held: the run returns what it
+    // has, and its record says what was left out.
+    assert_eq!(partial["outcome"], "returned", "{partial}");
+    assert_eq!(partial["items"]["returned"], 1, "{partial}");
+    assert_eq!(partial["items"]["failed"].as_u64().unwrap_or(0) + partial["items"]["invalid"].as_u64().unwrap_or(0), 1, "{partial}");
+    assert!(!partial["warnings"].as_array().unwrap().is_empty(), "{partial}");
 
     // 2. Runtime safety net: when `on_failure: continue` records failed > 0, a downstream write
     //    depending on that loop under a `never` grant floor is HELD (`partial_failure`).
