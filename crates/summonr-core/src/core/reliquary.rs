@@ -570,6 +570,11 @@ impl Core {
                 pack.manifest.name, pack.manifest.version
             )));
         }
+        // The reply names the pack. One too long to send back would be
+        // saved with nothing said of the grants it brought back.
+        if pack.manifest.name.len() > 256 {
+            return Err(RpcErr::invalid("a pack's name may be at most 256 bytes"));
+        }
         let effects = self.preview_pack_effects(pack)?;
         let mut inscribed = Vec::new();
         let all_rituals: Vec<&PackRitual> = pack
@@ -597,11 +602,27 @@ impl Core {
         let now = now_ms();
         let mut reactivated_total = 0usize;
         self.db.tx(|tx| {
+            // What was current for each name before this pack, and where
+            // the pack's last version of it is in `inscribed`.
+            let mut was_current: BTreeMap<&str, Option<String>> = BTreeMap::new();
+            let mut last_saved: BTreeMap<&str, usize> = BTreeMap::new();
             for pr in &all_rituals {
-                if let Some((existing_v, existing_h, _)) = Store::ritual_in(tx, &pr.name, None)? {
+                let existing = Store::ritual_in(tx, &pr.name, None)?;
+                was_current
+                    .entry(pr.name.as_str())
+                    .or_insert_with(|| existing.as_ref().map(|(_, h, _)| h.clone()));
+                if let Some((existing_v, existing_h, _)) = existing {
                     if existing_h == pr.hash {
                         inscribed.push(json!({"ritual": pr.name, "version": existing_v, "hash": existing_h, "status": "unchanged"}));
                         continue;
+                    }
+                    // Checked again here: a save since the check above
+                    // is not replaced without `replace`.
+                    if !replace && !last_saved.contains_key(pr.name.as_str()) {
+                        return Err(RpcErr::conflict(format!(
+                            "ritual `{}` already exists locally at v{existing_v} with a different hash; pass `replace` to save a new version",
+                            pr.name
+                        )));
                     }
                 }
                 let next_v = Store::next_ritual_version(tx, &pr.name)?;
@@ -610,15 +631,25 @@ impl Core {
                     "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![pr.name, next_v, pr.hash, def_json, now],
                 )?;
-                // Grants never travel, but ones made here for this same
-                // content earlier apply to it again.
-                let reactivated = Store::grant_bindings(tx, &pr.name)?
+                last_saved.insert(pr.name.as_str(), inscribed.len());
+                inscribed.push(json!({"ritual": pr.name, "version": next_v, "hash": pr.hash,
+                    "status": "inscribed", "reactivated_grants": 0}));
+            }
+            // Grants never travel, but ones made here earlier for the
+            // content that is now current apply to it again. Counted once
+            // per name, for what the pack leaves current, and only when
+            // that differs from what was current before.
+            for (name, at) in &last_saved {
+                let now_current = inscribed[*at]["hash"].as_str().unwrap_or_default().to_string();
+                if was_current.get(name).and_then(Option::as_deref) == Some(now_current.as_str()) {
+                    continue;
+                }
+                let reactivated = Store::grant_bindings(tx, name)?
                     .iter()
-                    .filter(|(_, bound)| bound.as_deref() == Some(pr.hash.as_str()))
+                    .filter(|(_, bound)| bound.as_deref() == Some(now_current.as_str()))
                     .count();
                 reactivated_total += reactivated;
-                inscribed.push(json!({"ritual": pr.name, "version": next_v, "hash": pr.hash,
-                    "status": "inscribed", "reactivated_grants": reactivated}));
+                inscribed[*at]["reactivated_grants"] = json!(reactivated);
             }
             for ev in &pack.manifest.evidence {
                 let ev_json = serde_json::to_string(ev).unwrap_or_default();

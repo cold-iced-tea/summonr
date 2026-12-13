@@ -306,6 +306,15 @@ fn removing_the_latest_version_says_which_grants_apply_again() {
         "{out}"
     );
     assert_eq!(h.core.grants_for("back-again", first["hash"].as_str().unwrap()).unwrap().len(), 1);
+
+    // The same content saved again and that copy removed: the grant was in
+    // force throughout, so nothing applies "again".
+    save("second", true);
+    save("first", true);
+    h.call("ritual_remove", json!({"name": "back-again", "version": 3})).unwrap();
+    let out = h.call("ritual_remove", json!({"name": "back-again", "version": 4})).unwrap();
+    assert_eq!(out["latest"], 1, "{out}");
+    assert_eq!(out["reactivated_grants"], 0, "{out}");
 }
 
 /// Removing an older version changes nothing about which grants apply.

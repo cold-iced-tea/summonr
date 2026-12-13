@@ -645,9 +645,13 @@ impl Core {
             let mut warnings: Vec<String> = pinned_work_after_removal(tx, name, &versions)?;
             // Removing the latest version makes an older one current, and
             // the grants made for that one's content apply again.
-            let newest_removed = targets.iter().map(|(v, _)| *v).max();
+            // Not when the removed version had the same content: its
+            // grants were in force all along.
+            let newest_removed = targets.iter().max_by_key(|(v, _)| *v);
             let reactivated = match kept.last() {
-                Some((latest, hash)) if newest_removed.is_some_and(|removed| removed > *latest) => {
+                Some((latest, hash))
+                    if newest_removed.is_some_and(|(removed, was)| removed > latest && was != hash) =>
+                {
                     Store::grant_bindings(tx, name)?
                         .iter()
                         .filter(|(_, bound)| bound.as_deref() == Some(hash.as_str()))
