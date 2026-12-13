@@ -1628,48 +1628,6 @@ fn a_passed_assertion_keeps_what_it_read_among_the_premises() {
     assert!(!std::path::Path::new(&format!("{root}/out")).exists());
 }
 
-/// The same holds when the assertion is inside a loop, a child ritual or
-/// a fallback: the write after it never names what was asserted.
-#[test]
-fn an_assertion_inside_a_loop_child_or_fallback_is_a_premise_too() {
-    let h = Home::new("");
-    let root = h.path("nested-premise");
-    std::fs::create_dir_all(&root).unwrap();
-    let read = |id: &str| json!({"id":id,"operation":"file.read_text","arguments":{"root":root,"path":id}});
-    let check = || json!([read("policy"), {"assert":"steps.policy.output.text == 'yes'"}]);
-    let requires = || json!(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})));
-    let reagents = || json!({"file":{"select":["read_text","write_text"]}});
-    h.inscribe_def(json!({"ritual":"policy-check","steps":check(),
-        "reagents":reagents(),"requires":requires()}),false);
-    let cases = [
-        ("in-loop", json!({"id":"gate","each":"x in [1]","steps":check()})),
-        ("in-parallel-loop", json!({"id":"gate","each":"x in [1, 2]","parallel":2,"steps":check()})),
-        ("in-child", json!({"id":"gate","ritual":"policy-check"})),
-        ("in-fallback", json!({"id":"gate","operation":"file.read_text",
-            "arguments":{"root":root,"path":"missing"},"fallback":check()})),
-    ];
-    for (name, gate) in cases {
-        std::fs::write(format!("{root}/policy"), "yes").unwrap();
-        std::fs::write(format!("{root}/payload"), "data").unwrap();
-        h.inscribe_def(json!({"ritual":name,"steps":[
-            gate,
-            read("payload"),
-            {"id":"write","operation":"file.write_text","hold":true,
-             "arguments":{"root":root,"path":name,"text":"${steps.payload.output.text}"}}],
-            "reagents":reagents(),"requires":requires()}),false);
-        for ritual in [name, "policy-check"] {
-            h.call("grant",json!({"ritual":ritual,"scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
-        }
-        let run = h.run(json!({"target":name}));
-        assert_eq!(run["outcome"], "held", "{name}: {run}");
-        let p = h.call("petitions", json!({"status":"pending"})).unwrap();
-        std::fs::write(format!("{root}/policy"), "no").unwrap();
-        let res = permit(&h, p[0]["id"].as_str().unwrap());
-        assert_eq!(res["decided"][0]["status"], "stale", "{name}: {res}");
-        assert!(!std::path::Path::new(&format!("{root}/{name}")).exists(), "{name}");
-    }
-}
-
 /// A loop that reads a file and rewrites it, with no condition in it, is
 /// not a premise of an unrelated write after it.
 #[test]

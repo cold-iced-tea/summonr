@@ -59,7 +59,7 @@ All notable changes to Summonr are documented in this file.
 
 ### Security & Fixes
 
-- **A passed assertion stays a premise of what follows.** What an `assert` (or any condition) read is now among the evidence pinned for a later held write, so a change to it before permission makes the write stale.
+- **A passed assertion stays a premise of what follows.** What an `assert` (or any condition) read is now among the evidence pinned for a later held write, so a change to it before permission makes the write stale. This covers conditions at the top level of a ritual; those inside loops, child rituals and fallbacks are listed under what is not built yet.
 - **A revived run does not pass off lost evidence as none.** Checkpoints keep no file observations, so a held write from a revived run that restored file-reading steps is refused as stale; run the ritual again.
 - **A subscriber that stops reading is dropped.** Each event subscriber has a bounded queue; one that falls 1,024 events behind is disconnected and can subscribe again from where it was.
 - **Grants that come back into force are reported wherever a save or removal can bring them back.** Importing a pack over a different local version (`reliquary import … replace`) and removing the latest version of a ritual both can make content current that grants were made for earlier. Both now report `reactivated_grants` and print a line pointing to `summonr allow list <ritual>`. A pack import is now saved as one change: all its rituals and evidence, or none. `summonr inscribe … replace confirm` no longer hides the save and its warnings when the confirmation fails; it prints them, says the grants were not confirmed, and exits 1.
