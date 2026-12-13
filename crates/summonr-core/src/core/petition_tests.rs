@@ -1685,6 +1685,39 @@ fn one_items_condition_is_not_a_premise_of_the_next_items_write() {
     assert_eq!(res["decided"][0]["status"], "applied", "{res}");
 }
 
+/// Nor is a condition inside a child ritual, called once for each item.
+#[test]
+fn a_childs_condition_is_not_a_premise_of_its_next_calls_write() {
+    let h = Home::new("");
+    let root = h.path("child-premise");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/a"), "old").unwrap();
+    std::fs::write(format!("{root}/b"), "data").unwrap();
+    let requires = json!(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})));
+    h.inscribe_def(json!({"ritual":"handle-item","inputs":{"x":{"type":"string"}},"steps":[
+            {"if":"inputs.x == 'a'","then":[
+                {"id":"read_a","operation":"file.read_text","arguments":{"root":root,"path":"a"}},
+                {"assert":"steps.read_a.output.text == 'old'"},
+                {"id":"rewrite","operation":"file.write_text","arguments":{"root":root,"path":"a","text":"new"}}],
+             "else":[]},
+            {"id":"read_b","operation":"file.read_text","arguments":{"root":root,"path":"b"}},
+            {"if":"inputs.x == 'b'","then":[
+                {"id":"write","operation":"file.write_text","hold":true,
+                 "arguments":{"root":root,"path":"out","text":"${steps.read_b.output.text}"}}],"else":[]}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},"requires":requires}),false);
+    h.call("grant",json!({"ritual":"handle-item","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    h.inscribe_def(json!({"ritual":"child-premise","steps":[
+        {"id":"items","each":"x in [\"a\", \"b\"]","steps":[
+            {"id":"one","ritual":"handle-item","arguments":{"x":"${x}"}}]}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},"requires":requires}),false);
+    h.call("grant",json!({"ritual":"child-premise","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    let run = h.run(json!({"target":"child-premise"}));
+    assert_eq!(run["outcome"], "held", "{run}");
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "applied", "{res}");
+}
+
 #[test]
 fn a_child_that_rewrites_what_it_read_does_not_make_a_later_write_stale() {
     let h = Home::new("");
