@@ -1271,8 +1271,11 @@ impl Run {
                 // Nor do checkpoints keep what a restored step read from a
                 // file: a held write of this run cannot say its evidence
                 // still stands.
-                if !scope.frames[0].steps.is_empty()
-                    && (may_observe_files(&steps) || may_observe_files(&cleanup))
+                let restored: BTreeSet<&str> =
+                    scope.frames[0].steps.keys().map(String::as_str).collect();
+                let cfg = &self.core.cfg;
+                if restored_observed_files(cfg, &steps, &restored)
+                    || restored_observed_files(cfg, &cleanup, &restored)
                 {
                     self.read_evidence.lock().unwrap().lose();
                 }
@@ -2169,6 +2172,18 @@ impl Run {
             // of how it came out: what it read is their premise too.
             if matches!(s, Step::If(_) | Step::Match(_)) {
                 parent.deps.extend(self.flow.deps.iter().cloned());
+            }
+            // A loop, a child ritual and a fallback can each hold such a
+            // condition. That the step came through is a premise of what
+            // follows: its name leads to everything that ran inside it.
+            let nests = match s {
+                Step::Each(_) | Step::Ritual(_) => true,
+                Step::Operation(o) => !o.fallback.is_empty(),
+                Step::Model(m) => !m.fallback.is_empty(),
+                Step::If(_) | Step::Match(_) => false,
+            };
+            if nests && !self.flow.site.is_empty() {
+                parent.deps.insert(self.flow.site.clone());
             }
             if top_level {
                 self.checkpoint_top(&scope.frames[0], s, self.impure_count() != impure_before);
@@ -3654,7 +3669,7 @@ impl Run {
         // Items restored from checkpoints say nothing of a partial failure
         // inside them: when the body could have had one, they did.
         let resumed_pf = resume_from > 0 && may_have_continue_loop(body);
-        if resume_from > 0 && may_observe_files(body) {
+        if resume_from > 0 && may_observe_files(&self.core.cfg, body) {
             self.read_evidence.lock().unwrap().lose();
         }
         if resumed_pf {
@@ -4059,24 +4074,60 @@ fn may_consult_model(steps: &[Step]) -> bool {
 /// `abstain_if`, or a child ritual (which may hold one).
 /// Whether any step here, at any depth, could read a file whose digest a
 /// held write would pin (or calls a child ritual, which may).
-fn may_observe_files(steps: &[Step]) -> bool {
+/// Whether running this operation records what it read from a file: the
+/// same test `run_operation` applies, made on the definition.
+fn op_observes_a_file(cfg: &crate::util::Config, o: &plan::Operation) -> bool {
+    let effect = o
+        .operation
+        .split_once('.')
+        .and_then(|(reagent, tool)| reagent::tool_meta(Some(cfg), reagent, tool))
+        .map_or("unknown", |t| t.effect);
+    matches!(effect, "read" | "unknown")
+        && (o.operation.starts_with("file.") || o.arguments.contains_key("path"))
+}
+
+fn may_observe_files(cfg: &crate::util::Config, steps: &[Step]) -> bool {
     steps.iter().any(|step| match step {
-        Step::Operation(o) => {
-            o.operation.starts_with("file.")
-                || o.arguments.contains_key("path")
-                || may_observe_files(&o.fallback)
-        }
+        Step::Operation(o) => op_observes_a_file(cfg, o) || may_observe_files(cfg, &o.fallback),
         Step::Ritual(_) => true,
-        Step::Model(m) => may_observe_files(&m.fallback),
+        Step::Model(m) => may_observe_files(cfg, &m.fallback),
         Step::If(b) => {
-            may_observe_files(&b.then)
-                || may_observe_files(&b.otherwise)
-                || b.unknown.as_deref().is_some_and(may_observe_files)
+            may_observe_files(cfg, &b.then)
+                || may_observe_files(cfg, &b.otherwise)
+                || b.unknown.as_deref().is_some_and(|u| may_observe_files(cfg, u))
         }
         Step::Match(m) => {
-            m.cases.values().any(|b| may_observe_files(b)) || may_observe_files(&m.otherwise)
+            m.cases.values().any(|b| may_observe_files(cfg, b)) || may_observe_files(cfg, &m.otherwise)
         }
-        Step::Each(e) => may_observe_files(&e.steps),
+        Step::Each(e) => may_observe_files(cfg, &e.steps),
+    })
+}
+
+/// Whether a step restored from a checkpoint could have read a file when it
+/// first ran. Steps that have not run yet read theirs in this run, and a
+/// write is not a reading.
+fn restored_observed_files(
+    cfg: &crate::util::Config,
+    steps: &[Step],
+    restored: &BTreeSet<&str>,
+) -> bool {
+    let was = |id: &Option<String>| id.as_deref().is_some_and(|id| restored.contains(id));
+    steps.iter().any(|step| match step {
+        Step::Operation(o) => {
+            was(&o.id) && (op_observes_a_file(cfg, o) || may_observe_files(cfg, &o.fallback))
+        }
+        Step::Ritual(r) => was(&r.id),
+        Step::Model(m) => was(&m.id) && may_observe_files(cfg, &m.fallback),
+        Step::If(b) => {
+            restored_observed_files(cfg, &b.then, restored)
+                || restored_observed_files(cfg, &b.otherwise, restored)
+                || b.unknown.as_deref().is_some_and(|u| restored_observed_files(cfg, u, restored))
+        }
+        Step::Match(m) => {
+            m.cases.values().any(|b| restored_observed_files(cfg, b, restored))
+                || restored_observed_files(cfg, &m.otherwise, restored)
+        }
+        Step::Each(e) => was(&e.id) && may_observe_files(cfg, &e.steps),
     })
 }
 
