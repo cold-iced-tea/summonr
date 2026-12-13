@@ -4030,6 +4030,6 @@ fn a_stage_whose_inputs_cannot_be_rendered_fails_the_rite() {
         Ok(started) => h.call("rite_advance", json!({"rite": started["id"]})).unwrap_err(),
         Err(err) => err,
     };
-    assert!(err.message.contains("repeating"), "{}", err.message);
+    assert!(err.message.contains("refer to a large value once"), "{}", err.message);
     assert_eq!(status(), "failed");
 }

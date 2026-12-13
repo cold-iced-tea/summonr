@@ -437,6 +437,7 @@ impl Core {
         inputs: &Value,
     ) -> Result<Vec<Requirement>, RpcErr> {
         let input_scope = crate::exec::Scope {
+            data_bytes: ritual::TEMPLATE_REPEAT_BYTES,
             inputs: inputs.clone(),
             frames: vec![],
             input_tainted: HashSet::new(),

@@ -99,13 +99,14 @@ fn scalar_template_string(r: &[String], val: &Value) -> Result<String, String> {
 }
 
 /// How many bytes one rendering may hold beyond the largest single value
-/// it refers to.
+/// it refers to, unless the environment says otherwise (a run uses the
+/// owner's `limits.data_bytes`, which has the same default).
 pub const TEMPLATE_REPEAT_BYTES: usize = 1 << 20;
 
 /// Bounds what one rendering can allocate, at the one place every reference
 /// is substituted. The values a rendering copies in may together be as
 /// large as the largest single one of them (it already exists, at whatever
-/// size it has) plus `TEMPLATE_REPEAT_BYTES`. So one large value may be
+/// size it has) plus the environment's `render_allowance`. So one large value may be
 /// passed on, with small ones beside it; a large value repeated, or two
 /// large values joined, is refused. Without it a template naming one large
 /// value a thousand times allocates a thousand copies, and each step that
@@ -130,12 +131,12 @@ impl RenderBudget {
         Self::default()
     }
 
-    fn charge(&mut self, r: &[String], bytes: usize) -> Result<(), String> {
+    fn charge(&mut self, r: &[String], bytes: usize, allowance: usize) -> Result<(), String> {
         self.total = self.total.saturating_add(bytes);
         self.largest = self.largest.max(bytes);
-        if self.total > self.largest.saturating_add(TEMPLATE_REPEAT_BYTES) {
+        if self.total > self.largest.saturating_add(allowance) {
             return Err(format!(
-                "with `${{{}}}` this template holds more than {TEMPLATE_REPEAT_BYTES} bytes beyond the largest value it refers to; refer to a large value once, and do not join two large values",
+                "with `${{{}}}` this template holds more than {allowance} bytes beyond the largest value it refers to; refer to a large value once, and do not join two large values",
                 r.join(".")
             ));
         }
@@ -170,7 +171,7 @@ fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> 
     let parts = scan_template(s)?;
     if let Some(r) = single_template_ref(&parts) {
         let val = env.lookup(r)?;
-        budget.charge(r, value_bytes(&val))?;
+        budget.charge(r, value_bytes(&val), env.render_allowance())?;
         return Ok(val);
     }
     let mut out = String::new();
@@ -181,7 +182,7 @@ fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> 
                 let val = env.lookup(&r)?;
                 // Into text a value costs exactly what it renders as.
                 let text = scalar_template_string(&r, &val)?;
-                budget.charge(&r, text.len())?;
+                budget.charge(&r, text.len(), env.render_allowance())?;
                 out.push_str(&text);
             }
         }
@@ -393,6 +394,25 @@ mod budget_tests {
         assert!(render_value(&json!({"all": many}), &env).is_err());
         let nested = One(json!({"k": ["y".repeat(TEMPLATE_REPEAT_BYTES)]}));
         assert!(render_value(&json!(["${v}", "${v}", "${v}"]), &nested).is_err());
+    }
+
+    /// A run's environment carries the owner's data limit as its allowance.
+    #[test]
+    fn the_environment_sets_the_allowance() {
+        struct Roomy(Tree);
+        impl Env for Roomy {
+            fn lookup(&self, path: &[String]) -> Result<Value, String> {
+                self.0.lookup(path)
+            }
+            fn render_allowance(&self) -> usize {
+                4 * TEMPLATE_REPEAT_BYTES
+            }
+        }
+        let tree = || Tree(json!({"a": "x".repeat(2 * TEMPLATE_REPEAT_BYTES), "b": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}));
+        let both = json!({"values": "${a}", "against": "${b}"});
+        assert!(render_value(&both, &tree()).is_err());
+        assert!(render_value(&both, &Roomy(tree())).is_ok());
+        assert!(render_value(&json!(["${a}", "${a}", "${b}", "${b}"]), &Roomy(tree())).is_err());
     }
 
     #[test]

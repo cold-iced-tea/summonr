@@ -28,11 +28,16 @@ struct AssumptionChangeArgs {
 }
 
 struct RiteEnv {
+    data_bytes: usize,
     inputs: Value,
     stages: Map<String, Value>,
 }
 
 impl ritual::Env for RiteEnv {
+    fn render_allowance(&self) -> usize {
+        self.data_bytes
+    }
+
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
         match path.first().map(String::as_str) {
             Some("inputs") => ritual::descend(self.inputs.clone(), &path[1..], path),
@@ -269,6 +274,7 @@ impl Core {
                     }
                 }
                 let env = RiteEnv {
+                    data_bytes: self.cfg.data_bytes(),
                     inputs: inputs.clone(),
                     stages: stages_env,
                 };
