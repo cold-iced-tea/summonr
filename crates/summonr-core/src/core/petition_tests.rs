@@ -2721,3 +2721,112 @@ fn s7_r3_data_switch_secret_condition_redacts_arm_label() {
     assert_eq!(args_case, args_else);
     assert_eq!(text_case, text_else);
 }
+
+#[test]
+fn s7_fence_cached_and_revive_redacts_secret_verify_observe_evidence() {
+    let temp = crate::store::test_support::TempDir::new("summonr-s7-fence");
+    let secret_dir = temp.join("secret");
+    let public_dir = temp.join("public");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::create_dir_all(&public_dir).unwrap();
+    let secret_val = "FENCE_OBSERVE_SECRET_4242";
+    std::fs::write(secret_dir.join("cred.txt"), secret_val).unwrap();
+    let secret_root = secret_dir.to_str().unwrap().to_string();
+    let public_root = public_dir.to_str().unwrap().to_string();
+    let cfg = json!({"file_roots": {&secret_root: {"classification": "secret"}}}).to_string();
+    let h = Home::new_in(temp, &cfg);
+
+    h.inscribe_def(
+        json!({
+            "ritual": "fence-obs",
+            "model": "mock/keyword",
+            "mana": {"requests": 1, "time": "10s"},
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": public_root}}
+            ],
+            "steps": [
+                {
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": public_root, "path": "a.txt", "text": "x"},
+                    "verify": {
+                        "observe": "file.read_text",
+                        "arguments": {"root": secret_root, "path": "cred.txt"},
+                        "expect": {"text": secret_val}
+                    }
+                },
+                {"id": "m1", "model": {"prompt": "one"}},
+                {"id": "m2", "model": {"prompt": "exhaust"}}
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "fence-obs", "hold": "never", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"root": secret_root}})).unwrap();
+    h.call("grant", json!({"ritual": "fence-obs", "hold": "never", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": public_root}})).unwrap();
+
+    // 1. First run writes `a.txt` with secret verify.observe and exhausts on m2.
+    let first = h.run(json!({"target": "fence-obs"}));
+    assert_eq!(first["outcome"], "exhausted", "{first}");
+
+    // Verify `effect_fence.evidence` persisted in SQLite is ALREADY redacted (never raw secret).
+    let stored_ev: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT evidence FROM effect_fence WHERE summon=?1 AND step='w'",
+            rusqlite::params![first["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !stored_ev.contains(secret_val),
+        "raw secret leaked into effect_fence.evidence: {stored_ev}"
+    );
+
+    // 2. Defense-in-depth: drop `top#w` checkpoint AND inject a legacy unredacted fence row,
+    //    then revive so `w` executes through `FenceAcquire::Cached`.
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "DELETE FROM checkpoints WHERE summon=?1 AND path='top#w'",
+            rusqlite::params![first["id"].as_str().unwrap()],
+        )
+        .unwrap();
+        let legacy_unredacted = json!({
+            "class": "observed by the runtime",
+            "by": "file.read_text",
+            "observed": {"text": secret_val},
+            "expected": {"text": secret_val}
+        })
+        .to_string();
+        db.execute(
+            "UPDATE effect_fence SET evidence=?1 WHERE summon=?2 AND step='w'",
+            rusqlite::params![legacy_unredacted, first["id"].as_str().unwrap()],
+        )
+        .unwrap();
+    }
+    let revived = h.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = h.wait_run(revived["summon"].as_str().unwrap());
+    assert_eq!(done["outcome"], "returned", "{done}");
+
+    let events = h
+        .call("events", json!({"summon": revived["summon"], "slim": false}))
+        .unwrap();
+    assert!(
+        !events.to_string().contains(secret_val),
+        "secret leaked through FenceAcquire::Cached events: {events}"
+    );
+    let fenced_ev = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "op.fenced")
+        .expect("op.fenced cached event");
+    assert_eq!(fenced_ev["data"]["state"], "cached");
+    assert_eq!(fenced_ev["data"]["evidence"]["observed"], "<REDACTED>");
+    assert_eq!(fenced_ev["data"]["evidence"]["expected"], "<REDACTED>");
+}

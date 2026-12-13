@@ -2905,10 +2905,15 @@ impl Run {
                 .map_err(|e| Fail::Failed(e.message))?
             {
                 crate::core::FenceAcquire::Cached { output, evidence } => {
+                    let safe_evidence = if op_secret.is_secret() {
+                        redact_evidence(evidence)
+                    } else {
+                        evidence
+                    };
                     self.emit(
                         "op.fenced",
                         format!("{op} {sid} → cached (already applied)"),
-                        json!({"step": sid, "operation": op, "state": "cached", "evidence": evidence}),
+                        json!({"step": sid, "operation": op, "state": "cached", "evidence": safe_evidence}),
                     );
                     scope
                         .frames
@@ -2918,7 +2923,7 @@ impl Run {
                         .push(EffectRecord::Applied {
                             step: sid.into(),
                             operation: op.into(),
-                            evidence,
+                            evidence: safe_evidence,
                         });
                     return Ok((output, op_secret));
                 }
@@ -3149,9 +3154,15 @@ impl Run {
         evidence: Evidence,
         scope: &mut Scope,
     ) -> Result<Value, Fail> {
+        let simulated = matches!(evidence, Evidence::Simulated { .. });
+        let safe_evidence = if op_secret.is_secret() {
+            redact_evidence(evidence)
+        } else {
+            evidence
+        };
         if let Some(fk) = fence_key {
-            if !matches!(evidence, Evidence::Simulated { .. }) {
-                self.core.fence_complete(fk, &out, &evidence);
+            if !simulated {
+                self.core.fence_complete(fk, &out, &safe_evidence);
             }
         }
         let is_cmd = op.starts_with("cmd.") && tool != "list";
@@ -3172,7 +3183,6 @@ impl Run {
                 _ => brief(&out),
             }
         };
-        let simulated = matches!(evidence, Evidence::Simulated { .. });
         let mut observation = None;
         if !simulated && effect != "pure" && (args["path"].is_string() || op.starts_with("file.")) {
             let path = std::path::Path::new(args["root"].as_str().unwrap_or(""))
@@ -3200,7 +3210,7 @@ impl Run {
         let state = if simulated { "simulated" } else { "applied" };
         let text = format!("{op} {} → {shown}", brief(preview_args));
         if effect == "pure" {
-            let mut ev = serde_json::to_value(&evidence).expect("evidence serializes");
+            let mut ev = serde_json::to_value(&safe_evidence).expect("evidence serializes");
             if let Some(o) = ev.get_mut("observed") {
                 *o = if op_secret.is_secret() {
                     Value::String(REDACTED_SENTINEL.into())
@@ -3216,11 +3226,6 @@ impl Run {
             self.emit_light("op", text, data);
             return Ok(out);
         }
-        let safe_evidence = if op_secret.is_secret() {
-            redact_evidence(evidence)
-        } else {
-            evidence
-        };
         let logged_evidence = serde_json::to_value(&safe_evidence).expect("evidence serializes");
         let mut data = json!({"step": sid, "operation": op, "arguments": preview_args, "effect": effect, "state": state, "evidence": logged_evidence});
         if let Some((path, digest)) = observation {
