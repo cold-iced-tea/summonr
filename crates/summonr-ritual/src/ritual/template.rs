@@ -98,72 +98,44 @@ fn scalar_template_string(r: &[String], val: &Value) -> Result<String, String> {
     }
 }
 
-/// How many bytes one rendering may add by repeating values it refers to.
+/// How many bytes one rendering may hold beyond the largest single value
+/// it refers to.
 pub const TEMPLATE_REPEAT_BYTES: usize = 1 << 20;
 
-/// Bounds what one rendering can allocate. Each value referred to (an
-/// input, a step's record, a loop variable) may be copied in once at
-/// whatever size it has, since it already exists; every further copy of it
-/// or of a part of it is paid for out of `TEMPLATE_REPEAT_BYTES`. Without
-/// it a template naming one large value a thousand times allocates a
-/// thousand copies.
+/// Bounds what one rendering can allocate, at the one place every reference
+/// is substituted. The values a rendering copies in may together be as
+/// large as the largest single one of them (it already exists, at whatever
+/// size it has) plus `TEMPLATE_REPEAT_BYTES`. So one large value may be
+/// passed on, with small ones beside it; a large value repeated, or two
+/// large values joined, is refused. Without it a template naming one large
+/// value a thousand times allocates a thousand copies, and each step that
+/// joins what came before doubles what the run holds.
+///
+/// The rule looks only at sizes, never at which reference named what: two
+/// paths to the same data and two different values of the same size are
+/// treated alike.
 ///
 /// Several renderings whose results are kept together (the fields of one
 /// set of arguments) share one budget through `render_value_sharing`.
+#[derive(Default)]
 pub struct RenderBudget {
-    /// For each root: its whole size, and the bytes copied from under it.
-    roots: std::collections::HashMap<Vec<String>, (usize, usize)>,
-    /// Bytes copied beyond each root's own size, over all roots.
-    excess: usize,
-}
-
-impl Default for RenderBudget {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Bytes copied in so far.
+    total: usize,
+    /// The largest single value copied in.
+    largest: usize,
 }
 
 impl RenderBudget {
     pub fn new() -> Self {
-        Self { roots: Default::default(), excess: 0 }
+        Self::default()
     }
 
-    /// The value a reference is part of: an input, a step's record, or a
-    /// loop variable. References are counted against it, not one by one,
-    /// because two paths can name the same data (`x` and `x.a`, or a list
-    /// index spelled `0` and `00`).
-    fn root(r: &[String]) -> &[String] {
-        match r.first().map(String::as_str) {
-            Some("inputs" | "steps" | "stages") if r.len() >= 2 => &r[..2],
-            _ => &r[..r.len().min(1)],
-        }
-    }
-
-    fn charge(&mut self, r: &[String], bytes: usize, env: &dyn Env) -> Result<(), String> {
-        let root = Self::root(r);
-        // Everything under one root may be copied in once: parts of it
-        // that do not overlap never add up to more than the whole. Each
-        // root answers for itself: what was not copied from one root is
-        // no allowance for copying another twice.
-        let (whole, spent) = self.roots.entry(root.to_vec()).or_insert_with(|| {
-            // A root the ritual may not read whole (an abstained step, whose
-            // status alone is readable) is not read to be measured either.
-            // Measured the same way however the first reference is used:
-            // as text it costs less than as a value, and the order of a
-            // template's fields must not decide whether it renders.
-            let whole = if env.withheld(root) {
-                bytes
-            } else {
-                env.lookup(root).map(|v| value_bytes(&v)).unwrap_or(0).max(bytes)
-            };
-            (whole, 0)
-        });
-        let before = spent.saturating_sub(*whole);
-        *spent = spent.saturating_add(bytes);
-        self.excess = self.excess.saturating_add(spent.saturating_sub(*whole) - before);
-        if self.excess > TEMPLATE_REPEAT_BYTES {
+    fn charge(&mut self, r: &[String], bytes: usize) -> Result<(), String> {
+        self.total = self.total.saturating_add(bytes);
+        self.largest = self.largest.max(bytes);
+        if self.total > self.largest.saturating_add(TEMPLATE_REPEAT_BYTES) {
             return Err(format!(
-                "repeating `${{{}}}` makes this template pass {TEMPLATE_REPEAT_BYTES} bytes of repeated values; refer to a large value once",
+                "with `${{{}}}` this template holds more than {TEMPLATE_REPEAT_BYTES} bytes beyond the largest value it refers to; refer to a large value once, and do not join two large values",
                 r.join(".")
             ));
         }
@@ -198,7 +170,7 @@ fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> 
     let parts = scan_template(s)?;
     if let Some(r) = single_template_ref(&parts) {
         let val = env.lookup(r)?;
-        budget.charge(r, value_bytes(&val), env)?;
+        budget.charge(r, value_bytes(&val))?;
         return Ok(val);
     }
     let mut out = String::new();
@@ -209,7 +181,7 @@ fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> 
                 let val = env.lookup(&r)?;
                 // Into text a value costs exactly what it renders as.
                 let text = scalar_template_string(&r, &val)?;
-                budget.charge(&r, text.len(), env)?;
+                budget.charge(&r, text.len())?;
                 out.push_str(&text);
             }
         }
@@ -272,16 +244,41 @@ mod budget_tests {
         assert!(render_value(&json!(spellings), &env).is_err());
     }
 
-    /// Each stage's output is its own value: what other stages returned
-    /// is no allowance for copying this one twice.
+    /// One large value may be passed on with small ones beside it; two
+    /// large values may not be joined, whichever they are.
     #[test]
-    fn another_stages_output_does_not_pay_for_a_repeat() {
+    fn two_large_values_are_not_joined() {
         let env = Tree(json!({"stages": {
-            "big": {"output": {"text": "x".repeat(4 * TEMPLATE_REPEAT_BYTES)}},
+            "big": {"output": {"text": "x".repeat(4 * TEMPLATE_REPEAT_BYTES), "tag": "t"}},
             "prev": {"output": {"text": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}}));
-        let twice = json!("${stages.prev.output.text}${stages.prev.output.text}");
-        assert!(render_value(&twice, &env).is_err());
-        assert!(render_value(&json!("${stages.prev.output.text}${stages.big.output.text}"), &env).is_ok());
+        assert!(render_value(&json!("${stages.prev.output.text}${stages.prev.output.text}"), &env).is_err());
+        assert!(render_value(&json!("${stages.prev.output.text}${stages.big.output.text}"), &env).is_err());
+        assert!(render_value(&json!({"a": "${stages.prev.output.text}", "b": "${stages.big.output.text}"}), &env).is_err());
+        assert!(render_value(&json!("${stages.big.output.tag}: ${stages.big.output.text}"), &env).is_ok());
+    }
+
+    /// Whatever a loop variable or an input is called, and however much of
+    /// the environment one reference takes in, only sizes count.
+    #[test]
+    fn names_do_not_change_what_is_allowed() {
+        let env = Tree(json!({
+            "stages": "x".repeat(TEMPLATE_REPEAT_BYTES),
+            "inputs": {"a": "y".repeat(TEMPLATE_REPEAT_BYTES)}}));
+        assert!(render_value(&json!(["${stages}", "${stages}", "${stages}"]), &env).is_err());
+        assert!(render_value(&json!(["${inputs}", "${inputs}", "${inputs}"]), &env).is_err());
+        assert!(render_value(&json!(["${inputs}", "${inputs.a}", "${inputs.a}"]), &env).is_err());
+    }
+
+    /// What a chain of steps can hold grows by a fixed amount a step, not
+    /// by doubling: a step may not join two earlier large values.
+    #[test]
+    fn joining_what_came_before_does_not_double() {
+        let unit = TEMPLATE_REPEAT_BYTES;
+        let env = Tree(json!({"a": "x".repeat(unit), "b": "y".repeat(2 * unit), "c": "z".repeat(3 * unit)}));
+        // b + a is the largest plus the allowance: allowed, exactly.
+        assert!(render_template("${a}${b}", &env).is_ok());
+        assert!(render_template("${a}${b}${c}", &env).is_err());
+        assert!(render_template("${b}${c}", &env).is_err());
     }
 
     /// A small part of one value pays nothing toward repeating another.
@@ -307,7 +304,7 @@ mod budget_tests {
         render_value_sharing(&json!("prefix ${inputs.big}"), &env, &mut budget).unwrap();
     }
 
-    /// A root that may not be read whole is not read to be measured.
+    /// Nothing but the reference itself is read to measure it.
     #[test]
     fn a_withheld_root_is_not_looked_up() {
         struct Abstained(std::cell::Cell<usize>);
@@ -332,17 +329,6 @@ mod budget_tests {
     fn a_value_and_a_part_of_it_are_the_same_data() {
         let env = Tree(json!({"inputs": {"x": {"a": "x".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}));
         assert!(render_value(&json!({"left": "${inputs.x}", "right": "${inputs.x.a}"}), &env).is_err());
-        // Parts that do not overlap are each used once.
-        let env = Tree(json!({"inputs": {"x": {
-            "a": "x".repeat(2 * TEMPLATE_REPEAT_BYTES), "b": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}));
-        assert!(render_value(&json!({"left": "${inputs.x.a}", "right": "${inputs.x.b}"}), &env).is_ok());
-    }
-
-    #[test]
-    fn object_keys_that_look_like_numbers_are_different_values() {
-        let env = Tree(json!({"inputs": {"obj": {
-            "0": "x".repeat(2 * TEMPLATE_REPEAT_BYTES), "00": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}));
-        assert!(render_value(&json!(["${inputs.obj.0}", "${inputs.obj.00}"]), &env).is_ok());
     }
 
     #[test]
@@ -398,7 +384,7 @@ mod budget_tests {
     #[test]
     fn repeating_a_large_value_is_refused() {
         let env = One(json!("x".repeat(TEMPLATE_REPEAT_BYTES)));
-        // Twice is one free copy and one paid copy: exactly the allowance.
+        // Twice is the largest value and the allowance, exactly.
         assert!(render_template("${v}${v}", &env).is_ok());
         let err = render_template("${v}${v}${v}", &env).unwrap_err();
         assert!(err.contains("`${v}`") && err.contains("refer to a large value once"), "{err}");
