@@ -844,6 +844,10 @@ impl Core {
         };
 
         let review = review_val.to_string();
+        // A review that cannot be read back cannot be reviewed.
+        if serde_json::from_str::<Value>(&review).is_err() {
+            return Err(RpcErr::invalid("the proposal nests too deeply for its review to be read back"));
+        }
         if canonical.len() + review.len() > MAX_SNAPSHOT_BYTES {
             return Err(RpcErr::invalid(format!(
                 "compiled proposal and review exceed {MAX_SNAPSHOT_BYTES} bytes"
