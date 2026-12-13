@@ -76,6 +76,10 @@ struct InscribePackArgs {
     replace: bool,
 }
 
+/// The most a pack's import report may weigh: well under the frame limit
+/// of the socket it is sent over, with room for the rest of the reply.
+const PACK_REPLY_BYTES: usize = 16 * 1024 * 1024;
+
 impl Core {
     /// Look up a pinned peer's public key by its key ID (for signed peer reliquary reads).
     pub(super) fn peer_by_key(&self, key_id: &str) -> Option<(String, PublicKey)> {
@@ -665,6 +669,18 @@ impl Core {
                         now,
                     ],
                 )?;
+            }
+            // The reply carries all of this. If it could not be sent, the
+            // pack would be saved with nothing said of the grants it
+            // brought back: so it is measured before the save is kept.
+            let requires: Vec<String> = pack.manifest.root.definition.requires.iter()
+                .flat_map(Requirement::atoms).map(|g| g.describe()).collect();
+            let reply = serde_json::to_string(&json!([&inscribed, &effects, requires])).unwrap_or_default();
+            if reply.len() > PACK_REPLY_BYTES {
+                return Err(RpcErr::invalid(format!(
+                    "this pack's report would be {} bytes, more than the {PACK_REPLY_BYTES} that can be sent back; nothing was saved",
+                    reply.len()
+                )));
             }
             Ok(())
         })?;

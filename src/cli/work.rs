@@ -1,4 +1,4 @@
-use super::output::resolve_path;
+use super::output::{resolve_path, sanitize_terminal_strict};
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{bold, paint, Ink};
@@ -309,12 +309,15 @@ pub(crate) fn reliquary_command(op: &Op, client: &mut Client) -> i32 {
         "inscribe" | "save" | "import" => {
             println!(
                 "Inscribed pack {} v{} ({}) — grants transferred: none",
-                bold(Ink::Bone, s(d, "pack")),
+                bold(Ink::Bone, &sanitize_terminal_strict(s(d, "pack"))),
                 d["version"],
                 paint(Ink::Dim, &s(d, "hash").chars().take(12).collect::<String>())
             );
             for r in d["inscribed"].as_array().into_iter().flatten() {
-                println!("  {} v{} ({})", s(r, "ritual"), r["version"], s(r, "status"));
+                // Names come from the pack: nothing in one may move the
+                // cursor over the lines printed here.
+                let name = sanitize_terminal_strict(s(r, "ritual"));
+                println!("  {name} v{} ({})", r["version"], s(r, "status"));
                 let again = r["reactivated_grants"].as_u64().unwrap_or(0);
                 if again > 0 {
                     println!(
@@ -322,7 +325,7 @@ pub(crate) fn reliquary_command(op: &Op, client: &mut Client) -> i32 {
                         paint(Ink::Gold, "!"),
                         count(again, "grant", "grants"),
                         if again == 1 { "applies" } else { "apply" },
-                        s(r, "ritual")
+                        name
                     );
                 }
             }
