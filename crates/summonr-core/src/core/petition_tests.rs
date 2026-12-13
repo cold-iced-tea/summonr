@@ -1413,3 +1413,49 @@ fn permit_refuses_when_pinned_read_evidence_file_changes() {
     );
     assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "new-output");
 }
+
+#[test]
+fn leyline_gate_rechecks_configured_claims_before_dispatch() {
+    for (status, expected) in [
+        ("TRUE", "applied"), ("FALSE", "applied"), ("UNKNOWN", "stale"),
+        ("DIRTY_SUSPENDED", "stale"), ("wrong-symbol", "stale"), ("missing", "stale"),
+    ] {
+        let server = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    if req['method'] == 'initialize':
+        result = {'protocolVersion':'2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'fixture','version':'1'}}
+    else:
+        args = req['params']['arguments']
+        assert args['action'] == 'verify' and args['claims'] == [{'claim_id':'c','symbol_id':'a.rs:f'}]
+        result = {'structuredContent':{'format':'scry-trace/1','status':'ok','nodes':[{'id':'c','label':'a.rs:f','status':sys.argv[1]}]}}
+        if sys.argv[1] == 'wrong-symbol':
+            result['structuredContent']['nodes'][0].update(label='other.rs:f', status='TRUE')
+        if sys.argv[1] == 'missing':
+            result['structuredContent']['nodes'] = []
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}),flush=True)
+"#;
+        let h = Home::new(&json!({
+            "petitions":{"leyline_claims":{"guarded":{"c":"a.rs:f"}}},
+            "mcp_reagents":{"leyline":{"command":["python3","-c",server,status],
+                "tools":{"leyline_claim_check":{"effect":"read"}}}}
+        }).to_string());
+        let root = h.path("dest");
+        std::fs::create_dir_all(&root).unwrap();
+        h.inscribe_def(json!({"ritual":"guarded",
+            "reagents":{"file":{"select":["write_text"]},"leyline":{"select":["leyline_claim_check"]}},
+            "requires":[{"reagent":"file","action":"write_text","on":{"root":root}},
+                        {"reagent":"leyline","action":"leyline_claim_check"}],
+            "steps":[{"id":"save","operation":"file.write_text","hold":true,
+                "arguments":{"root":root,"path":"result","text":"saved"}}]}),false);
+        h.call("grant",json!({"ritual":"guarded","scopes":[{"reagent":"file","select":["write_text"]}],"on":{"root":root}})).unwrap();
+        h.call("grant",json!({"ritual":"guarded","scopes":[{"reagent":"leyline","select":["leyline_claim_check"]}]})).unwrap();
+        h.run(json!({"target":"guarded"}));
+        let list = h.call("petitions", json!({"status":"pending"})).unwrap();
+        let out = permit(&h, list[0]["id"].as_str().unwrap());
+        assert_eq!(out["decided"][0]["status"], expected, "{out}");
+        assert_eq!(h.root.join("dest/result").exists(), expected == "applied");
+    }
+}
