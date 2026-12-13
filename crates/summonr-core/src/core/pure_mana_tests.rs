@@ -266,38 +266,38 @@ fn a_parallel_pure_loop_under_the_limit_finishes_across_rounds() {
     let run = h.run(json!({"target": "rounds", "args": {"text": "x".repeat(20 * 1024)}}));
     assert_eq!(run["outcome"], "returned", "{}", error(&run));
     assert_eq!(run["result"]["n"], 500, "{}", error(&run));
-    let labels: Vec<&str> = run["result"]["labels"].as_array().unwrap().iter().map(|i| i["item"].as_str().unwrap()).collect();
-    let mut sorted = labels.clone();
-    sorted.dedup();
-    assert_eq!(sorted.len(), 500, "an item was recorded twice or out of order");
+    let labels: Vec<String> = run["result"]["labels"].as_array().unwrap().iter().map(|i| i["item"].as_str().unwrap().to_string()).collect();
+    let expected: Vec<String> = (0..500).map(|i| i.to_string()).collect();
+    assert_eq!(labels, expected, "every item once, in order");
 }
 
-/// A failed item's error waits to be recorded as much as an output does:
-/// the workers pause on it, and the loop still records every item.
+/// A failed item's error waits to be recorded as much as an output does,
+/// and is recorded whole: a loop of large failures passes the limit after
+/// a few items, not after all of them have run.
 #[test]
-fn a_parallel_pure_loop_of_large_failures_is_recorded_in_rounds() {
+fn a_parallel_pure_loop_of_large_failures_stops_early() {
     let h = Home::new("");
     h.inscribe_def(
         json!({
             "ritual": "loud",
-            "reagents": {"data": {"select": ["range", "assert"]}},
+            "reagents": {"data": {"select": ["range", "choose"]}},
             "inputs": {"text": {"type": "string"}},
             "mana": {"requests": 0, "time": "120s"},
             "steps": [
-                {"id": "nums", "operation": "data.range", "arguments": {"start": 0, "end": 40}},
+                {"id": "nums", "operation": "data.range", "arguments": {"start": 0, "end": 10000}},
                 {"id": "fails", "each": "n in steps.nums.output", "parallel": 4, "on_failure": "continue", "steps": [
-                    {"id": "no", "operation": "data.assert", "arguments": {"condition": false, "message": "${inputs.text}"}}
+                    {"id": "no", "operation": "data.choose", "arguments": {"from": {}, "key": "${inputs.text}"}}
                 ]}
             ],
-            "return": {"counts": "${steps.fails.counts}", "first": "${steps.fails.output.0.error}"}
+            "return": {"ok": true}
         }),
         false,
     );
+    let started = std::time::Instant::now();
     let run = h.run(json!({"target": "loud", "args": {"text": "x".repeat(200 * 1024)}}));
-    assert_eq!(run["outcome"], "returned", "{}", error(&run));
-    assert_eq!(run["result"]["counts"]["invalid"], 40, "{run}");
-    // The record keeps a short form of each error, not the megabytes.
-    assert!(run["result"]["first"].as_str().unwrap().len() < 1024, "{run}");
+    assert_eq!(run["outcome"], "invalid", "{}", error(&run).chars().take(300).collect::<String>());
+    assert!(error(&run).contains("(limits.data_bytes)"), "{}", error(&run).chars().take(300).collect::<String>());
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
 }
 
 #[test]

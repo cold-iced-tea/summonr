@@ -3943,8 +3943,10 @@ fn waiting_item_bytes(label: &str, frame: &Frame, ran: &Result<(), Fail>, keep: 
     kept.saturating_add((128 + label.len() + error + steps) as u64)
 }
 
-/// Let go of the outputs an item's record will not keep.
+/// Let go of what an item's record will not keep.
 fn drop_unkept_outputs(frame: &mut Frame, keep: Option<&[String]>) {
+    // The item's own variable is not read again once it has run.
+    frame.vars.clear();
     for (k, v) in frame.steps.iter_mut() {
         if !record_keeps(k, v, keep) {
             v.output = Value::Null;
