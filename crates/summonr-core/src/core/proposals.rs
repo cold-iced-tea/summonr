@@ -8,6 +8,8 @@ use crate::requests::MAX_PROPOSAL_DEFINITION_BYTES;
 const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 const MAX_PENDING: i64 = 256;
 const MAX_HISTORICAL_RUNS: i64 = 32;
+/// How many recent runs are looked through for ones a restricted proposer may see.
+const MAX_VISIBILITY_SCAN: i64 = 4096;
 const MAX_BASELINE_CASES: usize = 64;
 const MAX_MISMATCHES_RECORDED: usize = 8;
 const MAX_MISMATCH_VALUE_BYTES: usize = 512;
@@ -146,58 +148,70 @@ fn check_pins(
 impl Core {
     /// The most recent runs of the base version that `viewer` may see. The
     /// candidate is run on their inputs and the proposer learns how many
-    /// outputs matched, so a run the proposer could not read is not sampled.
+    /// outputs matched, so a run the proposer could not read is not sampled:
+    /// it is neither loaded nor counted towards the sample.
     fn sample_historical_runs(
         &self,
         name: &str,
         base_version: u32,
         viewer: Option<&principal::PrincipalId>,
     ) -> Result<Vec<HistoricalRun>, RpcErr> {
-        let mut runs = self.recent_historical_runs(name, base_version)?;
-        if let Some(who) = viewer {
-            if !self.can_see_all(who) {
-                runs.retain(|run| self.summon_visible_to(who, &run.id, false));
-            }
-        }
-        Ok(runs)
-    }
-
-    fn recent_historical_runs(
-        &self,
-        name: &str,
-        base_version: u32,
-    ) -> Result<Vec<HistoricalRun>, RpcErr> {
+        const WHERE: &str = "ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL";
+        let restricted = viewer.filter(|who| !self.can_see_all(who));
+        let ids: Vec<String> = {
+            let db = self.db.lock().unwrap();
+            let limit = if restricted.is_some() { MAX_VISIBILITY_SCAN } else { MAX_HISTORICAL_RUNS };
+            let mut st = db
+                .prepare(&format!(
+                    "SELECT id FROM summons WHERE {WHERE} ORDER BY ended DESC, id DESC LIMIT ?3"
+                ))
+                .map_err(storage_error)?;
+            let rows = st
+                .query_map(params![name, base_version, limit], |r| r.get(0))
+                .map_err(storage_error)?;
+            rows.collect::<Result<_, _>>().map_err(storage_error)?
+        };
+        let ids: Vec<String> = match restricted {
+            Some(who) => ids
+                .into_iter()
+                .filter(|id| self.summon_visible_to(who, id, false))
+                .take(MAX_HISTORICAL_RUNS as usize)
+                .collect(),
+            None => ids,
+        };
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
                 "SELECT id, inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended
-                 FROM summons
-                 WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL
-                 ORDER BY ended DESC, id DESC
-                 LIMIT ?3",
+                 FROM summons WHERE id=?1",
             )
             .map_err(storage_error)?;
-        let rows = st
-            .query_map(params![name, base_version, MAX_HISTORICAL_RUNS], |r| {
-                let started: i64 = r.get(7)?;
-                let ended: Option<i64> = r.get(8)?;
-                let duration_ms = ended
-                    .unwrap_or(started)
-                    .saturating_sub(started)
-                    .max(0) as u64;
-                Ok(HistoricalRun {
-                    id: r.get(0)?,
-                    inputs: crate::store::json_value(r.get(1)?)?,
-                    result: crate::store::json_value(r.get(2)?)?,
-                    requests: r.get::<_, u64>(3)?,
-                    tokens: r.get::<_, u64>(4)?,
-                    cost_microusd: r.get::<_, Option<u64>>(5)?,
-                    tool_calls: r.get::<_, Option<u64>>(6)?,
-                    duration_ms,
+        let mut runs = Vec::with_capacity(ids.len());
+        for id in ids {
+            let run = st
+                .query_row([&id], |r| {
+                    let started: i64 = r.get(7)?;
+                    let ended: Option<i64> = r.get(8)?;
+                    let duration_ms = ended
+                        .unwrap_or(started)
+                        .saturating_sub(started)
+                        .max(0) as u64;
+                    Ok(HistoricalRun {
+                        id: r.get(0)?,
+                        inputs: crate::store::json_value(r.get(1)?)?,
+                        result: crate::store::json_value(r.get(2)?)?,
+                        requests: r.get::<_, u64>(3)?,
+                        tokens: r.get::<_, u64>(4)?,
+                        cost_microusd: r.get::<_, Option<u64>>(5)?,
+                        tool_calls: r.get::<_, Option<u64>>(6)?,
+                        duration_ms,
+                    })
                 })
-            })
-            .map_err(storage_error)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(storage_error)
+                .optional()
+                .map_err(storage_error)?;
+            runs.extend(run);
+        }
+        Ok(runs)
     }
 
     fn run_sealed_candidate(
@@ -773,11 +787,11 @@ impl Core {
             review_val["transmutation_proof"] = proof;
             review_val["proof_summary"] = proof_summary.clone();
             review_val["proof_digest"] = json!(digest);
+            // What a replayed submission is answered with, whatever the
+            // owner's review later adds.
+            review_val["proposer_proof_summary"] = proof_summary.clone();
             if restricted.is_some() {
                 review_val["proof_scope"] = json!("proposer");
-                // What a replayed submission is answered with, whatever the
-                // owner's review later adds.
-                review_val["proposer_proof_summary"] = proof_summary.clone();
             }
             review_val["grant_impact"] = grant_impact;
             revision_kind = Some(kind_str);
@@ -871,6 +885,19 @@ impl Core {
         let Id { id } = decode(params)?;
         self.complete_proof(&id)?;
         let mut shown = self.db.proposal(&id)?;
+        // A proof holds other principals' inputs and outputs. Whoever cannot
+        // see every run reads the review without it.
+        if principal::require_principal().is_ok_and(|who| !self.can_see_all(&who)) {
+            if let Some(review) = shown["review"].as_object_mut() {
+                let had_proof = review.remove("transmutation_proof").is_some();
+                for key in ["proof_summary", "proof_digest", "proposer_proof_summary"] {
+                    review.remove(key);
+                }
+                if had_proof {
+                    review.insert("proof_withheld".into(), json!(true));
+                }
+            }
+        }
         // Grants change after submission: count them as they stand now.
         if shown["status"] == "pending" {
             if let (Some(name), Some(hash), Some(base)) = (
@@ -1043,11 +1070,14 @@ impl Core {
                         if suspended > 0 {
                             result["suspended_grants"] = json!(suspended);
                         }
-                        let restored: bool = tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM rituals WHERE name=?1 AND hash=?2 AND version<?3)",
-                            params![name, hash, version],
-                            |r| r.get(0),
-                        )?;
+                        // As on the first accept: content equal to its own
+                        // base restores nothing.
+                        let restored: bool = revises_hash.as_deref() != Some(hash.as_str())
+                            && tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM rituals WHERE name=?1 AND hash=?2 AND version<?3)",
+                                params![name, hash, version],
+                                |r| r.get(0),
+                            )?;
                         let reactivated: usize = if restored {
                             tx.query_row(
                                 "SELECT COUNT(*) FROM grants WHERE ritual=?1 AND ritual_hash=?2",
@@ -1059,6 +1089,14 @@ impl Core {
                         };
                         if reactivated > 0 {
                             result["reactivated_grants"] = json!(reactivated);
+                        }
+                        let active: usize = tx.query_row(
+                            "SELECT COUNT(*) FROM grants WHERE ritual=?1 AND ritual_hash=?2",
+                            params![name, hash],
+                            |r| r.get(0),
+                        )?;
+                        if active > 0 {
+                            result["active_grants"] = json!(active);
                         }
                     }
                 }
@@ -1129,6 +1167,11 @@ impl Core {
                         &cand_report,
                         &|n, v| Store::ritual_in(tx, n, v).ok().flatten(),
                     );
+                    if snapshot["proof_scope"] == "proposer" {
+                        return Err(RpcErr::conflict(format!(
+                            "revision proposal `{id}` is proven only against the runs its proposer could see; someone who sees every run must open it first (`proposal show {id}`)"
+                        )));
+                    }
                     let has_unpinned_grants: bool = tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM grants WHERE ritual=?1 AND ritual_hash IS NULL)",
                         [&name],
@@ -1184,6 +1227,16 @@ impl Core {
                     }
                     if reactivated > 0 {
                         result["reactivated_grants"] = json!(reactivated);
+                    }
+                    // Every grant bound to this content, restored or never
+                    // suspended (content equal to its base).
+                    let active: usize = tx.query_row(
+                        "SELECT COUNT(*) FROM grants WHERE ritual=?1 AND ritual_hash=?2",
+                        params![name, hash],
+                        |r| r.get(0),
+                    )?;
+                    if active > 0 {
+                        result["active_grants"] = json!(active);
                     }
                     if let Some(d) = &proof_digest {
                         result["proof_digest"] = json!(d);
@@ -1832,6 +1885,13 @@ return:
     /// The proof runs the candidate on past inputs and reports how many
     /// outputs matched. A familiar must not get that answer about runs it
     /// could not read itself.
+    fn stored_in(db: &rusqlite::Connection, id: &str) -> Value {
+        let raw: String = db
+            .query_row("SELECT review FROM ritual_proposals WHERE id=?1", [id], |r| r.get(0))
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
     #[test]
     fn a_familiars_proof_samples_only_runs_it_may_see() {
         let home = Home::new("");
@@ -1881,6 +1941,21 @@ return:
         let replayed = propose(Some(&fam_key), &candidate);
         assert_eq!(replayed["id"], blind["id"]);
         assert_eq!(replayed["proof_summary"], blind["proof_summary"], "{replayed}");
+        // A proposal stored before the proposer's answer was recorded is
+        // replayed without a proof: what it holds may be the owner's.
+        {
+            let db = home.core.db.lock().unwrap();
+            let mut review = stored_in(&db, blind["id"].as_str().unwrap());
+            review.as_object_mut().unwrap().remove("proposer_proof_summary");
+            db.execute(
+                "UPDATE ritual_proposals SET review=?2 WHERE id=?1",
+                params![blind["id"].as_str().unwrap(), review.to_string()],
+            )
+            .unwrap();
+        }
+        let legacy = propose(Some(&fam_key), &candidate);
+        assert_eq!(legacy["id"], blind["id"]);
+        assert!(legacy.get("proof_summary").is_none(), "{legacy}");
 
         // Its own run is its to sample.
         let started = home

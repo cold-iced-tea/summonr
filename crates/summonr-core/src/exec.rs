@@ -1720,6 +1720,7 @@ impl Run {
                                 .chain(v.expect.values())
                                 .any(|raw| scope.value_is_partial_failure(raw))
                         });
+                    let partial_before = self.partial_failure_work_count();
                     let Recovered { output: out, abstained, model_tainted: fallback_tainted, abstain_marked: fallback_abstain, partial_failure: fallback_pf } = self.run_with_recovery(
                         s.id.as_deref().unwrap_or(&s.operation),
                         s.retry,
@@ -1758,7 +1759,11 @@ impl Run {
                     if (step_abstain || fallback_abstain || abstained) && !id.is_empty() {
                         frame.abstain_steps.insert(id.clone());
                     }
-                    if (step_partial_failure || fallback_pf) && !id.is_empty() {
+                    // The step may have learnt of a partial failure while it
+                    // ran (a pact's caller-hold condition is read there).
+                    let learnt_pf = self.partial_failure_work_count() != partial_before;
+                    let frame = scope.frames.last_mut().unwrap();
+                    if (step_partial_failure || fallback_pf || learnt_pf) && !id.is_empty() {
                         frame.partial_failure_steps.insert(id.clone());
                     }
                     frame.abstain_sticky |= step_abstain || fallback_abstain;

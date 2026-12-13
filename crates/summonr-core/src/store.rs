@@ -83,11 +83,10 @@ impl Proposal {
                 .map(str::to_string);
             // The submitter is answered again with what it was first told,
             // not with what the owner's review has since added.
-            if let Some(summary) = review
-                .get("proposer_proof_summary")
-                .or_else(|| review.get("proof_summary"))
-                .filter(|v| !v.is_null())
-            {
+            // A proposal stored before that was recorded is answered
+            // without a proof: its stored one may cover runs the submitter
+            // could not see.
+            if let Some(summary) = review.get("proposer_proof_summary").filter(|v| !v.is_null()) {
                 p.proof_summary = Some(summary.clone());
             }
         }

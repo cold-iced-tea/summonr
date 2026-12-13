@@ -596,6 +596,12 @@ fn accepted_lines(d: &Value) -> Vec<String> {
                 "  {suspended} prior grant(s) remain pinned to the previous hash. Review with: summonr allow {name} --confirm"
             ),
         ));
+    } else if reactivated == 0 && d["active_grants"].as_u64().unwrap_or(0) > 0 {
+        let name = field(d, "name");
+        let active = d["active_grants"].as_u64().unwrap_or(0);
+        out.push(format!(
+            "  {active} grant(s) bound to this exact content are in effect. Review with: summonr allow check {name}"
+        ));
     } else if reactivated == 0 {
         out.push(paint(
             Ink::Dim,
