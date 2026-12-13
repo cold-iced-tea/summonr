@@ -467,7 +467,8 @@ fn transmutation_review_lines(d: &Value) -> Vec<String> {
             .collect();
         out.push(format_row("risk_flags", &list.join(", ")));
     }
-    if diff["requires_confirm"].as_bool() == Some(true) {
+    let reactivated = grants["reactivated_grants"].as_u64().unwrap_or(0);
+    if diff["requires_confirm"].as_bool() == Some(true) || reactivated > 0 {
         out.push(format_row(
             "confirm",
             "required (`proposal accept ID --confirm`)",
@@ -483,6 +484,14 @@ fn transmutation_review_lines(d: &Value) -> Vec<String> {
                 "{pinned} pinned (stay pinned to v{base_v}), {unpinned} unpinned, {floors} approval floor(s) preserved"
             ),
         ));
+        if reactivated > 0 {
+            out.push(format_row(
+                "reactivates",
+                &format!(
+                    "{reactivated} grant(s) bound to this exact content by an older version take effect again on acceptance"
+                ),
+            ));
+        }
     }
     out
 }
@@ -566,6 +575,13 @@ fn accepted_lines(d: &Value) -> Vec<String> {
         d["version"]
     )];
     let suspended = d["suspended_grants"].as_u64().unwrap_or(0);
+    let reactivated = d["reactivated_grants"].as_u64().unwrap_or(0);
+    if reactivated > 0 {
+        let name = field(d, "name");
+        out.push(format!(
+            "  {reactivated} grant(s) made for this exact content under an older version are in effect again. Review with: summonr allow check {name}"
+        ));
+    }
     if suspended > 0 {
         let name = field(d, "name");
         out.push(paint(
@@ -574,7 +590,7 @@ fn accepted_lines(d: &Value) -> Vec<String> {
                 "  {suspended} prior grant(s) remain pinned to the previous hash. Review with: summonr allow {name} --confirm"
             ),
         ));
-    } else {
+    } else if reactivated == 0 {
         out.push(paint(
             Ink::Dim,
             "  Accepting inscribes the ritual; it holds no grants. Check them: summonr allow check",

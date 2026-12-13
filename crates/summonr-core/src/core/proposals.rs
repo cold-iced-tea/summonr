@@ -144,7 +144,25 @@ fn check_pins(
 }
 
 impl Core {
+    /// The most recent runs of the base version that `viewer` may see. The
+    /// candidate is run on their inputs and the proposer learns how many
+    /// outputs matched, so a run the proposer could not read is not sampled.
     fn sample_historical_runs(
+        &self,
+        name: &str,
+        base_version: u32,
+        viewer: Option<&principal::PrincipalId>,
+    ) -> Result<Vec<HistoricalRun>, RpcErr> {
+        let mut runs = self.recent_historical_runs(name, base_version)?;
+        if let Some(who) = viewer {
+            if !self.can_see_all(who) {
+                runs.retain(|run| self.summon_visible_to(who, &run.id, false));
+            }
+        }
+        Ok(runs)
+    }
+
+    fn recent_historical_runs(
         &self,
         name: &str,
         base_version: u32,
@@ -256,8 +274,9 @@ impl Core {
         candidate: &Ritual,
         cand_hash: &str,
         cand_report: &ritual::ValidationReport,
+        viewer: Option<&principal::PrincipalId>,
     ) -> Result<(Value, Value), RpcErr> {
-        let historical = self.sample_historical_runs(name, base_version)?;
+        let historical = self.sample_historical_runs(name, base_version, viewer)?;
         let runs_sampled = historical.len();
         let mut max_requests = 0u64;
         let mut max_tokens = 0u64;
@@ -509,9 +528,19 @@ impl Core {
         Ok((proof, summary))
     }
 
-    fn grant_impact_summary(&self, name: &str, base_hash: &str) -> Result<Value, RpcErr> {
+    fn grant_impact_summary(&self, name: &str, base_hash: &str, candidate_hash: &str) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
         let bindings = Store::grant_bindings(&db, name)?;
+        // Grants are bound to content. A candidate equal to an older version
+        // carries that version's hash, so its grants apply again on acceptance.
+        let reactivated_grants = if candidate_hash == base_hash {
+            0
+        } else {
+            bindings
+                .iter()
+                .filter(|(_, h)| h.as_deref() == Some(candidate_hash))
+                .count()
+        };
         let pinned_grants = bindings
             .iter()
             .filter(|(_, h)| h.as_deref() == Some(base_hash))
@@ -524,6 +553,7 @@ impl Core {
         Ok(json!({
             "pinned_grants": pinned_grants,
             "unpinned_grants": unpinned_grants,
+            "reactivated_grants": reactivated_grants,
             "approval_floors": approval_floors,
             "pinned_grants_stay_pinned_to_base": true,
             "approval_floors_preserved": true,
@@ -691,6 +721,7 @@ impl Core {
         let mut revision_kind: Option<String> = None;
         let mut proof_summary_out: Option<Value> = None;
         let mut proof_digest_out: Option<String> = None;
+        let mut proposer_summary: Option<Value> = None;
         let (revises_v_col, revises_h_col) = if let Some((base_v, base_h, base_def)) = &base_info {
             let base_report = ritual::validate_ritual(
                 base_def,
@@ -717,8 +748,29 @@ impl Core {
                 &def,
                 &cand_hash,
                 &cand_report,
+                None,
             )?;
-            let grant_impact = self.grant_impact_summary(&def.ritual, base_h)?;
+            // The owner's review is proven against every past run. A proposer
+            // who cannot read them all is answered from the runs it can.
+            let proposer = principal_who
+                .clone()
+                .or_else(|| principal::require_principal().ok());
+            if let Some(who) = proposer.as_ref().filter(|who| !self.can_see_all(who)) {
+                let (_, mut own) = self.compute_transmutation_proof(
+                    &def.ritual,
+                    *base_v,
+                    &def,
+                    &cand_hash,
+                    &cand_report,
+                    Some(who),
+                )?;
+                // Its digest covers a proof nobody keeps.
+                if let Some(own) = own.as_object_mut() {
+                    own.remove("proof_digest");
+                }
+                proposer_summary = Some(own);
+            }
+            let grant_impact = self.grant_impact_summary(&def.ritual, base_h, &cand_hash)?;
             let digest = proof_summary["proof_digest"]
                 .as_str()
                 .unwrap_or("")
@@ -808,7 +860,11 @@ impl Core {
                 "ok",
                 &audit_detail,
             )?;
-            Ok(proposal.summary())
+            let mut summary = proposal.summary();
+            if let Some(own) = proposer_summary {
+                summary["proof_summary"] = own;
+            }
+            Ok(summary)
         })
     }
 
@@ -985,8 +1041,22 @@ impl Core {
                     let unpinned_risk = has_unpinned_grants
                         && (!diff.effects.added_effects.is_empty()
                             || !diff.effects.relaxed_holds.is_empty());
-                    if (diff.requires_confirm || unpinned_risk) && !confirm {
+                    // The candidate's hash is an older version's: grants bound
+                    // to it take effect again without a `grant confirm`.
+                    let reactivated: usize = if hash == base_h {
+                        0
+                    } else {
+                        tx.query_row(
+                            "SELECT COUNT(*) FROM grants WHERE ritual=?1 AND ritual_hash=?2",
+                            params![name, hash],
+                            |r| r.get(0),
+                        )?
+                    };
+                    if (diff.requires_confirm || unpinned_risk || reactivated > 0) && !confirm {
                         let mut flags = diff.risk_flags.clone();
+                        if reactivated > 0 {
+                            flags.push("reactivates_grants".into());
+                        }
                         if unpinned_risk && !flags.iter().any(|f| f == "unpinned_grants_present") {
                             flags.push("unpinned_grants_present".into());
                         }
@@ -1015,6 +1085,9 @@ impl Core {
                     result["kind"] = json!(kind_str);
                     if suspended > 0 {
                         result["suspended_grants"] = json!(suspended);
+                    }
+                    if reactivated > 0 {
+                        result["reactivated_grants"] = json!(reactivated);
                     }
                     if let Some(d) = &proof_digest {
                         result["proof_digest"] = json!(d);
@@ -1460,16 +1533,16 @@ return:
         assert_eq!(proposed["proof_summary"]["offline_executed"], true);
         assert_eq!(proposed["proof_summary"]["baseline_cases_checked"], 3);
         assert_eq!(proposed["proof_summary"]["baseline_passed"], 3);
-        assert!(proposed["proof_summary"]["historical_runs_checked"].as_u64().unwrap() >= 3);
-        assert_eq!(
-            proposed["proof_summary"]["exact_output_matches"],
-            proposed["proof_summary"]["historical_runs_checked"]
-        );
+        // The past runs were the owner's: the familiar is told nothing of them.
+        assert_eq!(proposed["proof_summary"]["historical_runs_checked"], 0);
         assert_eq!(proposed["proof_summary"]["schema_valid"], true);
 
-        // Owner inspects `proposal_show`.
+        // Owner inspects `proposal_show`: proven against every past run.
         let pid = proposed["id"].as_str().unwrap();
         let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        let owner_proof = &shown["review"]["proof_summary"];
+        assert!(owner_proof["historical_runs_checked"].as_u64().unwrap() >= 3);
+        assert_eq!(owner_proof["exact_output_matches"], owner_proof["historical_runs_checked"]);
         assert_eq!(shown["kind"], "crystallization");
         assert_eq!(shown["review"]["revision_diff"]["kind"], "crystallization");
         assert_eq!(
@@ -1658,6 +1731,55 @@ return:
         );
     }
 
+    /// The proof runs the candidate on past inputs and reports how many
+    /// outputs matched. A familiar must not get that answer about runs it
+    /// could not read itself.
+    #[test]
+    fn a_familiars_proof_samples_only_runs_it_may_see() {
+        let home = Home::new("");
+        let body = |extra: &str| {
+            format!(
+                "ritual: probe-me\ninputs: {{text: {{type: string}}}}\nsteps:\n  - {{id: trim, operation: data.trim, arguments: {{text: '${{inputs.text}}'}}}}\n{extra}return: {{out: '${{steps.trim.output}}'}}\n"
+            )
+        };
+        let (_, v1_hash) = home.inscribe_yaml_version("probe-me.yaml", &body(""), false);
+        let fam_key = home.familiar_with_key("probe", &["probe-me"]);
+        // The owner's own run: private to the owner.
+        let run = home.run(json!({"target": "probe-me", "args": {"text": " owner secret "}}));
+        assert_eq!(run["outcome"], "returned", "{run}");
+
+        let candidate = body("  - {id: again, operation: data.trim, arguments: {text: '${steps.trim.output}'}}\n");
+        let propose = |key: Option<&crate::keys::Keypair>, definition: &str| {
+            let params = json!({"definition": definition, "revises_hash": v1_hash});
+            match key {
+                Some(key) => home.signed_call(key, "propose_ritual", params).unwrap(),
+                None => home.call("propose_ritual", params).unwrap(),
+            }
+        };
+        let blind = propose(Some(&fam_key), &candidate);
+        assert_eq!(blind["proof_summary"]["runs_sampled"], 0, "{blind}");
+        assert_eq!(blind["proof_summary"]["historical_runs_checked"], 0, "{blind}");
+        assert_eq!(blind["proof_summary"]["exact_output_matches"], 0, "{blind}");
+        assert!(blind["proof_summary"].get("proof_digest").is_none(), "{blind}");
+        // The owner's review of the same proposal is proven against every run.
+        let shown = home.call("proposal_show", json!({"id": blind["id"]})).unwrap();
+        assert_eq!(shown["review"]["proof_summary"]["runs_sampled"], 1, "{shown}");
+        assert_eq!(shown["review"]["proof_summary"]["exact_output_matches"], 1, "{shown}");
+
+        // Its own run is its to sample.
+        let started = home
+            .signed_call(&fam_key, "invoke", json!({"target": "probe-me", "args": {"text": " mine "}}))
+            .unwrap();
+        home.wait_run(started["summon"].as_str().unwrap());
+        let own = propose(Some(&fam_key), &format!("{candidate}# again\n"));
+        assert_eq!(own["proof_summary"]["runs_sampled"], 1, "{own}");
+
+        // The owner still samples every run.
+        let all = propose(None, &format!("{candidate}# owner\n"));
+        assert_eq!(all["proof_summary"]["runs_sampled"], 2, "{all}");
+        assert!(all["proof_summary"]["proof_digest"].is_string(), "{all}");
+    }
+
     #[test]
     fn stale_base_race_fails_accept_with_state_conflict() {
         let home = Home::new("");
@@ -1794,6 +1916,72 @@ steps:
         let v2_grants = home.core.grants_for("guarded-write", v2_hash).unwrap();
         assert_eq!(v2_grants.len(), 1);
         assert_eq!(v2_grants[0].hold, ritual::Floor::Always);
+    }
+
+    /// A revision whose content equals an older version restores that
+    /// version's hash, and grants are bound to hashes: the old grants would
+    /// take effect again the moment it is accepted. The owner must be told
+    /// and must confirm.
+    #[test]
+    fn a_revision_restoring_an_older_hash_must_be_confirmed_to_reactivate_its_grants() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root_str = root_dir.to_string_lossy().to_string();
+        let yaml = |default: &str| {
+            format!(
+                r#"
+ritual: guarded-write
+inputs:
+  text: {{type: string, default: {default}}}
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_str}"}}}}
+mana: {{requests: 0, tool_calls: 2}}
+steps:
+  - id: write
+    operation: file.write_text
+    arguments: {{root: "{root_str}", path: out.txt, text: '${{inputs.text}}'}}
+"#
+            )
+        };
+        let v1_yaml = yaml("first");
+        let (_, v1_hash) = home.inscribe_yaml_version("gw-v1.yaml", &v1_yaml, false);
+        home.grant_file_write("guarded-write", &root_str, None);
+        // v2 differs only in a default: nothing widens, and v1's grant is
+        // left behind on v1's hash.
+        let (_, v2_hash) = home.inscribe_yaml_version("gw-v2.yaml", &yaml("second"), true);
+        assert_ne!(v1_hash, v2_hash);
+        assert!(home.core.grants_for("guarded-write", &v2_hash).unwrap().is_empty());
+
+        // v3 is v1's exact content.
+        let prop = home
+            .call("propose_ritual", json!({"definition": v1_yaml, "revises_hash": v2_hash}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        assert_eq!(
+            shown["review"]["grant_impact"]["reactivated_grants"], 1,
+            "the review must count the grants bound to the candidate's own hash: {shown}"
+        );
+
+        let unconfirmed = home.call("proposal_accept", json!({"id": pid})).unwrap_err();
+        assert_eq!(unconfirmed.code, "state_conflict", "{}", unconfirmed.message);
+        assert_eq!(unconfirmed.data["requires_confirm"], true);
+        assert!(unconfirmed.data["risk_flags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reactivates_grants")));
+        assert!(home.core.grants_for("guarded-write", &v2_hash).unwrap().is_empty());
+
+        let accepted = home
+            .call("proposal_accept", json!({"id": pid, "confirm": true}))
+            .unwrap();
+        assert_eq!(accepted["version"], 3);
+        assert_eq!(accepted["hash"], json!(v1_hash));
+        assert_eq!(accepted["reactivated_grants"], 1);
+        assert_eq!(home.core.grants_for("guarded-write", &v1_hash).unwrap().len(), 1);
     }
 
     #[test]

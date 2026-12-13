@@ -693,6 +693,10 @@ pub struct Run {
     /// like `model_work`, and separate from it: ordinary model work must
     /// not hold a write under a `never` floor.
     pub(crate) abstain_work: Arc<AtomicU64>,
+    /// Counts attempts that depended on a continue-loop's partial failure,
+    /// across the run tree: a fallback that follows one is itself behind
+    /// that partial failure.
+    pub(crate) partial_failure_work: Arc<AtomicU64>,
     /// `abstain_work` when the current outermost step started.
     pub(crate) abstain_step_mark: u64,
     /// SHA-256 digests of regular files read during this run tree, pinned onto any held write
@@ -745,6 +749,14 @@ impl Run {
 
     fn mark_abstain_work(&self) {
         self.abstain_work.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn mark_partial_failure_work(&self) {
+        self.partial_failure_work.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn partial_failure_work_count(&self) -> u64 {
+        self.partial_failure_work.load(Ordering::SeqCst)
     }
 
     fn abstain_work_count(&self) -> u64 {
@@ -1039,6 +1051,7 @@ impl Run {
             partial_failure_control: self.partial_failure_control,
             body_partial_failure: false,
             abstain_work: self.abstain_work.clone(),
+            partial_failure_work: self.partial_failure_work.clone(),
             abstain_step_mark: self.abstain_step_mark,
             model_work: self.model_work.clone(),
             step_work_mark: self.step_work_mark,
@@ -1502,6 +1515,7 @@ impl Run {
     {
         let work_before = self.model_work_count();
         let abstain_before = self.abstain_work_count();
+        let partial_before = self.partial_failure_work_count();
         for try_idx in 0..=retry {
             self.check_live()?;
             match attempt(self, scope).map_err(|f| scope.withheld_fail(f)) {
@@ -1529,9 +1543,11 @@ impl Run {
                         );
                         let failure_tainted = self.model_work_count() != work_before;
                         let failure_abstain = self.abstain_work_count() != abstain_before;
+                        let failure_partial = self.partial_failure_work_count() != partial_before;
                         scope.frames.push(Frame {
                             control_tainted: failure_tainted,
                             abstain_control: failure_abstain,
+                            partial_failure_control: failure_partial,
                             ..Default::default()
                         });
                         let ran = self.run_steps(fallback, scope);
@@ -1558,7 +1574,7 @@ impl Run {
                             abstained: frame.abstained,
                             model_tainted: failure_tainted || !frame.model_tainted_steps.is_empty(),
                             abstain_marked: failure_abstain || frame.abstained || frame.abstain_sticky || !frame.abstain_steps.is_empty(),
-                            partial_failure: !frame.partial_failure_steps.is_empty(),
+                            partial_failure: failure_partial || !frame.partial_failure_steps.is_empty(),
                         });
                     }
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
@@ -1633,13 +1649,18 @@ impl Run {
                             if switch_abstain {
                                 this.mark_abstain_work();
                             }
-                            let v = this.run_data_switch(
+                            let ran = this.run_data_switch(
                                 s,
                                 sc,
                                 &mut switch_tainted,
                                 &mut switch_abstain,
                                 &mut switch_partial_failure,
-                            )?;
+                            );
+                            // Known only once the cases have been read.
+                            if switch_partial_failure {
+                                this.mark_partial_failure_work();
+                            }
+                            let v = ran?;
                             direct = true;
                             Ok((v, false))
                         },
@@ -1711,6 +1732,9 @@ impl Run {
                             if step_abstain {
                                 this.mark_abstain_work();
                             }
+                            if step_partial_failure {
+                                this.mark_partial_failure_work();
+                            }
                             let v = this.operation(s, step_idx, sc, step_tainted, step_abstain, step_partial_failure)?;
                             direct = true;
                             Ok((v, false))
@@ -1765,6 +1789,9 @@ impl Run {
                         |this, sc| {
                             if step_abstain {
                                 this.mark_abstain_work();
+                            }
+                            if step_partial_failure {
+                                this.mark_partial_failure_work();
                             }
                             this.model(s, sc)
                         },

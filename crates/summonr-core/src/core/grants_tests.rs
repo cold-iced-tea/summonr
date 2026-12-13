@@ -4346,6 +4346,63 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
     assert_eq!(held[0], json!(["partial_failure"]), "{held:?}");
 }
 
+/// A step that fails on a continue-loop's incomplete results runs its
+/// fallback because of that partial failure: a write inside the fallback is
+/// held like any other write behind a partial failure.
+#[test]
+fn a_fallback_reached_through_a_partial_failure_holds_its_write() {
+    let home = Home::new("");
+    let dir = home.root.join("continue-fallback");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let mut seen = 0;
+    for (name, consumer) in [
+        ("pf-fallback-op", json!({"id": "use", "operation": "data.get",
+            "arguments": {"value": "${steps.scan.values}", "path": "/7"},
+            "fallback": [{"id": "write", "operation": "file.write_text", "arguments": {
+                "root": root, "path": "${inputs.out}", "text": "fallback"}}]})),
+        ("pf-fallback-switch", json!({"id": "use", "operation": "data.switch",
+            "arguments": {"cases": [{"when": "steps.scan.values.7.a == 1", "then": "x"}], "else": "y"},
+            "fallback": [{"id": "write", "operation": "file.write_text", "arguments": {
+                "root": root, "path": "${inputs.out}", "text": "fallback"}}]})),
+    ] {
+        home.inscribe_def(json!({
+            "ritual": name,
+            "inputs": {"rows": {"type": "list"}, "out": {"type": "string"}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "scan", "each": "r in inputs.rows", "on_failure": "continue", "steps": [
+                    {"id": "a", "operation": "data.get", "arguments": {"value": "${r}", "path": "/a"}}
+                ]},
+                consumer,
+            ],
+            "return": {"failed": "${steps.scan.counts.failed}"}
+        }), false);
+        home.call("grant", json!({
+            "ritual": name,
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never",
+        })).unwrap();
+
+        // No failed item: the consumer still fails, and its fallback writes unheld.
+        let clean = format!("{name}-clean.txt");
+        let run = home.run(json!({"target": name, "args": {"rows": [{"a": 1}], "out": clean}}));
+        assert_eq!(run["outcome"], "returned", "{name}: {run}");
+        assert_eq!(std::fs::read_to_string(dir.join(&clean)).unwrap(), "fallback");
+
+        // One failed item: the same fallback write must be held.
+        let partial = format!("{name}-partial.txt");
+        let run = home.run(json!({"target": name, "args": {"rows": [{"a": 1}, {"b": 2}], "out": partial}}));
+        assert_eq!(run["outcome"], "held", "{name}: {run}");
+        assert!(!dir.join(&partial).exists(), "{name}: the fallback write ran unheld");
+        let held = pending_held_by(&home);
+        seen += 1;
+        assert_eq!(held.len(), seen, "{name}: {held:?}");
+        assert!(held.iter().all(|h| h == &json!(["partial_failure"])), "{name}: {held:?}");
+    }
+}
+
 #[test]
 fn data_arg_grounded_and_switch_drive_zero_mana_tribunal_verdict() {
     let home = Home::new("");
