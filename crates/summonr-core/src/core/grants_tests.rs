@@ -4324,7 +4324,7 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
     std::fs::create_dir_all(&dir).unwrap();
     let root = dir.to_str().unwrap();
 
-    // 1. A partial result returned without the loop's counts fails the run.
+    // 1. A partial result that feeds no write is returned, with its record saying what was left out.
     let bad = json!({
         "ritual": "silent-clean-bug",
         "inputs": {"rows": {"type": "list"}},
@@ -4338,26 +4338,12 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
     home.call("compile", json!({"definition": serde_json::to_string(&bad).unwrap()})).unwrap();
     home.inscribe_def(bad, false);
     let partial = home.run(json!({"target": "silent-clean-bug", "args": {"rows": [{"a": 1}, {"b": 2}]}}));
-    assert_eq!(partial["outcome"], "failed", "{partial}");
-    assert!(partial["error"].as_str().unwrap().contains("${steps.scan.counts}"), "{partial}");
-    // With every item returned there is nothing to account for.
-    let whole = home.run(json!({"target": "silent-clean-bug", "args": {"rows": [{"a": 1}, {"a": 2}]}}));
-    assert_eq!(whole["outcome"], "returned", "{whole}");
-    // Beside the loop's counts, the partial result is returned as what it is.
-    let mut honest = serde_json::from_str::<Value>(&serde_json::to_string(&json!({
-        "ritual": "honest-partial",
-        "inputs": {"rows": {"type": "list"}},
-        "steps": [
-            {"id": "scan", "each": "r in inputs.rows", "on_failure": "continue", "steps": [
-                {"id": "a", "operation": "data.get", "arguments": {"value": "${r}", "path": "/a"}}
-            ]},
-        ],
-        "return": {"items": "${steps.scan.values}", "counts": "${steps.scan.counts}"}
-    })).unwrap()).unwrap();
-    home.inscribe_def(honest.take(), false);
-    let partial = home.run(json!({"target": "honest-partial", "args": {"rows": [{"a": 1}, {"b": 2}]}}));
+    // Nothing is written, so nothing is held: the run returns what it
+    // has, and its record says what was left out.
     assert_eq!(partial["outcome"], "returned", "{partial}");
-    assert_eq!(partial["result"]["counts"]["invalid"].as_u64().unwrap() + partial["result"]["counts"]["failed"].as_u64().unwrap(), 1, "{partial}");
+    assert_eq!(partial["items"]["returned"], 1, "{partial}");
+    assert_eq!(partial["items"]["failed"].as_u64().unwrap_or(0) + partial["items"]["invalid"].as_u64().unwrap_or(0), 1, "{partial}");
+    assert!(!partial["warnings"].as_array().unwrap().is_empty(), "{partial}");
 
     // 2. Runtime safety net: when `on_failure: continue` records failed > 0, a downstream write
     //    depending on that loop under a `never` grant floor is HELD (`partial_failure`).
