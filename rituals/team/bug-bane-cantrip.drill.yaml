@@ -1,0 +1,620 @@
+drill: bug-bane-cantrip-v1
+ritual: bug-bane-cantrip
+cases:
+  - id: clean_bounded_rust_diff
+    inputs:
+      target_repo: scry
+      diff_text: |
+        diff --git a/src/io.rs b/src/io.rs
+        --- a/src/io.rs
+        +++ b/src/io.rs
+        @@ -0,0 +1,8 @@
+        + // Bounded regular-file reader: checks metadata().is_file() and uses .take(MAX_BYTES)
+        + pub fn read_bounded(path: &std::path::Path) -> std::io::Result<String> {
+        +     let meta = std::fs::metadata(path)?;
+        +     if !meta.is_file() { return Err(std::io::Error::other("not regular file")); }
+        +     let mut buf = String::new();
+        +     std::io::Read::take(std::fs::File::open(path)?, 4096).read_to_string(&mut buf)?;
+        +     Ok(buf)
+        + }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: clean
+        recommended_action: proceed_to_semantic_review
+        target_repo: scry
+        total_banes: 0
+        highest_severity: none
+        triggered_classes: []
+        findings: []
+
+  - id: catches_unbounded_fs_read_to_string
+    inputs:
+      target_repo: scry
+      diff_text: |
+        +++ b/crates/scry-core/src/trace.rs
+        + pub fn load_trace(path: &std::path::Path) -> std::io::Result<String> {
+        +     std::fs::read_to_string(path)
+        + }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 1
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [unbounded_file_or_fifo_read]
+
+  - id: catches_float_precision_loss_as_f64
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/validate.rs
+        + if (val as f64) > (max_bound as f64) {
+        +     return Err("exceeds maximum");
+        + }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 1
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [float_precision_loss_on_int_bound]
+
+  - id: catches_header_crlf_omission
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/http.rs
+        + let val = HeaderValue::from_str(user_key)?;
+        + req = req.header("X-Idempotency-Key", val);
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 2
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [header_crlf_or_control_char_omission]
+
+  - id: catches_untrimmed_path_starts_with
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/rituals/team/gate.yaml
+        + predicate: 'starts_with(item, "/") or starts_with(item, "./")'
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P0
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 1
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [untrimmed_or_unnormalized_path_check]
+
+  - id: catches_visited_only_bfs_cycle_and_sim_gap
+    inputs:
+      target_repo: scry
+      diff_text: |
+        +++ b/crates/scry-core/src/graph.rs
+        + if visited.contains(&next) { return Err("cycle"); }
+        + if sim { allow_shadow_write(); }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 2
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [incomplete_sim_guard_or_dag_cycle_bfs]
+
+  - id: catches_triple_backtick_prompt_interpolation
+    inputs:
+      target_repo: summonr-team
+      diff_text: |
+        +++ b/rituals/bughunt.yaml
+        + prompt: |
+        +   Inspect this Rust source:
+        +   ```rust
+        +   ${inputs.source_code}
+        +   ```
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 1
+        triggered_classes: [unneutralized_prompt_fence_interpolation]
+
+  - id: raw_non_diff_input_still_scanned_fail_closed
+    inputs:
+      target_repo: leyline
+      diff_added_only: true
+      diff_text: |
+        pub fn ingest(p: &std::path::Path) -> String {
+            std::fs::read_to_string(p).unwrap()
+        }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 1
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [unbounded_file_or_fifo_read]
+
+  - id: empty_input_fails_closed_inconclusive
+    inputs:
+      target_repo: summonr
+      diff_text: ""
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: inconclusive_empty_input
+        recommended_action: request_non_empty_diff
+        scanned_line_count: 0
+        total_banes: 0
+        highest_severity: none
+        triggered_classes: []
+        findings: []
+
+  - id: r3_clean_float_arithmetic_bitshifts_and_ratios
+    inputs:
+      target_repo: scry
+      diff_text: |
+        diff --git a/crates/scry-core/src/math.rs b/crates/scry-core/src/math.rs
+        +++ b/crates/scry-core/src/math.rs
+        + let mut vw = proof.tethers.iter().filter(|t| t.outpost_id == o.id).count() as f32 * 10.0;
+        + let shift = 1e-9 * diag.iter().sum::<f64>() / n.max(1) as f64 + f64::MIN_POSITIVE;
+        + let unit = ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+        + let k = limit as f64 / w.max(h) as f64;
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: clean
+        recommended_action: proceed_to_semantic_review
+        total_banes: 0
+        highest_severity: none
+        triggered_classes: []
+        findings: []
+
+  - id: r3_clean_test_files_asserts_and_doc_comment_prefixes
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        diff --git a/crates/summonr-core/src/core/grants_tests.rs b/crates/summonr-core/src/core/grants_tests.rs
+        +++ b/crates/summonr-core/src/core/grants_tests.rs
+        + assert_eq!(std::fs::read_to_string(dir.join("child.txt")).unwrap(), "literal");
+        diff --git a/tests/cli_errors.rs b/tests/cli_errors.rs
+        +++ b/tests/cli_errors.rs
+        + - if: 'any(f in inputs.files: starts_with(f.path, "/srv"))'
+        diff --git a/src/parser.rs b/src/parser.rs
+        +++ b/src/parser.rs
+        + assert!(each["notes"][0].as_str().unwrap().starts_with("pure body: spends no items"));
+        + if s.starts_with("///") || s.starts_with("//!") { return true; }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: clean
+        recommended_action: proceed_to_semantic_review
+        total_banes: 0
+        highest_severity: none
+        triggered_classes: []
+        findings: []
+
+  - id: r3_catches_split_line_as_f64_bound_and_file_read_to_string
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/inputs.rs
+        + if let Some(n) = v.as_f64() {
+        +     if decl.min.is_some_and(|m| n < m) || decl.max.is_some_and(|m| n > m) { return Err("oob"); }
+        + }
+        + file.read_to_string(&mut out)?;
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 1
+          float_precision_loss_on_int_bound: 1
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [unbounded_file_or_fifo_read, float_precision_loss_on_int_bound]
+
+  - id: r3_catches_key_only_crlf_and_weak_if_not_sim
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/http.rs
+        + if !v.is_string() || k.contains('\r') || k.contains('\n') { return Err("bad"); }
+        + if !sim { warn_only(); }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 1
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 1
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [header_crlf_or_control_char_omission, incomplete_sim_guard_or_dag_cycle_bfs]
+
+  - id: r13_catches_multiline_fs_read_split
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/io.rs
+        +let s = std::fs::
+        +    read_to_string(path)?;
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 1
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [unbounded_file_or_fifo_read]
+
+  - id: r13_catches_inline_block_comment_fs_read_split
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/io.rs
+        +std::fs::/*ok*/read_to_string(path)?;
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 1
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [unbounded_file_or_fifo_read]
+
+  - id: r13_catches_extra_whitespace_as_f64_bound
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/validate.rs
+        +let x = count   as   f64;
+        +if x > max_bound { return Err("too large"); }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 1
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [float_precision_loss_on_int_bound]
+
+  - id: bb_r4_0004_unrelated_fs_metadata_cannot_bypass_unbounded_read
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/io.rs
+        +fn stat_other(p: &std::path::Path) { let _ = std::fs::metadata(p); }
+        +fn load(p: &std::path::Path) -> String { std::fs::read_to_string(p).unwrap() }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 1
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [unbounded_file_or_fifo_read]
+
+  - id: bb_r4_0004_println_newline_cannot_bypass_header_crlf
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/http.rs
+        +println!("ok\n");
+        +let val = HeaderValue::from_str(user_key)?;
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 1
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [header_crlf_or_control_char_omission]
+
+  - id: bb_r4_0004_added_line_starting_with_double_plus_not_dropped
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/io.rs
+        +++ std::fs::read_to_string(p)
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 1
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [unbounded_file_or_fifo_read]
+
+  - id: bb_r4_0004_interior_plus_operator_preserved
+    inputs:
+      target_repo: summonr
+      diff_text: |
+        +++ b/src/math.rs
+        +if ((a + b) as f64) > (max_bound as f64) { return Err("oob"); }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 1
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [float_precision_loss_on_int_bound]
+
+  - id: r23_0015_catches_standalone_multispace_as_f64
+    inputs:
+      target_repo: summonr
+      diff_text: "+let x = count   as   f64;"
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 1
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [float_precision_loss_on_int_bound]
+
+  - id: r23_0015_catches_standalone_tab_as_f64
+    inputs:
+      target_repo: summonr
+      diff_text: "+let x = count\tas\tf64;"
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        banes_by_class:
+          unbounded_file_or_fifo_read: 0
+          float_precision_loss_on_int_bound: 1
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+        triggered_classes: [float_precision_loss_on_int_bound]
+
+  - id: sf4_bidi_soft_hyphen_nbsp_and_mnemonic_prefix_caught
+    inputs:
+      target_repo: summonr
+      diff_added_only: true
+      diff_text: "diff --git i/src/lib.rs w/src/lib.rs\n--- i/src/lib.rs\n+++ w/src/lib.rs\n@@ -1,1 +1,3 @@\n+let s = std::fs::\u202eread_to_string(path)?;\n+let r = count\u00a0as\u00a0f64;\n+let y = std::fs::read\u00ad_to_string(p2)?;\n"
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        scanned_line_count: 3
+        total_banes: 3
+        banes_by_class:
+          unbounded_file_or_fifo_read: 2
+          float_precision_loss_on_int_bound: 1
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+
+  - id: diogenes_r81_r84_alm_tag_hangul_cgj_vs_braille_caught
+    inputs:
+      target_repo: summonr
+      diff_added_only: true
+      diff_text: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,6 @@\n+let a = std::fs::read_\u061cto_string(p1)?;\n+let b = std::fs::read_\U000e0041to_string(p2)?;\n+let c = std::fs::read_\u3164to_string(p3)?;\n+let d = std::fs::read_\u034fto_string(p4)?;\n+let e = std::fs::read_\ufe00to_string(p5)?;\n+let f = std::fs::read_\u2800to_string(p6)?;\n"
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        scanned_line_count: 6
+        total_banes: 6
+        banes_by_class:
+          unbounded_file_or_fifo_read: 6
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0
+
+  - id: diogenes_r92_vss_e0100_e01ef_caught
+    inputs:
+      target_repo: summonr
+      diff_added_only: true
+      diff_text: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n+let a = std::fs::read_\U000e0100to_string(p1)?;\n+let b = std::fs::read_\U000e01efto_string(p2)?;\n"
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: "bug-bane-cantrip/1"
+        advisory_only: true
+        verdict: banes_detected_hold
+        recommended_action: hold_for_targeted_review
+        highest_severity: P1
+        scanned_line_count: 2
+        total_banes: 2
+        banes_by_class:
+          unbounded_file_or_fifo_read: 2
+          float_precision_loss_on_int_bound: 0
+          header_crlf_or_control_char_omission: 0
+          untrimmed_or_unnormalized_path_check: 0
+          incomplete_sim_guard_or_dag_cycle_bfs: 0
+          unneutralized_prompt_fence_interpolation: 0

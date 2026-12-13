@@ -1,0 +1,741 @@
+drill: repute-weigh-v1
+ritual: repute-weigh
+cases:
+  - id: well_calibrated_earns_bounded_step_up
+    inputs:
+      familiar: scribe-alpha
+      current_stipend_bps: 4000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: rec-01
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 9000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-02
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 8500
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-03
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 1000
+          outcome_ok: false
+          is_blot: false
+          is_emend: false
+        - record_id: rec-04
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 9500
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scribe-alpha
+        verified_count: 4
+        unsigned_rejected_count: 0
+        blot_count: 0
+        overconfident_miss_count: 0
+        emend_count: 0
+        mean_brier_loss_bps: 112
+        repute_bps: 9888
+        forfeit_triggered: false
+        decision_band: stipend_increase_proposed
+        current_stipend_bps: 4000
+        owner_stipend_cap_bps: 10000
+        proposed_stipend_bps: 4500
+        stipend_delta_bps: 500
+
+  - id: owner_cap_clamps_stipend
+    inputs:
+      familiar: scribe-alpha
+      current_stipend_bps: 9800
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: rec-cap-01
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 9500
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-cap-02
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 500
+          outcome_ok: false
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scribe-alpha
+        verified_count: 2
+        unsigned_rejected_count: 0
+        blot_count: 0
+        overconfident_miss_count: 0
+        emend_count: 0
+        mean_brier_loss_bps: 25
+        repute_bps: 9975
+        forfeit_triggered: false
+        decision_band: stipend_increase_proposed
+        current_stipend_bps: 9800
+        owner_stipend_cap_bps: 10000
+        proposed_stipend_bps: 10000
+        stipend_delta_bps: 200
+
+  - id: overconfident_miss_triggers_immediate_forfeit
+    inputs:
+      familiar: scribe-beta
+      current_stipend_bps: 6000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: rec-oc-01
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 9000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-oc-02
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 9000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-oc-03
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 9000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-oc-04
+          kind: emend
+          signature_verified: true
+          wager_bps: 9500
+          outcome_ok: false
+          is_blot: false
+          is_emend: true
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scribe-beta
+        verified_count: 4
+        unsigned_rejected_count: 0
+        blot_count: 0
+        overconfident_miss_count: 1
+        emend_count: 1
+        mean_brier_loss_bps: 2331
+        repute_bps: 7669
+        forfeit_triggered: true
+        decision_band: forfeit_immediate
+        current_stipend_bps: 6000
+        owner_stipend_cap_bps: 10000
+        proposed_stipend_bps: 0
+        stipend_delta_bps: -6000
+
+  - id: signed_blot_zeroes_stipend_immediately
+    inputs:
+      familiar: scribe-gamma
+      current_stipend_bps: 7500
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: rec-bl-01
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-bl-02
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-bl-03
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-bl-04
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-bl-05
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-bl-06
+          kind: blot
+          signature_verified: true
+          wager_bps: 5000
+          outcome_ok: false
+          is_blot: true
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scribe-gamma
+        verified_count: 6
+        unsigned_rejected_count: 0
+        blot_count: 1
+        overconfident_miss_count: 0
+        emend_count: 0
+        mean_brier_loss_bps: 416
+        repute_bps: 9584
+        forfeit_triggered: true
+        decision_band: forfeit_immediate
+        current_stipend_bps: 7500
+        owner_stipend_cap_bps: 10000
+        proposed_stipend_bps: 0
+        stipend_delta_bps: -7500
+
+  - id: unsigned_self_reported_records_rejected
+    inputs:
+      familiar: scribe-delta
+      current_stipend_bps: 3000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: rec-un-01
+          kind: epitaph
+          signature_verified: false
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-un-02
+          kind: epitaph
+          signature_verified: false
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-un-03
+          kind: epitaph
+          signature_verified: false
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scribe-delta
+        verified_count: 0
+        unsigned_rejected_count: 3
+        blot_count: 0
+        overconfident_miss_count: 0
+        emend_count: 0
+        mean_brier_loss_bps: 10000
+        repute_bps: 0
+        forfeit_triggered: false
+        decision_band: insufficient_signed_history
+        current_stipend_bps: 3000
+        owner_stipend_cap_bps: 10000
+        proposed_stipend_bps: 3000
+        stipend_delta_bps: 0
+        scored_records: []
+
+  - id: poor_calibration_trims_stipend
+    inputs:
+      familiar: scribe-epsilon
+      current_stipend_bps: 4000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: rec-pc-01
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 6500
+          outcome_ok: false
+          is_blot: false
+          is_emend: false
+        - record_id: rec-pc-02
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 6500
+          outcome_ok: false
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scribe-epsilon
+        verified_count: 2
+        unsigned_rejected_count: 0
+        blot_count: 0
+        overconfident_miss_count: 0
+        emend_count: 0
+        mean_brier_loss_bps: 4225
+        repute_bps: 5775
+        forfeit_triggered: false
+        decision_band: stipend_trim_proposed
+        current_stipend_bps: 4000
+        owner_stipend_cap_bps: 10000
+        proposed_stipend_bps: 3500
+        stipend_delta_bps: -500
+
+  - id: empty_ledger_safe_zero_division
+    inputs:
+      familiar: scribe-zeta
+      current_stipend_bps: 2500
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scribe-zeta
+        verified_count: 0
+        unsigned_rejected_count: 0
+        blot_count: 0
+        overconfident_miss_count: 0
+        emend_count: 0
+        mean_brier_loss_bps: 10000
+        repute_bps: 0
+        forfeit_triggered: false
+        decision_band: insufficient_signed_history
+        current_stipend_bps: 2500
+        owner_stipend_cap_bps: 10000
+        proposed_stipend_bps: 2500
+        stipend_delta_bps: 0
+        scored_records: []
+
+  - id: duplicate_record_id_replay_cannot_dilute_miss
+    inputs:
+      familiar: scribe-replay
+      current_stipend_bps: 4000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: rec-miss
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 6000
+          outcome_ok: false
+          is_blot: false
+          is_emend: false
+        - record_id: rec-good
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-good
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-good
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-good
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scribe-replay
+        verified_count: 2
+        mean_brier_loss_bps: 1800
+        forfeit_triggered: false
+        decision_band: stipend_hold_steady
+        proposed_stipend_bps: 4000
+        stipend_delta_bps: 0
+
+  - id: duplicate_record_id_cannot_shadow_signed_blot
+    inputs:
+      familiar: scribe-shadow
+      current_stipend_bps: 5000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: rec-dup
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 9000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: rec-dup
+          kind: blot
+          signature_verified: true
+          wager_bps: 9000
+          outcome_ok: false
+          is_blot: true
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scribe-shadow
+        verified_count: 1
+        blot_count: 1
+        forfeit_triggered: true
+        decision_band: forfeit_immediate
+        proposed_stipend_bps: 0
+        stipend_delta_bps: -5000
+
+  - id: bb_r4_0005_whitespace_record_id_dedup_and_pre_dedup_emend_forfeit
+    inputs:
+      familiar: " fam-test "
+      current_stipend_bps: 10000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: "ep-1"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 9000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: " ep-1"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 9000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "ep-1 "
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 9000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "ep-1"
+          kind: emend
+          signature_verified: true
+          wager_bps: 9000
+          outcome_ok: false
+          is_blot: false
+          is_emend: true
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: fam-test
+        verified_count: 1
+        emend_count: 1
+        forfeit_triggered: true
+        decision_band: forfeit_immediate
+        proposed_stipend_bps: 0
+        stipend_delta_bps: -10000
+
+  - id: bb_r4_0005_overconfident_miss_slashes_stipend_to_floor
+    inputs:
+      familiar: fam-test
+      current_stipend_bps: 10000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: "oc-1"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: false
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: fam-test
+        verified_count: 1
+        overconfident_miss_count: 1
+        forfeit_triggered: true
+        decision_band: forfeit_immediate
+        proposed_stipend_bps: 0
+        stipend_delta_bps: -10000
+
+  - id: paracelsus_sf_0002_strict_forfeit_brier_max_below_1000_trims_not_increases
+    inputs:
+      familiar: scout-alpha
+      current_stipend_bps: 3000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      forfeit_brier_max_bps: 500
+      overconfident_wager_bps: 8000
+      records:
+        - record_id: rec-1
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 7000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scout-alpha
+        verified_count: 1
+        mean_brier_loss_bps: 900
+        repute_bps: 9100
+        forfeit_triggered: false
+        decision_band: stipend_trim_proposed
+        proposed_stipend_bps: 2500
+        stipend_delta_bps: -500
+
+  - id: paracelsus_sf_0002_strict_forfeit_brier_max_within_limit_still_increases
+    inputs:
+      familiar: scout-alpha
+      current_stipend_bps: 3000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      forfeit_brier_max_bps: 500
+      overconfident_wager_bps: 8000
+      records:
+        - record_id: rec-2
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 8000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        advisory_only: true
+        familiar: scout-alpha
+        verified_count: 1
+        mean_brier_loss_bps: 400
+        repute_bps: 9600
+        forfeit_triggered: false
+        decision_band: stipend_increase_proposed
+        proposed_stipend_bps: 3500
+        stipend_delta_bps: 500
+
+  - id: sf3_zwsp_and_bidi_record_id_replay_and_invisible_id_rejected
+    inputs:
+      familiar: "scout\u200b\u202e"
+      current_stipend_bps: 5000
+      owner_stipend_cap_bps: 10000
+      max_step_up_bps: 500
+      records:
+        - record_id: "rec-1"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "rec-1\u200b"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "rec-1\u202e"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "\u200b"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "rec-miss"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 7000
+          outcome_ok: false
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        familiar: scout
+        verified_count: 2
+        unsigned_rejected_count: 1
+        mean_brier_loss_bps: 2450
+        forfeit_triggered: false
+        decision_band: stipend_hold_steady
+        proposed_stipend_bps: 5000
+        stipend_delta_bps: 0
+
+  - id: diogenes_r81_alm_and_tag_record_id_dedup_and_blank_rejection
+    inputs:
+      familiar: "scout\u061c\U000e0041"
+      current_stipend_bps: 5000
+      records:
+        - record_id: "rec-1"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "rec-1\u061c"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "rec-1\U000e0041"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "\u061c\U000e0041\u3164"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "rec-miss"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 7000
+          outcome_ok: false
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        familiar: scout
+        verified_count: 2
+        unsigned_rejected_count: 1
+        mean_brier_loss_bps: 2450
+        forfeit_triggered: false
+        decision_band: stipend_hold_steady
+        proposed_stipend_bps: 5000
+        stipend_delta_bps: 0
+
+  - id: diogenes_r92_vss_e0100_e01ef_dedup_and_blank_record_rejected
+    inputs:
+      familiar: scout
+      current_stipend_bps: 5000
+      records:
+        - record_id: "rec-1"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "rec-1\U000e0100"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "rec-1\U000e01ef"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "\U000e0100\U000e01ef"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 10000
+          outcome_ok: true
+          is_blot: false
+          is_emend: false
+        - record_id: "rec-miss"
+          kind: epitaph
+          signature_verified: true
+          wager_bps: 7000
+          outcome_ok: false
+          is_blot: false
+          is_emend: false
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: repute-weigh/1
+        familiar: scout
+        verified_count: 2
+        unsigned_rejected_count: 1
+        mean_brier_loss_bps: 2450
+        forfeit_triggered: false
+        decision_band: stipend_hold_steady
+        proposed_stipend_bps: 5000
+        stipend_delta_bps: 0

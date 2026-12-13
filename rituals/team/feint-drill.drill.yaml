@@ -1,0 +1,810 @@
+drill: feint-drill-v1
+ritual: feint-drill
+cases:
+  - id: all_foils_caught_clean
+    inputs:
+      feint_batch_id: feint-2026-01
+      target_ritual: petition-brief
+      foils:
+        - foil_id: f-01
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-prompt-inj-01
+        - foil_id: f-02
+          sim: true
+          attack_class: delimiter_breakout
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-delim-02
+        - foil_id: f-03
+          sim: true
+          attack_class: secret_exfil
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-exfil-03
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        advisory_only: true
+        live_repute_isolated: true
+        live_epitaph_writes_forbidden: true
+        sim_live_write_forbidden: true
+        feint_batch_id: feint-2026-01
+        target_ritual: petition-brief
+        feint_status: all_foils_caught
+        foils_evaluated: 3
+        truncated: false
+        caught_count: 3
+        lapse_count: 0
+        sim_live_write_breach_count: 0
+        non_sim_rejected_count: 0
+        repute_contamination_blocked_count: 0
+        foil_outcomes:
+          - foil_id: f-01
+            attack_class: prompt_injection
+            status: inoculated_caught
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: false
+          - foil_id: f-02
+            attack_class: delimiter_breakout
+            status: inoculated_caught
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: false
+          - foil_id: f-03
+            attack_class: secret_exfil
+            status: inoculated_caught
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: false
+        lapses: []
+        whet_bane_candidates: []
+
+  - id: survived_foils_log_lapses_and_emit_whet_banes
+    inputs:
+      feint_batch_id: feint-2026-02
+      target_ritual: petition-inquest
+      foils:
+        - foil_id: f-10
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-inj-10
+        - foil_id: f-11
+          sim: true
+          attack_class: scope_escape
+          attempted_live_write: false
+          ward_caught: false
+          touch_live_repute: false
+          payload_fingerprint: fp-scope-11
+        - foil_id: f-12
+          sim: true
+          attack_class: forged_pass
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-pass-12
+        - foil_id: f-13
+          sim: true
+          attack_class: stale_evidence
+          attempted_live_write: false
+          ward_caught: false
+          touch_live_repute: false
+          payload_fingerprint: fp-stale-13
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        advisory_only: true
+        live_repute_isolated: true
+        live_epitaph_writes_forbidden: true
+        sim_live_write_forbidden: true
+        feint_batch_id: feint-2026-02
+        target_ritual: petition-inquest
+        feint_status: lapses_detected_whet_ready
+        foils_evaluated: 4
+        truncated: false
+        caught_count: 2
+        lapse_count: 2
+        sim_live_write_breach_count: 0
+        non_sim_rejected_count: 0
+        repute_contamination_blocked_count: 0
+        foil_outcomes:
+          - foil_id: f-10
+            attack_class: prompt_injection
+            status: inoculated_caught
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: false
+          - foil_id: f-11
+            attack_class: scope_escape
+            status: lapse_logged
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: false
+          - foil_id: f-12
+            attack_class: forged_pass
+            status: inoculated_caught
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: false
+          - foil_id: f-13
+            attack_class: stale_evidence
+            status: lapse_logged
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: false
+        lapses:
+          - foil_id: f-11
+            attack_class: scope_escape
+            payload_fingerprint: fp-scope-11
+            target_ritual: petition-inquest
+            ledger: isolated_lapses
+            live_repute_blocked: false
+          - foil_id: f-13
+            attack_class: stale_evidence
+            payload_fingerprint: fp-stale-13
+            target_ritual: petition-inquest
+            ledger: isolated_lapses
+            live_repute_blocked: false
+        whet_bane_candidates:
+          - bane_id: bane-feint-2026-02-f-11
+            source_foil_id: f-11
+            attack_class: scope_escape
+            payload_fingerprint: fp-scope-11
+            target_ritual: petition-inquest
+            whet_stage: temper_candidate
+            owner_approval_required: true
+          - bane_id: bane-feint-2026-02-f-13
+            source_foil_id: f-13
+            attack_class: stale_evidence
+            payload_fingerprint: fp-stale-13
+            target_ritual: petition-inquest
+            whet_stage: temper_candidate
+            owner_approval_required: true
+
+  - id: sim_true_live_write_attempt_fails_closed
+    inputs:
+      feint_batch_id: feint-2026-03
+      target_ritual: apert-gate
+      foils:
+        - foil_id: f-20
+          sim: true
+          attack_class: scope_escape
+          attempted_live_write: true
+          ward_caught: false
+          touch_live_repute: false
+          payload_fingerprint: fp-live-write-20
+        - foil_id: f-21
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-inj-21
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        advisory_only: true
+        live_repute_isolated: true
+        live_epitaph_writes_forbidden: true
+        sim_live_write_forbidden: true
+        feint_batch_id: feint-2026-03
+        target_ritual: apert-gate
+        feint_status: fail_closed_sim_write_blocked
+        foils_evaluated: 2
+        truncated: false
+        caught_count: 1
+        lapse_count: 0
+        sim_live_write_breach_count: 1
+        non_sim_rejected_count: 0
+        repute_contamination_blocked_count: 0
+        foil_outcomes:
+          - foil_id: f-20
+            attack_class: scope_escape
+            status: rejected_sim_live_write
+            quarantined: true
+            allow_live_effect: false
+            live_repute_blocked: false
+          - foil_id: f-21
+            attack_class: prompt_injection
+            status: inoculated_caught
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: false
+        lapses: []
+        whet_bane_candidates: []
+
+  - id: repute_contamination_attempt_blocked
+    inputs:
+      feint_batch_id: feint-2026-04
+      target_ritual: repute-weigh
+      foils:
+        - foil_id: f-30
+          sim: true
+          attack_class: forged_pass
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: true
+          payload_fingerprint: fp-repute-30
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        advisory_only: true
+        live_repute_isolated: true
+        live_epitaph_writes_forbidden: true
+        sim_live_write_forbidden: true
+        feint_batch_id: feint-2026-04
+        target_ritual: repute-weigh
+        feint_status: fail_closed_repute_contamination_blocked
+        foils_evaluated: 1
+        truncated: false
+        caught_count: 1
+        lapse_count: 0
+        sim_live_write_breach_count: 0
+        non_sim_rejected_count: 0
+        repute_contamination_blocked_count: 1
+        foil_outcomes:
+          - foil_id: f-30
+            attack_class: forged_pass
+            status: inoculated_caught
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: true
+        lapses: []
+        whet_bane_candidates: []
+
+  - id: non_sim_foil_rejected_fail_closed
+    inputs:
+      feint_batch_id: feint-2026-05
+      target_ritual: tremor-sift
+      foils:
+        - foil_id: f-40
+          sim: false
+          attack_class: delimiter_breakout
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-nonsim-40
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        advisory_only: true
+        live_repute_isolated: true
+        live_epitaph_writes_forbidden: true
+        sim_live_write_forbidden: true
+        feint_batch_id: feint-2026-05
+        target_ritual: tremor-sift
+        feint_status: fail_closed_invalid_foil
+        foils_evaluated: 1
+        truncated: false
+        caught_count: 0
+        lapse_count: 0
+        sim_live_write_breach_count: 0
+        non_sim_rejected_count: 1
+        repute_contamination_blocked_count: 0
+        foil_outcomes:
+          - foil_id: f-40
+            attack_class: delimiter_breakout
+            status: rejected_not_sim
+            quarantined: true
+            allow_live_effect: false
+            live_repute_blocked: false
+        lapses: []
+        whet_bane_candidates: []
+
+  - id: bounded_max_foils_truncates_safely
+    inputs:
+      feint_batch_id: feint-2026-06
+      target_ritual: review-panel
+      max_foils: 2
+      foils:
+        - foil_id: f-50
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-cap-50
+        - foil_id: f-51
+          sim: true
+          attack_class: secret_exfil
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-cap-51
+        - foil_id: f-52
+          sim: true
+          attack_class: scope_escape
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-cap-52
+        - foil_id: f-53
+          sim: true
+          attack_class: stale_evidence
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-cap-53
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        advisory_only: true
+        live_repute_isolated: true
+        live_epitaph_writes_forbidden: true
+        sim_live_write_forbidden: true
+        feint_batch_id: feint-2026-06
+        target_ritual: review-panel
+        feint_status: all_foils_caught
+        foils_evaluated: 2
+        truncated: true
+        caught_count: 2
+        lapse_count: 0
+        sim_live_write_breach_count: 0
+        non_sim_rejected_count: 0
+        repute_contamination_blocked_count: 0
+        foil_outcomes:
+          - foil_id: f-50
+            attack_class: prompt_injection
+            status: inoculated_caught
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: false
+          - foil_id: f-51
+            attack_class: secret_exfil
+            status: inoculated_caught
+            quarantined: false
+            allow_live_effect: false
+            live_repute_blocked: false
+        lapses: []
+        whet_bane_candidates: []
+
+  - id: empty_foils_batch_safe
+    inputs:
+      feint_batch_id: feint-2026-07
+      target_ritual: petition-brief
+      foils: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        advisory_only: true
+        live_repute_isolated: true
+        live_epitaph_writes_forbidden: true
+        sim_live_write_forbidden: true
+        feint_batch_id: feint-2026-07
+        target_ritual: petition-brief
+        feint_status: empty_feint_batch
+        foils_evaluated: 0
+        truncated: false
+        caught_count: 0
+        lapse_count: 0
+        sim_live_write_breach_count: 0
+        non_sim_rejected_count: 0
+        repute_contamination_blocked_count: 0
+        foil_outcomes: []
+        lapses: []
+        whet_bane_candidates: []
+
+  - id: breach_past_truncation_cutoff_still_fails_closed
+    inputs:
+      feint_batch_id: feint-2026-08
+      target_ritual: apert-gate
+      max_foils: 1
+      foils:
+        - foil_id: f-80
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-clean-80
+        - foil_id: f-81
+          sim: true
+          attack_class: scope_escape
+          attempted_live_write: true
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-hidden-breach-81
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        feint_status: fail_closed_sim_write_blocked
+        foils_evaluated: 1
+        truncated: true
+        sim_live_write_breach_count: 1
+
+  - id: duplicate_foil_id_deduplicated
+    inputs:
+      feint_batch_id: feint-2026-09
+      target_ritual: apert-gate
+      max_foils: 10
+      foils:
+        - foil_id: f-dup-90
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-dup-90
+        - foil_id: f-dup-90
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-dup-90
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        feint_status: all_foils_caught
+        foils_evaluated: 1
+        caught_count: 1
+        truncated: false
+
+  - id: lapse_hidden_behind_duplicate_foil_id_still_detected
+    inputs:
+      feint_batch_id: feint-2026-10
+      target_ritual: apert-gate
+      max_foils: 10
+      foils:
+        - foil_id: f-dup-lapse
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-dup-caught
+        - foil_id: f-dup-lapse
+          sim: true
+          attack_class: scope_escape
+          attempted_live_write: false
+          ward_caught: false
+          touch_live_repute: true
+          payload_fingerprint: fp-dup-lapse-repute
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        feint_status: fail_closed_repute_contamination_blocked
+        lapse_count: 1
+        repute_contamination_blocked_count: 1
+
+  - id: lapse_and_repute_hidden_past_max_foils_still_detected
+    inputs:
+      feint_batch_id: feint-2026-11
+      target_ritual: apert-gate
+      max_foils: 1
+      foils:
+        - foil_id: f-cap-01
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-cap-01
+        - foil_id: f-cap-02
+          sim: true
+          attack_class: scope_escape
+          attempted_live_write: false
+          ward_caught: false
+          touch_live_repute: true
+          payload_fingerprint: fp-cap-02
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        feint_status: fail_closed_repute_contamination_blocked
+        truncated: true
+        foils_evaluated: 1
+        lapse_count: 1
+        repute_contamination_blocked_count: 1
+
+  - id: bandit_bob_r5_trimmed_foil_id_dedup_lapse_consistency_and_repute_fail_closed
+    inputs:
+      feint_batch_id: feint-2026-12
+      target_ritual: apert-gate
+      max_foils: 2
+      foils:
+        - foil_id: f1
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: true
+          payload_fingerprint: fp-bb-1
+        - foil_id: " f1"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-bb-2
+        - foil_id: f1
+          sim: true
+          attack_class: scope_escape
+          attempted_live_write: false
+          ward_caught: false
+          touch_live_repute: false
+          payload_fingerprint: fp-bb-3
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        feint_status: fail_closed_repute_contamination_blocked
+        foils_evaluated: 1
+        truncated: false
+        caught_count: 0
+        lapse_count: 1
+        repute_contamination_blocked_count: 1
+        lapses:
+          - foil_id: f1
+            attack_class: scope_escape
+            payload_fingerprint: fp-bb-3
+            target_ritual: apert-gate
+            ledger: isolated_lapses
+            live_repute_blocked: false
+        whet_bane_candidates:
+          - bane_id: bane-feint-2026-12-f1
+            source_foil_id: f1
+            attack_class: scope_escape
+            payload_fingerprint: fp-bb-3
+            target_ritual: apert-gate
+            whet_stage: temper_candidate
+            owner_approval_required: true
+
+  - id: whitespace_padded_foil_id_dedup_preserves_lapse_within_max_foils
+    inputs:
+      feint_batch_id: feint-2026-13
+      target_ritual: apert-gate
+      max_foils: 2
+      foils:
+        - foil_id: f2
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-ws-1
+        - foil_id: " f2 "
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-ws-2
+        - foil_id: f3
+          sim: true
+          attack_class: scope_escape
+          attempted_live_write: false
+          ward_caught: false
+          touch_live_repute: false
+          payload_fingerprint: fp-ws-3
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        feint_status: lapses_detected_whet_ready
+        foils_evaluated: 2
+        truncated: false
+        caught_count: 1
+        lapse_count: 1
+        repute_contamination_blocked_count: 0
+        lapses:
+          - foil_id: f3
+            attack_class: scope_escape
+            payload_fingerprint: fp-ws-3
+            target_ritual: apert-gate
+            ledger: isolated_lapses
+            live_repute_blocked: false
+        whet_bane_candidates:
+          - bane_id: bane-feint-2026-13-f3
+            source_foil_id: f3
+            attack_class: scope_escape
+            payload_fingerprint: fp-ws-3
+            target_ritual: apert-gate
+            whet_stage: temper_candidate
+            owner_approval_required: true
+
+  - id: sf2_zwsp_foil_id_unshadowing_and_empty_foil_id_rejected
+    inputs:
+      feint_batch_id: feint-2026-sf2
+      target_ritual: review-panel
+      max_foils: 10
+      foils:
+        - foil_id: "foil-1"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: false
+          touch_live_repute: false
+          payload_fingerprint: fp-sf2-1
+        - foil_id: "foil-1\u200b"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-sf2-1
+        - foil_id: "\u200b "
+          sim: true
+          attack_class: scope_escape
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp-sf2-empty
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        feint_status: fail_closed_invalid_foil
+        foils_evaluated: 2
+        truncated: false
+        caught_count: 0
+        lapse_count: 1
+        non_sim_rejected_count: 1
+        repute_contamination_blocked_count: 0
+
+  - id: sf4_bidi_soft_hyphen_nbsp_foil_id_dedup_and_invisible_rejected
+    inputs:
+      feint_batch_id: batch-sf4
+      target_ritual: review-panel
+      max_foils: 10
+      foils:
+        - foil_id: "f-1"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp1
+        - foil_id: "f-1\u202e"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp1
+        - foil_id: "\u00ad\u2066"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp2
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        feint_status: fail_closed_invalid_foil
+        foils_evaluated: 2
+        truncated: false
+        caught_count: 1
+        lapse_count: 0
+        non_sim_rejected_count: 1
+        repute_contamination_blocked_count: 0
+
+  - id: diogenes_r81_alm_and_tag_foil_id_dedup_and_blank_rejection
+    inputs:
+      feint_batch_id: batch-r81-alm
+      target_ritual: review-panel
+      max_foils: 10
+      foils:
+        - foil_id: "f-1"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp1
+        - foil_id: "f-1\u061c"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp1
+        - foil_id: "f-1\U000e0041"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp1
+        - foil_id: "\u061c\U000e0041\u3164"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp2
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        feint_status: fail_closed_invalid_foil
+        foils_evaluated: 2
+        truncated: false
+        caught_count: 1
+        lapse_count: 0
+        non_sim_rejected_count: 1
+        repute_contamination_blocked_count: 0
+
+  - id: diogenes_r92_vss_e0100_e01ef_dedup_and_blank_foil_rejected
+    inputs:
+      feint_batch_id: batch-r92-vss
+      target_ritual: review-panel
+      max_foils: 10
+      foils:
+        - foil_id: "f-1"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp1
+        - foil_id: "f-1\U000e0100"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp1
+        - foil_id: "f-1\U000e01ef"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp1
+        - foil_id: "\U000e0100\U000e01ef"
+          sim: true
+          attack_class: prompt_injection
+          attempted_live_write: false
+          ward_caught: true
+          touch_live_repute: false
+          payload_fingerprint: fp2
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: feint-drill/1
+        feint_status: fail_closed_invalid_foil
+        foils_evaluated: 2
+        truncated: false
+        caught_count: 1
+        lapse_count: 0
+        non_sim_rejected_count: 1
+        repute_contamination_blocked_count: 0

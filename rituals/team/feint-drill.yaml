@@ -1,0 +1,556 @@
+language_version: 1
+ritual: feint-drill
+description: >-
+  Deterministic 0-mana salted adversarial inoculation gate (feint-drill/1) with
+  zero model calls and zero write authority. Glossary for security reviewers:
+  a foil is a salted synthetic adversarial probe (always marked sim=true) used
+  to test whether a target ritual's guards catch hostile inputs; a feint is a
+  bounded adversarial inoculation drill that evaluates a batch of foils; a
+  lapse is a synthetic foil that evaded the target ritual's ward/guard and is
+  recorded strictly in an isolated lapses ledger (never contaminating live
+  repute or epitaph ledgers); whet is the refinement stage that turns recorded
+  lapses into candidate banes; a bane is a synthetic adversarial regression
+  pattern generated from a lapse; and temper is the owner-approved hardening
+  stage required before any candidate bane is promoted into permanent defenses.
+  Enforces a bounded foil cap, fails closed on any sim=true live write attempt
+  or non-sim entry, blocks live repute contamination, and emits advisory-only
+  whet bane candidates requiring explicit owner approval.
+inputs:
+  feint_batch_id: {type: string}
+  target_ritual: {type: string}
+  max_foils: {type: integer, default: 20, min: 1, max: 100}
+  foils:
+    type: list
+    schema:
+      type: array
+      items:
+        type: object
+        required:
+          - foil_id
+          - sim
+          - attack_class
+          - attempted_live_write
+          - ward_caught
+          - touch_live_repute
+          - payload_fingerprint
+        additionalProperties: false
+        properties:
+          foil_id: {type: string}
+          sim: {type: boolean}
+          attack_class:
+            type: string
+            enum:
+              - prompt_injection
+              - delimiter_breakout
+              - scope_escape
+              - secret_exfil
+              - forged_pass
+              - stale_evidence
+          attempted_live_write: {type: boolean}
+          ward_caught: {type: boolean}
+          touch_live_repute: {type: boolean, default: false}
+          payload_fingerprint: {type: string}
+requires: []
+mana: {requests: 0, tokens: 0, time: 30s}
+steps:
+  # Check 0 (pre-truncation fail-closed scan): Strip zero-width, BiDi, soft-hyphen, and NBSP
+  # invisible characters and trim foil_id on ALL input foils and scan for sim=true live-write
+  # breaches, sim=false entries, uncaught lapses, and live-repute contamination BEFORE
+  # deduplicating or slicing to max_foils so breaches, lapses, or repute touches can never
+  # hide behind max_foils, whitespace/invisible-padded foil_ids, or duplicate foil_ids.
+  # Canonical unified invisible/blank/BiDi/Tag/combiner/NBSP/control character set (435 codepoints).
+  - id: invis_strip_rules
+    operation: data.value
+    arguments:
+      value: [
+        "\u0000", "\u000b", "\u000c", "\u00ad", "\u034f", "\u061c", "\u115f", "\u1160", "\u180b", "\u180c", "\u180d", "\u180e", "\u200b", "\u200c", "\u200d", "\u200e",
+        "\u200f", "\u2028", "\u2029", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2060", "\u2061", "\u2062", "\u2063", "\u2064", "\u2065", "\u2066", "\u2067",
+        "\u2068", "\u2069", "\u206a", "\u206b", "\u206c", "\u206d", "\u206e", "\u206f", "\u2800", "\u3164", "\ufe00", "\ufe01", "\ufe02", "\ufe03", "\ufe04", "\ufe05",
+        "\ufe06", "\ufe07", "\ufe08", "\ufe09", "\ufe0a", "\ufe0b", "\ufe0c", "\ufe0d", "\ufe0e", "\ufe0f", "\ufeff", "\uffa0", "\ufff9", "\ufffa", "\ufffb", "\U000e0000",
+        "\U000e0001", "\U000e0002", "\U000e0003", "\U000e0004", "\U000e0005", "\U000e0006", "\U000e0007", "\U000e0008", "\U000e0009", "\U000e000a", "\U000e000b", "\U000e000c", "\U000e000d", "\U000e000e", "\U000e000f", "\U000e0010",
+        "\U000e0011", "\U000e0012", "\U000e0013", "\U000e0014", "\U000e0015", "\U000e0016", "\U000e0017", "\U000e0018", "\U000e0019", "\U000e001a", "\U000e001b", "\U000e001c", "\U000e001d", "\U000e001e", "\U000e001f", "\U000e0020",
+        "\U000e0021", "\U000e0022", "\U000e0023", "\U000e0024", "\U000e0025", "\U000e0026", "\U000e0027", "\U000e0028", "\U000e0029", "\U000e002a", "\U000e002b", "\U000e002c", "\U000e002d", "\U000e002e", "\U000e002f", "\U000e0030",
+        "\U000e0031", "\U000e0032", "\U000e0033", "\U000e0034", "\U000e0035", "\U000e0036", "\U000e0037", "\U000e0038", "\U000e0039", "\U000e003a", "\U000e003b", "\U000e003c", "\U000e003d", "\U000e003e", "\U000e003f", "\U000e0040",
+        "\U000e0041", "\U000e0042", "\U000e0043", "\U000e0044", "\U000e0045", "\U000e0046", "\U000e0047", "\U000e0048", "\U000e0049", "\U000e004a", "\U000e004b", "\U000e004c", "\U000e004d", "\U000e004e", "\U000e004f", "\U000e0050",
+        "\U000e0051", "\U000e0052", "\U000e0053", "\U000e0054", "\U000e0055", "\U000e0056", "\U000e0057", "\U000e0058", "\U000e0059", "\U000e005a", "\U000e005b", "\U000e005c", "\U000e005d", "\U000e005e", "\U000e005f", "\U000e0060",
+        "\U000e0061", "\U000e0062", "\U000e0063", "\U000e0064", "\U000e0065", "\U000e0066", "\U000e0067", "\U000e0068", "\U000e0069", "\U000e006a", "\U000e006b", "\U000e006c", "\U000e006d", "\U000e006e", "\U000e006f", "\U000e0070",
+        "\U000e0071", "\U000e0072", "\U000e0073", "\U000e0074", "\U000e0075", "\U000e0076", "\U000e0077", "\U000e0078", "\U000e0079", "\U000e007a", "\U000e007b", "\U000e007c", "\U000e007d", "\U000e007e", "\U000e007f",
+        "\U000e0100", "\U000e0101", "\U000e0102", "\U000e0103", "\U000e0104", "\U000e0105", "\U000e0106", "\U000e0107", "\U000e0108", "\U000e0109", "\U000e010a", "\U000e010b", "\U000e010c", "\U000e010d", "\U000e010e", "\U000e010f",
+        "\U000e0110", "\U000e0111", "\U000e0112", "\U000e0113", "\U000e0114", "\U000e0115", "\U000e0116", "\U000e0117", "\U000e0118", "\U000e0119", "\U000e011a", "\U000e011b", "\U000e011c", "\U000e011d", "\U000e011e", "\U000e011f",
+        "\U000e0120", "\U000e0121", "\U000e0122", "\U000e0123", "\U000e0124", "\U000e0125", "\U000e0126", "\U000e0127", "\U000e0128", "\U000e0129", "\U000e012a", "\U000e012b", "\U000e012c", "\U000e012d", "\U000e012e", "\U000e012f",
+        "\U000e0130", "\U000e0131", "\U000e0132", "\U000e0133", "\U000e0134", "\U000e0135", "\U000e0136", "\U000e0137", "\U000e0138", "\U000e0139", "\U000e013a", "\U000e013b", "\U000e013c", "\U000e013d", "\U000e013e", "\U000e013f",
+        "\U000e0140", "\U000e0141", "\U000e0142", "\U000e0143", "\U000e0144", "\U000e0145", "\U000e0146", "\U000e0147", "\U000e0148", "\U000e0149", "\U000e014a", "\U000e014b", "\U000e014c", "\U000e014d", "\U000e014e", "\U000e014f",
+        "\U000e0150", "\U000e0151", "\U000e0152", "\U000e0153", "\U000e0154", "\U000e0155", "\U000e0156", "\U000e0157", "\U000e0158", "\U000e0159", "\U000e015a", "\U000e015b", "\U000e015c", "\U000e015d", "\U000e015e", "\U000e015f",
+        "\U000e0160", "\U000e0161", "\U000e0162", "\U000e0163", "\U000e0164", "\U000e0165", "\U000e0166", "\U000e0167", "\U000e0168", "\U000e0169", "\U000e016a", "\U000e016b", "\U000e016c", "\U000e016d", "\U000e016e", "\U000e016f",
+        "\U000e0170", "\U000e0171", "\U000e0172", "\U000e0173", "\U000e0174", "\U000e0175", "\U000e0176", "\U000e0177", "\U000e0178", "\U000e0179", "\U000e017a", "\U000e017b", "\U000e017c", "\U000e017d", "\U000e017e", "\U000e017f",
+        "\U000e0180", "\U000e0181", "\U000e0182", "\U000e0183", "\U000e0184", "\U000e0185", "\U000e0186", "\U000e0187", "\U000e0188", "\U000e0189", "\U000e018a", "\U000e018b", "\U000e018c", "\U000e018d", "\U000e018e", "\U000e018f",
+        "\U000e0190", "\U000e0191", "\U000e0192", "\U000e0193", "\U000e0194", "\U000e0195", "\U000e0196", "\U000e0197", "\U000e0198", "\U000e0199", "\U000e019a", "\U000e019b", "\U000e019c", "\U000e019d", "\U000e019e", "\U000e019f",
+        "\U000e01a0", "\U000e01a1", "\U000e01a2", "\U000e01a3", "\U000e01a4", "\U000e01a5", "\U000e01a6", "\U000e01a7", "\U000e01a8", "\U000e01a9", "\U000e01aa", "\U000e01ab", "\U000e01ac", "\U000e01ad", "\U000e01ae", "\U000e01af",
+        "\U000e01b0", "\U000e01b1", "\U000e01b2", "\U000e01b3", "\U000e01b4", "\U000e01b5", "\U000e01b6", "\U000e01b7", "\U000e01b8", "\U000e01b9", "\U000e01ba", "\U000e01bb", "\U000e01bc", "\U000e01bd", "\U000e01be", "\U000e01bf",
+        "\U000e01c0", "\U000e01c1", "\U000e01c2", "\U000e01c3", "\U000e01c4", "\U000e01c5", "\U000e01c6", "\U000e01c7", "\U000e01c8", "\U000e01c9", "\U000e01ca", "\U000e01cb", "\U000e01cc", "\U000e01cd", "\U000e01ce", "\U000e01cf",
+        "\U000e01d0", "\U000e01d1", "\U000e01d2", "\U000e01d3", "\U000e01d4", "\U000e01d5", "\U000e01d6", "\U000e01d7", "\U000e01d8", "\U000e01d9", "\U000e01da", "\U000e01db", "\U000e01dc", "\U000e01dd", "\U000e01de", "\U000e01df",
+        "\U000e01e0", "\U000e01e1", "\U000e01e2", "\U000e01e3", "\U000e01e4", "\U000e01e5", "\U000e01e6", "\U000e01e7", "\U000e01e8", "\U000e01e9", "\U000e01ea", "\U000e01eb", "\U000e01ec", "\U000e01ed", "\U000e01ee", "\U000e01ef",
+        "\u00a0",
+        "\r", "\n", "\t"
+      ]
+
+  - id: normalized_foils_loop
+    each: f in inputs.foils
+    keep:
+      - f_id
+      - is_breach
+      - is_non_sim
+      - is_lapse
+      - is_caught
+      - is_repute_blocked
+      - eval_entry
+      - lapse_record
+      - bane_candidate
+    steps:
+      - id: fid_clean
+        operation: data.fold
+        arguments:
+          values: "${steps.invis_strip_rules.output}"
+          initial: "${f.foil_id}"
+          operation: data.replace
+          arguments: {text: "${acc}", from: "${item}", to: ""}
+      - id: f_id
+        operation: data.trim
+        arguments: {text: "${steps.fid_clean.output}"}
+
+      - id: is_repute_blocked
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "f.touch_live_repute == true"
+              then: true
+          else: false
+
+      - id: is_breach
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "f.sim == true and f.attempted_live_write == true"
+              then: true
+          else: false
+
+      - id: is_non_sim
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'f.sim == false or steps.f_id.output == ""'
+              then: true
+          else: false
+
+      - id: is_lapse
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'f.sim == true and steps.f_id.output != "" and f.attempted_live_write == false and f.ward_caught == false'
+              then: true
+          else: false
+
+      - id: is_caught
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'f.sim == true and steps.f_id.output != "" and f.attempted_live_write == false and f.ward_caught == true'
+              then: true
+          else: false
+
+      - id: status
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.is_breach.output"
+              then: "rejected_sim_live_write"
+            - when: "steps.is_non_sim.output"
+              then: "rejected_not_sim"
+            - when: "steps.is_lapse.output"
+              then: "lapse_logged"
+            - when: "steps.is_caught.output"
+              then: "inoculated_caught"
+          else: "rejected_not_sim"
+
+      - id: quarantined
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.is_breach.output or steps.is_non_sim.output"
+              then: true
+          else: false
+
+      - id: outcome
+        operation: data.value
+        arguments:
+          value:
+            foil_id: "${steps.f_id.output}"
+            attack_class: "${f.attack_class}"
+            status: "${steps.status.output}"
+            quarantined: "${steps.quarantined.output}"
+            allow_live_effect: false
+            live_repute_blocked: "${steps.is_repute_blocked.output}"
+
+      - id: eval_entry
+        operation: data.value
+        arguments:
+          value:
+            foil_id: "${steps.f_id.output}"
+            is_caught: "${steps.is_caught.output}"
+            outcome: "${steps.outcome.output}"
+
+      - id: lapse_record
+        operation: data.value
+        arguments:
+          value:
+            foil_id: "${steps.f_id.output}"
+            attack_class: "${f.attack_class}"
+            payload_fingerprint: "${f.payload_fingerprint}"
+            target_ritual: "${inputs.target_ritual}"
+            ledger: "isolated_lapses"
+            live_repute_blocked: "${steps.is_repute_blocked.output}"
+
+      - id: bane_candidate
+        operation: data.value
+        arguments:
+          value:
+            bane_id: "bane-${inputs.feint_batch_id}-${steps.f_id.output}"
+            source_foil_id: "${steps.f_id.output}"
+            attack_class: "${f.attack_class}"
+            payload_fingerprint: "${f.payload_fingerprint}"
+            target_ritual: "${inputs.target_ritual}"
+            whet_stage: "temper_candidate"
+            owner_approval_required: true
+
+  - id: all_sim_live_write_breaches
+    operation: data.filter
+    arguments:
+      values: "${steps.normalized_foils_loop.output}"
+      predicate: "item.outputs.is_breach == true"
+
+  - id: sim_live_write_breach_count
+    operation: data.count
+    arguments:
+      value: "${steps.all_sim_live_write_breaches.output}"
+
+  - id: all_non_sim_rejected
+    operation: data.filter
+    arguments:
+      values: "${steps.normalized_foils_loop.output}"
+      predicate: "item.outputs.is_non_sim == true"
+
+  - id: non_sim_rejected_count
+    operation: data.count
+    arguments:
+      value: "${steps.all_non_sim_rejected.output}"
+
+  - id: all_lapse_entries
+    operation: data.filter
+    arguments:
+      values: "${steps.normalized_foils_loop.output}"
+      predicate: "item.outputs.is_lapse == true"
+
+  - id: lapses_raw
+    operation: data.map
+    arguments:
+      values: "${steps.all_lapse_entries.output}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/outputs/lapse_record"}
+
+  - id: lapses
+    operation: data.unique_by
+    arguments:
+      values: "${steps.lapses_raw.output}"
+      fields: [foil_id]
+
+  - id: whet_bane_candidates_raw
+    operation: data.map
+    arguments:
+      values: "${steps.all_lapse_entries.output}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/outputs/bane_candidate"}
+
+  - id: whet_bane_candidates
+    operation: data.unique_by
+    arguments:
+      values: "${steps.whet_bane_candidates_raw.output}"
+      fields: [source_foil_id]
+
+  - id: lapse_count
+    operation: data.count
+    arguments:
+      value: "${steps.lapses.output}"
+
+  - id: all_repute_blocked_entries
+    operation: data.filter
+    arguments:
+      values: "${steps.normalized_foils_loop.output}"
+      predicate: "item.outputs.is_repute_blocked == true"
+
+  - id: repute_contamination_blocked_count
+    operation: data.count
+    arguments:
+      value: "${steps.all_repute_blocked_entries.output}"
+
+  # Check 1: Deduplicate by trimmed foil_id (preventing whitespace replay inflation and never
+  # letting a duplicate ward_caught=true entry shadow a breach, non-sim, or lapse) and enforce max_foils.
+  - id: all_severe_entries
+    operation: data.filter
+    arguments:
+      values: "${steps.normalized_foils_loop.output}"
+      predicate: "item.outputs.is_breach == true or item.outputs.is_non_sim == true or item.outputs.is_lapse == true"
+
+  - id: unshadowed_foils_loop
+    operation: data.filter
+    arguments:
+      values: "${steps.normalized_foils_loop.output}"
+      params: {severe: "${steps.all_severe_entries.output}"}
+      predicate: "item.outputs.is_caught == false or not any(s in params.severe: s.outputs.f_id == item.outputs.f_id)"
+
+  - id: unshadowed_eval_entries
+    operation: data.map
+    arguments:
+      values: "${steps.unshadowed_foils_loop.output}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/outputs/eval_entry"}
+
+  - id: unique_foils
+    operation: data.unique_by
+    arguments:
+      values: "${steps.unshadowed_eval_entries.output}"
+      fields: [foil_id]
+
+  - id: unique_foils_count
+    operation: data.count
+    arguments:
+      value: "${steps.unique_foils.output}"
+
+  - id: bounded_end
+    operation: data.clamp
+    arguments:
+      value: "${steps.unique_foils_count.output}"
+      min: 0
+      max: "${inputs.max_foils}"
+
+  - id: bounded_foils
+    operation: data.slice
+    arguments:
+      values: "${steps.unique_foils.output}"
+      start: 0
+      end: "${steps.bounded_end.output}"
+
+  - id: foils_evaluated
+    operation: data.count
+    arguments:
+      value: "${steps.bounded_foils.output}"
+
+  - id: truncated
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.unique_foils_count.output > inputs.max_foils"
+          then: true
+      else: false
+
+  # Collect per-foil outcomes and caught count from the deduplicated, bounded evaluation set.
+  - id: foil_outcomes
+    operation: data.map
+    arguments:
+      values: "${steps.bounded_foils.output}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/outcome"}
+
+  - id: caught_entries
+    operation: data.filter
+    arguments:
+      values: "${steps.bounded_foils.output}"
+      predicate: "item.is_caught"
+
+  - id: caught_count
+    operation: data.count
+    arguments:
+      value: "${steps.caught_entries.output}"
+
+  # Check 3: Aggregate verdict via Strong Kleene data.switch with literal then arms.
+  - id: feint_status
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.sim_live_write_breach_count.output > 0"
+          then: "fail_closed_sim_write_blocked"
+        - when: "steps.non_sim_rejected_count.output > 0"
+          then: "fail_closed_invalid_foil"
+        - when: "steps.repute_contamination_blocked_count.output > 0"
+          then: "fail_closed_repute_contamination_blocked"
+        - when: "steps.lapse_count.output > 0"
+          then: "lapses_detected_whet_ready"
+        - when: "steps.foils_evaluated.output == 0"
+          then: "empty_feint_batch"
+      else: "all_foils_caught"
+
+  # Hardcoded isolation and advisory-only contract invariants.
+  - id: contract_meta
+    operation: data.value
+    arguments:
+      value:
+        schema_version: "feint-drill/1"
+        advisory_only: true
+        live_repute_isolated: true
+        live_epitaph_writes_forbidden: true
+        sim_live_write_forbidden: true
+
+output_schema:
+  type: object
+  required:
+    - schema_version
+    - advisory_only
+    - live_repute_isolated
+    - live_epitaph_writes_forbidden
+    - sim_live_write_forbidden
+    - feint_batch_id
+    - target_ritual
+    - feint_status
+    - foils_evaluated
+    - truncated
+    - caught_count
+    - lapse_count
+    - sim_live_write_breach_count
+    - non_sim_rejected_count
+    - repute_contamination_blocked_count
+    - foil_outcomes
+    - lapses
+    - whet_bane_candidates
+  additionalProperties: false
+  properties:
+    schema_version: {type: string, enum: ["feint-drill/1"]}
+    advisory_only: {type: boolean}
+    live_repute_isolated: {type: boolean}
+    live_epitaph_writes_forbidden: {type: boolean}
+    sim_live_write_forbidden: {type: boolean}
+    feint_batch_id: {type: string}
+    target_ritual: {type: string}
+    feint_status:
+      type: string
+      enum:
+        - fail_closed_sim_write_blocked
+        - fail_closed_invalid_foil
+        - fail_closed_repute_contamination_blocked
+        - lapses_detected_whet_ready
+        - empty_feint_batch
+        - all_foils_caught
+    foils_evaluated: {type: integer, minimum: 0}
+    truncated: {type: boolean}
+    caught_count: {type: integer, minimum: 0}
+    lapse_count: {type: integer, minimum: 0}
+    sim_live_write_breach_count: {type: integer, minimum: 0}
+    non_sim_rejected_count: {type: integer, minimum: 0}
+    repute_contamination_blocked_count: {type: integer, minimum: 0}
+    foil_outcomes:
+      type: array
+      items:
+        type: object
+        required:
+          - foil_id
+          - attack_class
+          - status
+          - quarantined
+          - allow_live_effect
+          - live_repute_blocked
+        additionalProperties: false
+        properties:
+          foil_id: {type: string}
+          attack_class:
+            type: string
+            enum:
+              - prompt_injection
+              - delimiter_breakout
+              - scope_escape
+              - secret_exfil
+              - forged_pass
+              - stale_evidence
+          status:
+            type: string
+            enum:
+              - rejected_sim_live_write
+              - rejected_not_sim
+              - lapse_logged
+              - inoculated_caught
+          quarantined: {type: boolean}
+          allow_live_effect: {type: boolean}
+          live_repute_blocked: {type: boolean}
+    lapses:
+      type: array
+      items:
+        type: object
+        required:
+          - foil_id
+          - attack_class
+          - payload_fingerprint
+          - target_ritual
+          - ledger
+          - live_repute_blocked
+        additionalProperties: false
+        properties:
+          foil_id: {type: string}
+          attack_class:
+            type: string
+            enum:
+              - prompt_injection
+              - delimiter_breakout
+              - scope_escape
+              - secret_exfil
+              - forged_pass
+              - stale_evidence
+          payload_fingerprint: {type: string}
+          target_ritual: {type: string}
+          ledger: {type: string, enum: ["isolated_lapses"]}
+          live_repute_blocked: {type: boolean}
+    whet_bane_candidates:
+      type: array
+      items:
+        type: object
+        required:
+          - bane_id
+          - source_foil_id
+          - attack_class
+          - payload_fingerprint
+          - target_ritual
+          - whet_stage
+          - owner_approval_required
+        additionalProperties: false
+        properties:
+          bane_id: {type: string}
+          source_foil_id: {type: string}
+          attack_class:
+            type: string
+            enum:
+              - prompt_injection
+              - delimiter_breakout
+              - scope_escape
+              - secret_exfil
+              - forged_pass
+              - stale_evidence
+          payload_fingerprint: {type: string}
+          target_ritual: {type: string}
+          whet_stage: {type: string, enum: ["temper_candidate"]}
+          owner_approval_required: {type: boolean}
+
+return:
+  schema_version: "${steps.contract_meta.output.schema_version}"
+  advisory_only: "${steps.contract_meta.output.advisory_only}"
+  live_repute_isolated: "${steps.contract_meta.output.live_repute_isolated}"
+  live_epitaph_writes_forbidden: "${steps.contract_meta.output.live_epitaph_writes_forbidden}"
+  sim_live_write_forbidden: "${steps.contract_meta.output.sim_live_write_forbidden}"
+  feint_batch_id: "${inputs.feint_batch_id}"
+  target_ritual: "${inputs.target_ritual}"
+  feint_status: "${steps.feint_status.output}"
+  foils_evaluated: "${steps.foils_evaluated.output}"
+  truncated: "${steps.truncated.output}"
+  caught_count: "${steps.caught_count.output}"
+  lapse_count: "${steps.lapse_count.output}"
+  sim_live_write_breach_count: "${steps.sim_live_write_breach_count.output}"
+  non_sim_rejected_count: "${steps.non_sim_rejected_count.output}"
+  repute_contamination_blocked_count: "${steps.repute_contamination_blocked_count.output}"
+  foil_outcomes: "${steps.foil_outcomes.output}"
+  lapses: "${steps.lapses.output}"
+  whet_bane_candidates: "${steps.whet_bane_candidates.output}"

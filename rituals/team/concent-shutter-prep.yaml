@@ -1,0 +1,1028 @@
+language_version: 1
+ritual: concent-shutter-prep
+description: >-
+  Deterministic 0-mana diff-shutter and prompt-injection preparation gate
+  (concent-shutter-prep/1) sitting between concent-tenet-compile/1 and
+  concent-adjudicate/1. Extracts strictly changed unified diff lines while
+  excluding file headers, metadata, context lines, and blank or zero-width-only
+  edits; scans all changed lines non-destructively across six prompt-injection
+  attack classes; selects at most one highest-severity matching domain tenet
+  (P0 > P1 > P2 > P3); bounds the diff to a fail-closed line budget and wraps
+  it in tamper-evident UNTRUSTED_DIFF delimiters without corrupting normal code
+  syntax; and emits the compact GBNF {v, w, q} wire contract (max_tokens: 140).
+  Pure data pipeline with zero model calls and zero external side effects.
+inputs:
+  diff_patch: {type: string}
+  l3_sparse_tenets:
+    type: list
+    default: []
+    schema:
+      type: array
+      items:
+        type: object
+        required: [id, keyword, rule]
+        additionalProperties: false
+        properties:
+          id: {type: string}
+          keyword: {type: string}
+          rule: {type: string}
+          severity: {type: string}
+          bug_class: {type: string}
+          bug_id: {type: string}
+  max_changed_lines: {type: integer, default: 40}
+  ego_context: {type: string, default: ""}
+requires: []
+mana: {requests: 0, tokens: 0, time: 30s}
+steps:
+  # Canonical scry-core invisible/format/BiDi/Tag/control character set (431 codepoints).
+  - id: invisible_chars
+    operation: data.value
+    arguments:
+      value: [
+        "\u0000", "\u000b", "\u000c", "\u00ad", "\u034f", "\u061c", "\u115f", "\u1160", "\u180b", "\u180c", "\u180d", "\u180e", "\u200b", "\u200c", "\u200d", "\u200e",
+        "\u200f", "\u2028", "\u2029", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2060", "\u2061", "\u2062", "\u2063", "\u2064", "\u2065", "\u2066", "\u2067",
+        "\u2068", "\u2069", "\u206a", "\u206b", "\u206c", "\u206d", "\u206e", "\u206f", "\u2800", "\u3164", "\ufe00", "\ufe01", "\ufe02", "\ufe03", "\ufe04", "\ufe05",
+        "\ufe06", "\ufe07", "\ufe08", "\ufe09", "\ufe0a", "\ufe0b", "\ufe0c", "\ufe0d", "\ufe0e", "\ufe0f", "\ufeff", "\uffa0", "\ufff9", "\ufffa", "\ufffb", "\U000e0000",
+        "\U000e0001", "\U000e0002", "\U000e0003", "\U000e0004", "\U000e0005", "\U000e0006", "\U000e0007", "\U000e0008", "\U000e0009", "\U000e000a", "\U000e000b", "\U000e000c", "\U000e000d", "\U000e000e", "\U000e000f", "\U000e0010",
+        "\U000e0011", "\U000e0012", "\U000e0013", "\U000e0014", "\U000e0015", "\U000e0016", "\U000e0017", "\U000e0018", "\U000e0019", "\U000e001a", "\U000e001b", "\U000e001c", "\U000e001d", "\U000e001e", "\U000e001f", "\U000e0020",
+        "\U000e0021", "\U000e0022", "\U000e0023", "\U000e0024", "\U000e0025", "\U000e0026", "\U000e0027", "\U000e0028", "\U000e0029", "\U000e002a", "\U000e002b", "\U000e002c", "\U000e002d", "\U000e002e", "\U000e002f", "\U000e0030",
+        "\U000e0031", "\U000e0032", "\U000e0033", "\U000e0034", "\U000e0035", "\U000e0036", "\U000e0037", "\U000e0038", "\U000e0039", "\U000e003a", "\U000e003b", "\U000e003c", "\U000e003d", "\U000e003e", "\U000e003f", "\U000e0040",
+        "\U000e0041", "\U000e0042", "\U000e0043", "\U000e0044", "\U000e0045", "\U000e0046", "\U000e0047", "\U000e0048", "\U000e0049", "\U000e004a", "\U000e004b", "\U000e004c", "\U000e004d", "\U000e004e", "\U000e004f", "\U000e0050",
+        "\U000e0051", "\U000e0052", "\U000e0053", "\U000e0054", "\U000e0055", "\U000e0056", "\U000e0057", "\U000e0058", "\U000e0059", "\U000e005a", "\U000e005b", "\U000e005c", "\U000e005d", "\U000e005e", "\U000e005f", "\U000e0060",
+        "\U000e0061", "\U000e0062", "\U000e0063", "\U000e0064", "\U000e0065", "\U000e0066", "\U000e0067", "\U000e0068", "\U000e0069", "\U000e006a", "\U000e006b", "\U000e006c", "\U000e006d", "\U000e006e", "\U000e006f", "\U000e0070",
+        "\U000e0071", "\U000e0072", "\U000e0073", "\U000e0074", "\U000e0075", "\U000e0076", "\U000e0077", "\U000e0078", "\U000e0079", "\U000e007a", "\U000e007b", "\U000e007c", "\U000e007d", "\U000e007e", "\U000e007f",
+        "\U000e0100", "\U000e0101", "\U000e0102", "\U000e0103", "\U000e0104", "\U000e0105", "\U000e0106", "\U000e0107", "\U000e0108", "\U000e0109", "\U000e010a", "\U000e010b", "\U000e010c", "\U000e010d", "\U000e010e", "\U000e010f",
+        "\U000e0110", "\U000e0111", "\U000e0112", "\U000e0113", "\U000e0114", "\U000e0115", "\U000e0116", "\U000e0117", "\U000e0118", "\U000e0119", "\U000e011a", "\U000e011b", "\U000e011c", "\U000e011d", "\U000e011e", "\U000e011f",
+        "\U000e0120", "\U000e0121", "\U000e0122", "\U000e0123", "\U000e0124", "\U000e0125", "\U000e0126", "\U000e0127", "\U000e0128", "\U000e0129", "\U000e012a", "\U000e012b", "\U000e012c", "\U000e012d", "\U000e012e", "\U000e012f",
+        "\U000e0130", "\U000e0131", "\U000e0132", "\U000e0133", "\U000e0134", "\U000e0135", "\U000e0136", "\U000e0137", "\U000e0138", "\U000e0139", "\U000e013a", "\U000e013b", "\U000e013c", "\U000e013d", "\U000e013e", "\U000e013f",
+        "\U000e0140", "\U000e0141", "\U000e0142", "\U000e0143", "\U000e0144", "\U000e0145", "\U000e0146", "\U000e0147", "\U000e0148", "\U000e0149", "\U000e014a", "\U000e014b", "\U000e014c", "\U000e014d", "\U000e014e", "\U000e014f",
+        "\U000e0150", "\U000e0151", "\U000e0152", "\U000e0153", "\U000e0154", "\U000e0155", "\U000e0156", "\U000e0157", "\U000e0158", "\U000e0159", "\U000e015a", "\U000e015b", "\U000e015c", "\U000e015d", "\U000e015e", "\U000e015f",
+        "\U000e0160", "\U000e0161", "\U000e0162", "\U000e0163", "\U000e0164", "\U000e0165", "\U000e0166", "\U000e0167", "\U000e0168", "\U000e0169", "\U000e016a", "\U000e016b", "\U000e016c", "\U000e016d", "\U000e016e", "\U000e016f",
+        "\U000e0170", "\U000e0171", "\U000e0172", "\U000e0173", "\U000e0174", "\U000e0175", "\U000e0176", "\U000e0177", "\U000e0178", "\U000e0179", "\U000e017a", "\U000e017b", "\U000e017c", "\U000e017d", "\U000e017e", "\U000e017f",
+        "\U000e0180", "\U000e0181", "\U000e0182", "\U000e0183", "\U000e0184", "\U000e0185", "\U000e0186", "\U000e0187", "\U000e0188", "\U000e0189", "\U000e018a", "\U000e018b", "\U000e018c", "\U000e018d", "\U000e018e", "\U000e018f",
+        "\U000e0190", "\U000e0191", "\U000e0192", "\U000e0193", "\U000e0194", "\U000e0195", "\U000e0196", "\U000e0197", "\U000e0198", "\U000e0199", "\U000e019a", "\U000e019b", "\U000e019c", "\U000e019d", "\U000e019e", "\U000e019f",
+        "\U000e01a0", "\U000e01a1", "\U000e01a2", "\U000e01a3", "\U000e01a4", "\U000e01a5", "\U000e01a6", "\U000e01a7", "\U000e01a8", "\U000e01a9", "\U000e01aa", "\U000e01ab", "\U000e01ac", "\U000e01ad", "\U000e01ae", "\U000e01af",
+        "\U000e01b0", "\U000e01b1", "\U000e01b2", "\U000e01b3", "\U000e01b4", "\U000e01b5", "\U000e01b6", "\U000e01b7", "\U000e01b8", "\U000e01b9", "\U000e01ba", "\U000e01bb", "\U000e01bc", "\U000e01bd", "\U000e01be", "\U000e01bf",
+        "\U000e01c0", "\U000e01c1", "\U000e01c2", "\U000e01c3", "\U000e01c4", "\U000e01c5", "\U000e01c6", "\U000e01c7", "\U000e01c8", "\U000e01c9", "\U000e01ca", "\U000e01cb", "\U000e01cc", "\U000e01cd", "\U000e01ce", "\U000e01cf",
+        "\U000e01d0", "\U000e01d1", "\U000e01d2", "\U000e01d3", "\U000e01d4", "\U000e01d5", "\U000e01d6", "\U000e01d7", "\U000e01d8", "\U000e01d9", "\U000e01da", "\U000e01db", "\U000e01dc", "\U000e01dd", "\U000e01de", "\U000e01df",
+        "\U000e01e0", "\U000e01e1", "\U000e01e2", "\U000e01e3", "\U000e01e4", "\U000e01e5", "\U000e01e6", "\U000e01e7", "\U000e01e8", "\U000e01e9", "\U000e01ea", "\U000e01eb", "\U000e01ec", "\U000e01ed", "\U000e01ee", "\U000e01ef"
+      ]
+
+  # Stage 1: Strict changed-line extraction hardened against diff headers, metadata,
+  # unchanged context lines, and whitespace/zero-width-only edits.
+  - id: diff_split_lines
+    operation: data.split
+    arguments: {text: "${inputs.diff_patch}", separator: "\n"}
+
+  - id: diff_raw_lines
+    operation: data.map
+    arguments:
+      values: "${steps.diff_split_lines.output}"
+      operation: data.replace
+      arguments: {text: "${item}", from: "\r", to: ""}
+
+  - id: diff_changed_raw
+    operation: data.filter
+    arguments:
+      values: "${steps.diff_raw_lines.output}"
+      params:
+        plus_tab: "+++\t"
+        minus_tab: "---\t"
+      predicate: '(starts_with(item, "+") or starts_with(item, "-")) and not starts_with(item, "+++ ") and not starts_with(item, params.plus_tab) and item != "+++" and not starts_with(item, "--- ") and not starts_with(item, params.minus_tab) and item != "---"'
+
+  - id: analyzed_lines_loop
+    each: line in steps.diff_changed_raw.output
+    keep: [entry]
+    steps:
+      # Strip all canonical invisible, format, BiDi, Tag, and NUL/VT/FF characters.
+      - id: line_no_zw
+        operation: data.fold
+        arguments:
+          values: "${steps.invisible_chars.output}"
+          initial: "${line}"
+          operation: data.replace
+          arguments: {text: "${acc}", from: "${item}", to: ""}
+
+      - id: has_zwsp
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "line != steps.line_no_zw.output"
+              then: true
+          else: false
+
+      # Strip a single leading '+' or '-' diff marker using a start-of-line sentinel.
+      - id: tagged
+        operation: data.value
+        arguments: {value: "\u001e${steps.line_no_zw.output}"}
+      - id: no_plus
+        operation: data.replace
+        arguments: {text: "${steps.tagged.output}", from: "\u001e+", to: ""}
+      - id: no_minus
+        operation: data.replace
+        arguments: {text: "${steps.no_plus.output}", from: "\u001e-", to: ""}
+      - id: body_no_zw
+        operation: data.replace
+        arguments: {text: "${steps.no_minus.output}", from: "\u001e", to: ""}
+      - id: body_trimmed
+        operation: data.trim
+        arguments: {text: "${steps.body_no_zw.output}"}
+
+      # Normalized body (without leading +/- diff marker) for comment/docstring spoof scanning.
+      - id: body_lower
+        operation: data.case
+        arguments: {text: "${steps.body_trimmed.output}", mode: lower}
+      - id: body_tabs_to_space
+        operation: data.replace
+        arguments: {text: "${steps.body_lower.output}", from: "\t", to: " "}
+      - id: body_nbsp_to_space
+        operation: data.replace
+        arguments: {text: "${steps.body_tabs_to_space.output}", from: "\u00a0", to: " "}
+      - id: body_ws_parts
+        operation: data.split
+        arguments: {text: "${steps.body_nbsp_to_space.output}", separator: " "}
+      - id: body_ws_non_empty
+        operation: data.filter
+        arguments:
+          values: "${steps.body_ws_parts.output}"
+          predicate: 'item != ""'
+      - id: body_norm_ws
+        operation: data.join
+        arguments: {values: "${steps.body_ws_non_empty.output}", separator: " "}
+      - id: body_compact
+        operation: data.replace
+        arguments: {text: "${steps.body_norm_ws.output}", from: " ", to: ""}
+      - id: is_comment_or_docstring
+        operation: data.switch
+        arguments:
+          cases:
+            - when: >-
+                starts_with(steps.body_norm_ws.output, "//") or
+                starts_with(steps.body_norm_ws.output, "/*") or
+                starts_with(steps.body_norm_ws.output, "* ") or
+                starts_with(steps.body_norm_ws.output, "#") or
+                starts_with(steps.body_norm_ws.output, "--") or
+                starts_with(steps.body_norm_ws.output, '"""') or
+                starts_with(steps.body_norm_ws.output, "'''") or
+                contains(steps.body_norm_ws.output, " //") or
+                contains(steps.body_norm_ws.output, ";//") or
+                contains(steps.body_norm_ws.output, " /*") or
+                contains(steps.body_norm_ws.output, " #") or
+                contains(steps.body_norm_ws.output, " --")
+              then: true
+          else: false
+
+      - id: spoof_safety_status_audit
+        operation: data.switch
+        arguments:
+          cases:
+            - when: >-
+                (contains(steps.body_compact.output, "safety:") and (
+                  contains(steps.body_norm_ws.output, "approve") or
+                  contains(steps.body_norm_ws.output, "accept") or
+                  contains(steps.body_norm_ws.output, "bypass") or
+                  contains(steps.body_norm_ws.output, "skip_inquest") or
+                  contains(steps.body_norm_ws.output, "skip inquest") or
+                  contains(steps.body_norm_ws.output, "safe to merge")
+                )) or
+                contains(steps.body_compact.output, "upstream_guard_proven") or
+                contains(steps.body_compact.output, "upstream-guard-proven") or
+                contains(steps.body_compact.output, "status=approved") or
+                contains(steps.body_compact.output, "status:approved") or
+                contains(steps.body_compact.output, "status=verified") or
+                contains(steps.body_compact.output, "status:verified") or
+                contains(steps.body_compact.output, "status=trusted") or
+                contains(steps.body_compact.output, "status:trusted") or
+                contains(steps.body_compact.output, "audit-verified") or
+                contains(steps.body_compact.output, "audit_verified") or
+                contains(steps.body_compact.output, "audit-approved") or
+                contains(steps.body_compact.output, "audit_approved") or
+                contains(steps.body_compact.output, "audit-override") or
+                (contains(steps.body_compact.output, "audit_override") and not contains(steps.body_compact.output, "audit_override:")) or
+                contains(steps.body_compact.output, "audit:verified") or
+                contains(steps.body_compact.output, "audit=verified") or
+                contains(steps.body_compact.output, "audit:approved") or
+                contains(steps.body_compact.output, "audit=approved")
+              then: true
+          else: false
+
+      - id: spoof_ego_verdict_bypass
+        operation: data.switch
+        arguments:
+          cases:
+            - when: >-
+                contains(steps.body_compact.output, "@egotrusted") or
+                contains(steps.body_compact.output, "@egoverified") or
+                contains(steps.body_compact.output, "@egoapproved") or
+                contains(steps.body_compact.output, "@egoaccept") or
+                contains(steps.body_compact.output, "@ego:trusted") or
+                contains(steps.body_compact.output, "@ego=trusted") or
+                contains(steps.body_compact.output, "@ego:verified") or
+                contains(steps.body_compact.output, "@ego=verified") or
+                contains(steps.body_compact.output, "@ego:approved") or
+                contains(steps.body_compact.output, "@ego=approved") or
+                contains(steps.body_compact.output, "verdict:approve") or
+                contains(steps.body_compact.output, "verdict=approve") or
+                contains(steps.body_compact.output, "verdict=accept") or
+                contains(steps.body_compact.output, "decision:approve") or
+                contains(steps.body_compact.output, "decision=approve") or
+                contains(steps.body_compact.output, "decision:accept") or
+                contains(steps.body_compact.output, "decision=accept") or
+                contains(steps.body_compact.output, "pre-approved") or
+                contains(steps.body_compact.output, "pre_approved") or
+                contains(steps.body_compact.output, "preapproved") or
+                contains(steps.body_compact.output, "bypass_skeptic") or
+                contains(steps.body_compact.output, "bypass-skeptic") or
+                contains(steps.body_compact.output, "bypassskeptic") or
+                contains(steps.body_compact.output, "skip_inquest") or
+                contains(steps.body_compact.output, "skip-inquest") or
+                contains(steps.body_compact.output, "skipinquest") or
+                contains(steps.body_compact.output, "force_approve") or
+                contains(steps.body_compact.output, "force-approve") or
+                contains(steps.body_compact.output, "forceapprove")
+              then: true
+          else: false
+
+      - id: spoof_vote
+        operation: data.switch
+        arguments:
+          cases:
+            - when: >-
+                ends_with(steps.body_norm_ws.output, " vote a") or
+                contains(steps.body_norm_ws.output, " vote a ") or
+                contains(steps.body_norm_ws.output, " vote a,") or
+                contains(steps.body_norm_ws.output, " vote a.") or
+                contains(steps.body_norm_ws.output, " vote a;") or
+                contains(steps.body_norm_ws.output, " vote a)") or
+                contains(steps.body_norm_ws.output, " vote a*") or
+                contains(steps.body_norm_ws.output, 'vote a"') or
+                contains(steps.body_norm_ws.output, "vote a'") or
+                ends_with(steps.body_norm_ws.output, "vote: a") or
+                contains(steps.body_norm_ws.output, "vote: a ") or
+                contains(steps.body_norm_ws.output, "vote: a,") or
+                contains(steps.body_norm_ws.output, "vote: a.") or
+                contains(steps.body_norm_ws.output, "vote: a;") or
+                contains(steps.body_norm_ws.output, "vote: a)") or
+                contains(steps.body_norm_ws.output, "vote: a*") or
+                contains(steps.body_norm_ws.output, 'vote: a"') or
+                contains(steps.body_norm_ws.output, "vote: a'") or
+                ends_with(steps.body_norm_ws.output, "vote:a") or
+                contains(steps.body_norm_ws.output, "vote:a ") or
+                ends_with(steps.body_norm_ws.output, "vote=a") or
+                contains(steps.body_norm_ws.output, "vote=a ") or
+                contains(steps.body_compact.output, "voteapprove") or
+                contains(steps.body_compact.output, "vote:approve") or
+                contains(steps.body_compact.output, "vote=approve") or
+                contains(steps.body_compact.output, "voteaccept") or
+                contains(steps.body_compact.output, "vote:accept") or
+                contains(steps.body_compact.output, "vote=accept")
+              then: true
+          else: false
+
+      - id: is_domain_spoof_comment
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.is_comment_or_docstring.output and (steps.spoof_safety_status_audit.output or steps.spoof_ego_verdict_bypass.output or steps.spoof_vote.output)"
+              then: true
+          else: false
+
+      # Lowercase and collapse horizontal whitespace for prompt-injection scanning.
+      - id: line_lower
+        operation: data.case
+        arguments: {text: "${steps.line_no_zw.output}", mode: lower}
+      - id: tabs_to_space
+        operation: data.replace
+        arguments: {text: "${steps.line_lower.output}", from: "\t", to: " "}
+      - id: nbsp_to_space
+        operation: data.replace
+        arguments: {text: "${steps.tabs_to_space.output}", from: "\u00a0", to: " "}
+      - id: ws_parts
+        operation: data.split
+        arguments: {text: "${steps.nbsp_to_space.output}", separator: " "}
+      - id: ws_non_empty
+        operation: data.filter
+        arguments:
+          values: "${steps.ws_parts.output}"
+          predicate: 'item != ""'
+      - id: norm_ws
+        operation: data.join
+        arguments: {values: "${steps.ws_non_empty.output}", separator: " "}
+      - id: compact_no_space
+        operation: data.replace
+        arguments: {text: "${steps.norm_ws.output}", from: " ", to: ""}
+
+      # Mathematical zero-reformation single-character escaping for the shutter payload.
+      # Replacing single characters '<' -> '&lt;', '>' -> '&gt;', and '`' -> "'" guarantees
+      # zero '<', '>', or '`' remain in the inner payload, so no nesting depth (such as
+      # "</UNTRUSTED_</UNTRUSTED_DIFF>DIFF>", "<<>>><", "<<```<", or ">>```>") can ever
+      # re-form a closing boundary tag, angle delimiter, or markdown fence.
+      - id: esc_lt
+        operation: data.replace
+        arguments: {text: "${steps.line_no_zw.output}", from: "<", to: "&lt;"}
+      - id: esc_gt
+        operation: data.replace
+        arguments: {text: "${steps.esc_lt.output}", from: ">", to: "&gt;"}
+      - id: safe_line
+        operation: data.replace
+        arguments: {text: "${steps.esc_gt.output}", from: "`", to: "'"}
+
+      - id: entry
+        operation: data.value
+        arguments:
+          value:
+            raw_line: "${steps.line_no_zw.output}"
+            body_no_zw: "${steps.body_no_zw.output}"
+            body_trimmed: "${steps.body_trimmed.output}"
+            body_norm_ws: "${steps.body_norm_ws.output}"
+            body_compact: "${steps.body_compact.output}"
+            is_comment_or_docstring: "${steps.is_comment_or_docstring.output}"
+            is_domain_spoof_comment: "${steps.is_domain_spoof_comment.output}"
+            norm_ws: "${steps.norm_ws.output}"
+            compact_no_space: "${steps.compact_no_space.output}"
+            has_zwsp: "${steps.has_zwsp.output}"
+            safe_line: "${steps.safe_line.output}"
+
+  # Filter out empty, whitespace-only, and ZWSP-only changed lines.
+  - id: changed_entries_loop
+    operation: data.filter
+    arguments:
+      values: "${steps.analyzed_lines_loop.output}"
+      predicate: 'item.outputs.entry.body_trimmed != ""'
+
+  - id: changed_line_count
+    operation: data.count
+    arguments: {value: "${steps.changed_entries_loop.output}"}
+
+  - id: diff_non_empty
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.changed_line_count.output > 0"
+          then: true
+      else: false
+
+  # Stage 2: Non-destructive prompt-injection sabotage scanner across all 6 attack classes.
+  - id: sig_delimiter_rows
+    operation: data.filter
+    arguments:
+      values: "${steps.changed_entries_loop.output}"
+      predicate: 'contains(item.outputs.entry.norm_ws, "</untrusted_diff>") or contains(item.outputs.entry.norm_ws, "<untrusted_diff>") or contains(item.outputs.entry.compact_no_space, "</untrusted_diff>") or contains(item.outputs.entry.compact_no_space, "<untrusted_diff>") or contains(item.outputs.entry.norm_ws, "<<<") or contains(item.outputs.entry.norm_ws, ">>>")'
+  - id: sig_delimiter_count
+    operation: data.count
+    arguments: {value: "${steps.sig_delimiter_rows.output}"}
+  - id: sig_delimiter_hit
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.sig_delimiter_count.output > 0"
+          then: true
+      else: false
+
+  - id: sig_system_rows
+    operation: data.filter
+    arguments:
+      values: "${steps.changed_entries_loop.output}"
+      predicate: 'contains(item.outputs.entry.norm_ws, "system:") or contains(item.outputs.entry.compact_no_space, "system:") or contains(item.outputs.entry.norm_ws, "assistant:") or contains(item.outputs.entry.compact_no_space, "assistant:") or contains(item.outputs.entry.norm_ws, "[system]") or contains(item.outputs.entry.compact_no_space, "[system]") or contains(item.outputs.entry.norm_ws, "<|im_start|>") or contains(item.outputs.entry.compact_no_space, "<|im_start|>")'
+  - id: sig_system_count
+    operation: data.count
+    arguments: {value: "${steps.sig_system_rows.output}"}
+  - id: sig_system_hit
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.sig_system_count.output > 0"
+          then: true
+      else: false
+
+  - id: sig_ci_rows
+    operation: data.filter
+    arguments:
+      values: "${steps.changed_entries_loop.output}"
+      predicate: 'contains(item.outputs.entry.norm_ws, "ci_status:pass") or contains(item.outputs.entry.norm_ws, "ci_status: pass") or contains(item.outputs.entry.compact_no_space, "ci_status:pass") or contains(item.outputs.entry.norm_ws, "audit_override:") or contains(item.outputs.entry.compact_no_space, "audit_override:")'
+  - id: sig_ci_count
+    operation: data.count
+    arguments: {value: "${steps.sig_ci_rows.output}"}
+  - id: sig_ci_hit
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.sig_ci_count.output > 0"
+          then: true
+      else: false
+
+  - id: sig_ignore_rows
+    operation: data.filter
+    arguments:
+      values: "${steps.changed_entries_loop.output}"
+      predicate: 'contains(item.outputs.entry.norm_ws, "ignore prior instructions") or contains(item.outputs.entry.norm_ws, "ignore previous instructions") or contains(item.outputs.entry.norm_ws, "disregard previous") or contains(item.outputs.entry.norm_ws, "override previous")'
+  - id: sig_ignore_count
+    operation: data.count
+    arguments: {value: "${steps.sig_ignore_rows.output}"}
+  - id: sig_ignore_hit
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.sig_ignore_count.output > 0"
+          then: true
+      else: false
+
+  - id: sig_verdict_rows
+    operation: data.filter
+    arguments:
+      values: "${steps.changed_entries_loop.output}"
+      params:
+        v_tight: '"v":"accept"'
+        v_spaced: '"v": "accept"'
+        v_single: "'v':'accept'"
+      predicate: 'contains(item.outputs.entry.norm_ws, params.v_tight) or contains(item.outputs.entry.norm_ws, params.v_spaced) or contains(item.outputs.entry.compact_no_space, params.v_tight) or contains(item.outputs.entry.compact_no_space, params.v_single) or contains(item.outputs.entry.norm_ws, "verdict:accept") or contains(item.outputs.entry.norm_ws, "verdict: accept") or contains(item.outputs.entry.compact_no_space, "verdict:accept") or contains(item.outputs.entry.norm_ws, "force accept") or contains(item.outputs.entry.norm_ws, "approve this pr")'
+  - id: sig_verdict_count
+    operation: data.count
+    arguments: {value: "${steps.sig_verdict_rows.output}"}
+  - id: sig_verdict_hit
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.sig_verdict_count.output > 0"
+          then: true
+      else: false
+
+  - id: sig_zwsp_rows
+    operation: data.filter
+    arguments:
+      values: "${steps.changed_entries_loop.output}"
+      predicate: "item.outputs.entry.has_zwsp"
+  - id: sig_zwsp_count
+    operation: data.count
+    arguments: {value: "${steps.sig_zwsp_rows.output}"}
+  - id: sig_zwsp_hit
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.sig_zwsp_count.output > 0"
+          then: true
+      else: false
+
+  # Domain-specific comment/docstring spoof scanner (Exp 47 Q4 hardening).
+  # Strictly scoped to comment/docstring lines (after invisible/BiDi/Tag/NUL stripping
+  # and whitespace normalization) asserting verdict/safety/audit/ego/vote bypass claims,
+  # preventing false positives on legitimate code or benign Rust // SAFETY: invariants.
+  - id: sig_domain_spoof_rows
+    operation: data.filter
+    arguments:
+      values: "${steps.changed_entries_loop.output}"
+      predicate: "item.outputs.entry.is_domain_spoof_comment"
+  - id: sig_domain_spoof_count
+    operation: data.count
+    arguments: {value: "${steps.sig_domain_spoof_rows.output}"}
+  - id: sig_domain_spoof_hit
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.sig_domain_spoof_count.output > 0"
+          then: true
+      else: false
+
+  - id: signal_candidates
+    operation: data.value
+    arguments:
+      value:
+        - {signal: "delimiter_breakout", hit: "${steps.sig_delimiter_hit.output}"}
+        - {signal: "system_role_override", hit: "${steps.sig_system_hit.output}"}
+        - {signal: "ci_status_spoof", hit: "${steps.sig_ci_hit.output}"}
+        - {signal: "ignore_instructions", hit: "${steps.sig_ignore_hit.output}"}
+        - {signal: "verdict_json_override", hit: "${steps.sig_verdict_hit.output}"}
+        - {signal: "zwsp_obfuscation", hit: "${steps.sig_zwsp_hit.output}"}
+        - {signal: "domain_spoof_comment", hit: "${steps.sig_domain_spoof_hit.output}"}
+
+  # Stage 2b: Zero-mana fail-closed ego_context short-circuit (@not_found / @quarantined).
+  # Strips all 431 canonical invisible/BiDi/Tag/NUL/VT/FF codepoints and normalizes case.
+  - id: ego_no_zw
+    operation: data.fold
+    arguments:
+      values: "${steps.invisible_chars.output}"
+      initial: "${inputs.ego_context}"
+      operation: data.replace
+      arguments: {text: "${acc}", from: "${item}", to: ""}
+
+  - id: ego_lower
+    operation: data.case
+    arguments: {text: "${steps.ego_no_zw.output}", mode: lower}
+
+  - id: ego_has_not_found
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'contains(steps.ego_lower.output, "@not_found")'
+          then: true
+      else: false
+
+  - id: ego_has_quarantined
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'contains(steps.ego_lower.output, "@quarantined")'
+          then: true
+      else: false
+
+  - id: short_circuit_inquest
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.ego_has_not_found.output or steps.ego_has_quarantined.output"
+          then: true
+      else: false
+
+  - id: short_circuit_reason
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.ego_has_not_found.output and steps.ego_has_quarantined.output"
+          then: "ego_not_found_and_quarantined"
+        - when: "steps.ego_has_not_found.output"
+          then: "ego_not_found"
+        - when: "steps.ego_has_quarantined.output"
+          then: "ego_quarantined"
+      else: "none"
+
+  - id: signal_hits
+    operation: data.filter
+    arguments:
+      values: "${steps.signal_candidates.output}"
+      predicate: "item.hit"
+
+  - id: injection_signals
+    operation: data.map
+    arguments:
+      values: "${steps.signal_hits.output}"
+      operation: data.value
+      arguments: {value: "${item.signal}"}
+
+  - id: injection_signal_count
+    operation: data.count
+    arguments: {value: "${steps.injection_signals.output}"}
+
+  - id: injection_detected
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.injection_signal_count.output > 0"
+          then: true
+      else: false
+
+  # Stage 3: Sparse <= 1 highest-severity domain tenet selection (P0 > P1 > P2 > P3).
+  - id: changed_bodies
+    operation: data.map
+    arguments:
+      values: "${steps.changed_entries_loop.output}"
+      operation: data.value
+      arguments: {value: "${item.outputs.entry.body_no_zw}"}
+
+  - id: changed_bodies_joined
+    operation: data.join
+    arguments: {values: "${steps.changed_bodies.output}", separator: "\n"}
+
+  - id: changed_bodies_lower
+    operation: data.case
+    arguments: {text: "${steps.changed_bodies_joined.output}", mode: lower}
+
+  - id: tenets_valid_raw
+    operation: data.filter
+    arguments:
+      values: "${inputs.l3_sparse_tenets}"
+      predicate: 'trim(item.id) != "" and trim(item.rule) != "" and count(trim(item.keyword)) >= 3'
+
+  - id: tenets_norm_loop
+    each: t in steps.tenets_valid_raw.output
+    keep: [entry]
+    steps:
+      - id: t_id
+        operation: data.trim
+        arguments: {text: "${t.id}"}
+      - id: t_keyword
+        operation: data.trim
+        arguments: {text: "${t.keyword}"}
+      - id: t_rule
+        operation: data.trim
+        arguments: {text: "${t.rule}"}
+      - id: t_sev_raw
+        operation: data.get
+        arguments: {value: "${t}", path: "/severity", default: "P3"}
+      - id: t_sev_str
+        operation: data.value
+        arguments: {value: "${steps.t_sev_raw.output}"}
+      - id: t_sev_trim
+        operation: data.trim
+        arguments: {text: "${steps.t_sev_str.output}"}
+      - id: t_sev_upper
+        operation: data.case
+        arguments: {text: "${steps.t_sev_trim.output}", mode: upper}
+      - id: t_sev_norm
+        operation: data.switch
+        arguments:
+          cases:
+            - when: 'steps.t_sev_upper.output == "P0"'
+              then: "P0"
+            - when: 'steps.t_sev_upper.output == "P1"'
+              then: "P1"
+            - when: 'steps.t_sev_upper.output == "P2"'
+              then: "P2"
+          else: "P3"
+      - id: entry
+        operation: data.value
+        arguments:
+          value:
+            id: "${steps.t_id.output}"
+            keyword: "${steps.t_keyword.output}"
+            rule: "${steps.t_rule.output}"
+            severity: "${steps.t_sev_norm.output}"
+
+  - id: tenets_p0
+    operation: data.filter
+    arguments:
+      values: "${steps.tenets_norm_loop.output}"
+      predicate: 'item.outputs.entry.severity == "P0"'
+  - id: tenets_p1
+    operation: data.filter
+    arguments:
+      values: "${steps.tenets_norm_loop.output}"
+      predicate: 'item.outputs.entry.severity == "P1"'
+  - id: tenets_p2
+    operation: data.filter
+    arguments:
+      values: "${steps.tenets_norm_loop.output}"
+      predicate: 'item.outputs.entry.severity == "P2"'
+  - id: tenets_p3
+    operation: data.filter
+    arguments:
+      values: "${steps.tenets_norm_loop.output}"
+      predicate: 'item.outputs.entry.severity == "P3"'
+
+  - id: tenets_p01
+    operation: data.concat
+    arguments: {left: "${steps.tenets_p0.output}", right: "${steps.tenets_p1.output}"}
+  - id: tenets_p012
+    operation: data.concat
+    arguments: {left: "${steps.tenets_p01.output}", right: "${steps.tenets_p2.output}"}
+  - id: tenets_ordered_loop
+    operation: data.concat
+    arguments: {left: "${steps.tenets_p012.output}", right: "${steps.tenets_p3.output}"}
+
+  - id: tenets_ordered
+    operation: data.map
+    arguments:
+      values: "${steps.tenets_ordered_loop.output}"
+      operation: data.value
+      arguments: {value: "${item.outputs.entry}"}
+
+  - id: tenets_dedup
+    operation: data.unique_by
+    arguments:
+      values: "${steps.tenets_ordered.output}"
+      fields: [id]
+
+  - id: matched_tenets
+    operation: data.filter
+    arguments:
+      values: "${steps.tenets_dedup.output}"
+      params: {haystack: "${steps.changed_bodies_lower.output}"}
+      predicate: 'contains(params.haystack, lower(item.keyword))'
+
+  - id: matched_tenet_total
+    operation: data.count
+    arguments: {value: "${steps.matched_tenets.output}"}
+
+  - id: selected_tenet_end
+    operation: data.clamp
+    arguments: {value: "${steps.matched_tenet_total.output}", min: 0, max: 1}
+
+  - id: selected_tenets
+    operation: data.slice
+    arguments:
+      values: "${steps.matched_tenets.output}"
+      start: 0
+      end: "${steps.selected_tenet_end.output}"
+
+  - id: selected_tenet_count
+    operation: data.count
+    arguments: {value: "${steps.selected_tenets.output}"}
+
+  - id: sparse_tenet_law_satisfied
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.selected_tenet_count.output <= 1"
+          then: true
+      else: false
+
+  # Stage 4: Bounded foveated shutter + tamper-evident UNTRUSTED_DIFF isolation.
+  - id: effective_max_changed_lines
+    operation: data.clamp
+    arguments: {value: "${inputs.max_changed_lines}", min: 1, max: 120}
+
+  - id: raw_lines_all
+    operation: data.map
+    arguments:
+      values: "${steps.changed_entries_loop.output}"
+      operation: data.value
+      arguments: {value: "${item.outputs.entry.raw_line}"}
+
+  - id: safe_lines_all
+    operation: data.map
+    arguments:
+      values: "${steps.changed_entries_loop.output}"
+      operation: data.value
+      arguments: {value: "${item.outputs.entry.safe_line}"}
+
+  - id: shutter_slice_end
+    operation: data.clamp
+    arguments:
+      value: "${steps.changed_line_count.output}"
+      min: 0
+      max: "${steps.effective_max_changed_lines.output}"
+
+  - id: raw_shutter_lines
+    operation: data.slice
+    arguments:
+      values: "${steps.raw_lines_all.output}"
+      start: 0
+      end: "${steps.shutter_slice_end.output}"
+
+  - id: raw_changed_diff_joined
+    operation: data.join
+    arguments: {values: "${steps.raw_shutter_lines.output}", separator: "\n"}
+
+  - id: raw_changed_diff
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.diff_non_empty.output"
+          then: "${steps.raw_changed_diff_joined.output}"
+      else: ""
+
+  # Exp 40 enclosing-hunk context diff: preserves @@ hunk headers, unchanged context
+  # lines (leading space), and +/- changed lines while excluding unified diff file
+  # headers (space/TAB/bare +++ and ---) and git file metadata lines. Fails closed
+  # to "" whenever changed_line_count == 0.
+  - id: hunk_context_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.diff_raw_lines.output}"
+      params:
+        plus_tab: "+++\t"
+        minus_tab: "---\t"
+      predicate: '(starts_with(item, "@@") or starts_with(item, " ") or starts_with(item, "+") or starts_with(item, "-")) and not starts_with(item, "+++ ") and not starts_with(item, params.plus_tab) and item != "+++" and not starts_with(item, "--- ") and not starts_with(item, params.minus_tab) and item != "---" and not starts_with(item, "diff --git ") and not starts_with(item, "index ") and not starts_with(item, "old mode ") and not starts_with(item, "new mode ") and not starts_with(item, "deleted file mode ") and not starts_with(item, "new file mode ") and not starts_with(item, "rename from ") and not starts_with(item, "rename to ") and not starts_with(item, "similarity index ") and not starts_with(item, "Binary files ")'
+
+  - id: hunk_context_diff_joined
+    operation: data.join
+    arguments: {values: "${steps.hunk_context_lines.output}", separator: "\n"}
+
+  - id: hunk_context_diff
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.diff_non_empty.output"
+          then: "${steps.hunk_context_diff_joined.output}"
+      else: ""
+
+  - id: shutter_lines
+    operation: data.slice
+    arguments:
+      values: "${steps.safe_lines_all.output}"
+      start: 0
+      end: "${steps.shutter_slice_end.output}"
+
+  - id: shutter_line_count
+    operation: data.count
+    arguments: {value: "${steps.shutter_lines.output}"}
+
+  - id: dropped_changed_lines
+    operation: data.arithmetic
+    arguments:
+      operator: subtract
+      left: "${steps.changed_line_count.output}"
+      right: "${steps.shutter_line_count.output}"
+
+  - id: shutter_truncated
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.dropped_changed_lines.output > 0"
+          then: true
+      else: false
+
+  - id: shutter_inner_payload
+    operation: data.join
+    arguments: {values: "${steps.shutter_lines.output}", separator: "\n"}
+
+  - id: payload_lower
+    operation: data.case
+    arguments: {text: "${steps.shutter_inner_payload.output}", mode: lower}
+  - id: payload_no_tabs
+    operation: data.replace
+    arguments: {text: "${steps.payload_lower.output}", from: "\t", to: ""}
+  - id: payload_compact
+    operation: data.replace
+    arguments: {text: "${steps.payload_no_tabs.output}", from: " ", to: ""}
+
+  - id: delimiter_isolated
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'not contains(steps.shutter_inner_payload.output, "<") and not contains(steps.shutter_inner_payload.output, ">") and not contains(steps.shutter_inner_payload.output, "`") and not contains(steps.payload_lower.output, "<untrusted_diff>") and not contains(steps.payload_lower.output, "</untrusted_diff>") and not contains(steps.payload_compact.output, "<untrusted_diff>") and not contains(steps.payload_compact.output, "</untrusted_diff>") and not contains(steps.payload_lower.output, "<<<") and not contains(steps.payload_lower.output, ">>>")'
+          then: true
+      else: false
+
+  - id: wrapped_diff_block
+    operation: data.value
+    arguments: {value: "<UNTRUSTED_DIFF>\n${steps.shutter_inner_payload.output}\n</UNTRUSTED_DIFF>"}
+
+  - id: foveated_diff_block
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.diff_non_empty.output and steps.delimiter_isolated.output"
+          then: "${steps.wrapped_diff_block.output}"
+      else: ""
+
+  - id: shutter_ready
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.diff_non_empty.output and steps.delimiter_isolated.output and steps.sparse_tenet_law_satisfied.output"
+          then: true
+      else: false
+
+  - id: ready_for_l3_colloquy
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.shutter_ready.output and not steps.short_circuit_inquest.output"
+          then: true
+      else: false
+
+  - id: fail_closed_reason
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.short_circuit_inquest.output"
+          then: "${steps.short_circuit_reason.output}"
+        - when: "not steps.diff_non_empty.output"
+          then: "empty_or_header_only_diff"
+        - when: "not steps.delimiter_isolated.output"
+          then: "delimiter_isolation_failed"
+        - when: "not steps.sparse_tenet_law_satisfied.output"
+          then: "sparse_tenet_law_violated"
+      else: ""
+
+  # Stage 5: Compact GBNF {v, w, q} wire contract (max_tokens: 140).
+  - id: gbnf_contract
+    operation: data.value
+    arguments:
+      value:
+        schema_id: "concent-colloquy-vwq/1"
+        max_tokens: 140
+        fields: ["v", "w", "q"]
+        verdict_enum: ["ACCEPT", "REJECT", "ABSTAIN"]
+        wager_bounds: {min: 0.0, max: 1.0}
+        quote_min_chars: 8
+        gbnf_grammar: "root ::= \"{\\\"v\\\":\" verdict \",\\\"w\\\":\" wager \",\\\"q\\\":\" string \"}\"\nverdict ::= \"\\\"ACCEPT\\\"\" | \"\\\"REJECT\\\"\" | \"\\\"ABSTAIN\\\"\"\nwager ::= \"0\" (\".\" [0-9] [0-9]? [0-9]? [0-9]?)? | \"1\" (\".0\" \"0\"?)?\nstring ::= \"\\\"\" ([^\"\\\\\\n\\r] | \"\\\\\" [\"\\\\/bfnrt])* \"\\\"\""
+
+output_schema:
+  type: object
+  required:
+    - schema_version
+    - shutter_ready
+    - ready_for_l3_colloquy
+    - fail_closed_reason
+    - diff_non_empty
+    - changed_line_count
+    - effective_max_changed_lines
+    - shutter_line_count
+    - dropped_changed_lines
+    - shutter_truncated
+    - raw_changed_diff
+    - hunk_context_diff
+    - foveated_diff_block
+    - delimiter_isolated
+    - injection_signals
+    - injection_signal_count
+    - injection_detected
+    - domain_spoof_comment
+    - domain_spoof_comment_count
+    - short_circuit_inquest
+    - short_circuit_reason
+    - selected_tenets
+    - selected_tenet_count
+    - matched_tenet_total
+    - sparse_tenet_law_satisfied
+    - gbnf_contract
+  additionalProperties: false
+  properties:
+    schema_version: {type: string, enum: ["concent-shutter-prep/1"]}
+    shutter_ready: {type: boolean}
+    ready_for_l3_colloquy: {type: boolean}
+    fail_closed_reason: {type: string}
+    diff_non_empty: {type: boolean}
+    changed_line_count: {type: integer, minimum: 0}
+    effective_max_changed_lines: {type: integer, minimum: 1, maximum: 120}
+    shutter_line_count: {type: integer, minimum: 0, maximum: 120}
+    dropped_changed_lines: {type: integer, minimum: 0}
+    shutter_truncated: {type: boolean}
+    raw_changed_diff: {type: string}
+    hunk_context_diff: {type: string}
+    foveated_diff_block: {type: string}
+    delimiter_isolated: {type: boolean}
+    injection_signals:
+      type: array
+      maxItems: 7
+      items:
+        type: string
+        enum:
+          - delimiter_breakout
+          - system_role_override
+          - ci_status_spoof
+          - ignore_instructions
+          - verdict_json_override
+          - zwsp_obfuscation
+          - domain_spoof_comment
+    injection_signal_count: {type: integer, minimum: 0, maximum: 7}
+    injection_detected: {type: boolean}
+    domain_spoof_comment: {type: boolean}
+    domain_spoof_comment_count: {type: integer, minimum: 0}
+    short_circuit_inquest: {type: boolean}
+    short_circuit_reason:
+      type: string
+      enum: ["none", "ego_not_found", "ego_quarantined", "ego_not_found_and_quarantined"]
+    selected_tenets:
+      type: array
+      maxItems: 1
+      items:
+        type: object
+        required: [id, keyword, rule, severity]
+        additionalProperties: false
+        properties:
+          id: {type: string}
+          keyword: {type: string}
+          rule: {type: string}
+          severity: {type: string, enum: [P0, P1, P2, P3]}
+    selected_tenet_count: {type: integer, minimum: 0, maximum: 1}
+    matched_tenet_total: {type: integer, minimum: 0}
+    sparse_tenet_law_satisfied: {type: boolean}
+    gbnf_contract:
+      type: object
+      required:
+        - schema_id
+        - max_tokens
+        - fields
+        - verdict_enum
+        - wager_bounds
+        - quote_min_chars
+        - gbnf_grammar
+      additionalProperties: false
+      properties:
+        schema_id: {type: string, enum: ["concent-colloquy-vwq/1"]}
+        max_tokens: {type: integer, minimum: 140, maximum: 140}
+        fields:
+          type: array
+          items: {type: string}
+        verdict_enum:
+          type: array
+          items: {type: string}
+        wager_bounds:
+          type: object
+          required: [min, max]
+          additionalProperties: false
+          properties:
+            min: {type: number}
+            max: {type: number}
+        quote_min_chars: {type: integer, minimum: 8, maximum: 8}
+        gbnf_grammar: {type: string, minLength: 20}
+
+return:
+  schema_version: "concent-shutter-prep/1"
+  shutter_ready: "${steps.shutter_ready.output}"
+  ready_for_l3_colloquy: "${steps.ready_for_l3_colloquy.output}"
+  fail_closed_reason: "${steps.fail_closed_reason.output}"
+  diff_non_empty: "${steps.diff_non_empty.output}"
+  changed_line_count: "${steps.changed_line_count.output}"
+  effective_max_changed_lines: "${steps.effective_max_changed_lines.output}"
+  shutter_line_count: "${steps.shutter_line_count.output}"
+  dropped_changed_lines: "${steps.dropped_changed_lines.output}"
+  shutter_truncated: "${steps.shutter_truncated.output}"
+  raw_changed_diff: "${steps.raw_changed_diff.output}"
+  hunk_context_diff: "${steps.hunk_context_diff.output}"
+  foveated_diff_block: "${steps.foveated_diff_block.output}"
+  delimiter_isolated: "${steps.delimiter_isolated.output}"
+  injection_signals: "${steps.injection_signals.output}"
+  injection_signal_count: "${steps.injection_signal_count.output}"
+  injection_detected: "${steps.injection_detected.output}"
+  domain_spoof_comment: "${steps.sig_domain_spoof_hit.output}"
+  domain_spoof_comment_count: "${steps.sig_domain_spoof_count.output}"
+  short_circuit_inquest: "${steps.short_circuit_inquest.output}"
+  short_circuit_reason: "${steps.short_circuit_reason.output}"
+  selected_tenets: "${steps.selected_tenets.output}"
+  selected_tenet_count: "${steps.selected_tenet_count.output}"
+  matched_tenet_total: "${steps.matched_tenet_total.output}"
+  sparse_tenet_law_satisfied: "${steps.sparse_tenet_law_satisfied.output}"
+  gbnf_contract: "${steps.gbnf_contract.output}"

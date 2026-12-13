@@ -1,0 +1,20 @@
+{
+  "cassette_version": 2,
+  "entries": [
+    {
+      "kind": "tool",
+      "operation": "git.diff",
+      "request_hash": "b09f644b18d6fe0073f43f8b945933288622def4153bc11583a9212a94226eb0",
+      "arguments": {
+        "branch": "feat/escape",
+        "repo": "demo"
+      },
+      "output": {
+        "base_sha": "1111111111111111111111111111111111111111",
+        "head_sha": "2222222222222222222222222222222222222222",
+        "patch": "diff --git a/../../etc/passwd b/../../etc/passwd\n--- a/../../etc/passwd\n+++ b/../../etc/passwd\n@@ -0,0 +1,1 @@\n+root::0:0:::\n"
+      },
+      "error": null
+    }
+  ]
+}

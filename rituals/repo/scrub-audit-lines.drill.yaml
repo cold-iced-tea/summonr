@@ -1,0 +1,354 @@
+drill: scrub-audit-lines-v1
+ritual: scrub-audit-lines
+cases:
+  - id: clean_unified_diff
+    inputs:
+      text: |
+        diff --git a/src/lib.rs b/src/lib.rs
+        --- a/src/lib.rs
+        +++ b/src/lib.rs
+        @@ -1,3 +1,4 @@
+         pub fn ok() -> bool {
+        +    // Deterministic check without local paths or tokens
+             true
+         }
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: CLEAN
+        finding_count: 0
+        findings: []
+        clean: true
+
+  - id: linux_home_path_leak
+    inputs:
+      text: |
+        +++ b/config.yaml
+        +data_dir: /home/bob/project/state
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 1
+        findings:
+          - {category: local_home_path, line: 2}
+        clean: false
+
+  - id: macos_users_path_leak
+    inputs:
+      text: |
+        +++ b/scripts/run.sh
+        +export CACHE_DIR="/Users/bob/Library/Caches/app"
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 1
+        findings:
+          - {category: local_home_path, line: 2}
+        clean: false
+
+  - id: email_address_leak
+    inputs:
+      text: |
+        +++ b/AUTHORS.md
+        +Maintainer: Bob Smith <bob.smith@corp-internal.org>
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 1
+        findings:
+          - {category: email_address, line: 2}
+        clean: false
+
+  - id: secret_token_and_private_key_leak
+    inputs:
+      text: |
+        +++ b/deploy.env
+        +GH_TOKEN=ghp_000000000000000000000000000000000000
+        +-----BEGIN PRIVATE KEY-----
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 2
+        findings:
+          - {category: secret_token, line: 2}
+          - {category: secret_token, line: 3}
+        clean: false
+
+  - id: explicit_owner_handle_hit_full_file
+    inputs:
+      text: |
+        # Notes
+        Configured for local_owner_99 workspace.
+      diff_added_only: false
+      owner_handle: local_owner_99
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 1
+        findings:
+          - {category: owner_handle, line: 2}
+        clean: false
+
+  - id: allowed_synthetic_placeholders_pass_clean
+    inputs:
+      text: |
+        +++ b/tests/fixtures/sample.yaml
+        +home: /home/alice/workspace
+        +mac_home: /Users/alice/workspace
+        +contact: alice@example.com
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: CLEAN
+        finding_count: 0
+        findings: []
+        clean: true
+
+  - id: case_bypass_allowlist_smuggling_and_mailto_caught
+    inputs:
+      text: |
+        +++ b/leak.txt
+        +path1=/HOME/bob/secret
+        +path2=/home/bob/secret # /home/alice/
+        +tok=GHP_000000000000000000000000000000000000
+        +mail=mailto:bob@corp.co.uk
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 4
+        findings:
+          - {category: local_home_path, line: 2}
+          - {category: local_home_path, line: 3}
+          - {category: email_address, line: 5}
+          - {category: secret_token, line: 4}
+        clean: false
+
+  - id: raw_non_diff_secret_with_diff_added_only_still_caught
+    inputs:
+      diff_added_only: true
+      text: |
+        API_KEY=sk-00000000000000000000000000000000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 1
+        findings:
+          - {category: secret_token, line: 1}
+        clean: false
+
+  - id: expanded_tokens_keys_and_cctld_emails_caught
+    inputs:
+      text: |
+        +++ b/secrets.env
+        +SLACK_BOT=xoxb-0000000000-0000000000
+        +GH_APP=ghs_000000000000000000000000000000000000
+        +Authorization: Basic dXNlcjpwYXNz
+        +-----BEGIN RSA PRIVATE KEY-----
+        +contact1: dev@corp.jp
+        +contact2: ops@team.gg
+        +contact3: lead@org.ca
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 7
+        clean: false
+
+  - id: authorization_basic_header_caught
+    inputs:
+      text: |
+        +++ b/http.log
+        + Authorization: Basic dXNlcjpwYXNz
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 1
+        findings:
+          - {category: secret_token, line: 2}
+        clean: false
+
+  - id: english_prose_basic_auth_passes_clean
+    inputs:
+      text: |
+        +++ b/src/auth.rs
+        + // Supports basic auth negotiation via external token
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: CLEAN
+        finding_count: 0
+        findings: []
+        clean: true
+
+  - id: rfc9110_ows_basic_and_bearer_headers_and_pgp_key_caught
+    inputs:
+      text: "+++ b/http.log\n+Authorization:\tBasic dXNlcjpwYXNz\n+Authorization:   Basic   dXNlcjpwYXNz\n+Proxy-Authorization:\tBasic dXNlcjpwYXNz\n+Authorization:\tBearer eyJhbGciOiJIUzI1NiJ9\n+Authorization:   Bearer   eyJhbGciOiJIUzI1NiJ9\n+Proxy-Authorization:   Bearer   eyJhbGciOiJIUzI1NiJ9\n+-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 7
+        findings:
+          - {category: secret_token, line: 2}
+          - {category: secret_token, line: 3}
+          - {category: secret_token, line: 4}
+          - {category: secret_token, line: 5}
+          - {category: secret_token, line: 6}
+          - {category: secret_token, line: 7}
+          - {category: secret_token, line: 8}
+        clean: false
+
+  - id: english_prose_bearer_token_passes_clean
+    inputs:
+      text: |
+        +++ b/docs/auth.md
+        + Pass a bearer token from your environment variable to authenticate.
+        + The bearer token is never logged.
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: CLEAN
+        finding_count: 0
+        findings: []
+        clean: true
+
+  - id: r23_catches_pkcs8_encrypted_and_generic_pem_private_keys
+    inputs:
+      text: |
+        +++ b/keys.pem
+        +-----BEGIN ENCRYPTED PRIVATE KEY-----
+        +-----BEGIN DSA PRIVATE KEY-----
+        +-----BEGIN PUTTY PRIVATE KEY-----
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 3
+        findings:
+          - {category: secret_token, line: 2}
+          - {category: secret_token, line: 3}
+          - {category: secret_token, line: 4}
+        clean: false
+
+  - id: r23_english_prose_private_key_rotation_passes_clean
+    inputs:
+      text: |
+        +++ b/docs/security.md
+        + Follow private key rotation docs before re-issuing service credentials.
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: CLEAN
+        finding_count: 0
+        findings: []
+        clean: true
+
+  - id: sf2_zwsp_smuggling_and_triple_plus_added_line_caught
+    inputs:
+      text: "diff --git a/src/config.txt b/src/config.txt\n--- a/src/config.txt\n+++ b/src/config.txt\n@@ -1,2 +1,7 @@\n+path=/ho\u200bme/bob/key\n+token=s\u200bk-live-1234567890\n+contact=bob@internal.o\u200brg\n+owner=han\u200bdle_bob\n+++sk-live-plus-prefix-secret\n"
+      diff_added_only: true
+      owner_handle: "handle_bob"
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 5
+        findings:
+          - {category: local_home_path, line: 5}
+          - {category: email_address, line: 7}
+          - {category: secret_token, line: 6}
+          - {category: secret_token, line: 9}
+          - {category: owner_handle, line: 8}
+        clean: false
+
+  - id: r60_tab_delimited_diff_header_ignored_in_diff_added_only
+    inputs:
+      text: "---\t/Users/jdoe/project/x.rs\n+++\t/Users/jdoe/project/x.rs\n@@ -1,1 +1,1 @@\n+let clean = 1;\n"
+      diff_added_only: true
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: CLEAN
+        finding_count: 0
+        findings: []
+        clean: true
+
+  - id: sf4_bidi_soft_hyphen_nbsp_evasion_caught
+    inputs:
+      text: "diff --git a/cfg.txt b/cfg.txt\n--- a/cfg.txt\n+++ b/cfg.txt\n@@ -1,1 +1,6 @@\n+path = /ho\u00adme/realuser/secret\n+srv = /sr\u202ev/data/prod\n+mail = bob@corp.c\u202eom\n+hdr = Authorization:\u00a0Bearer\u00a0tok1234567890\n+tok = ghp\u202e_1234567890abcdef\n+owner = my\u00adhandle\n"
+      diff_added_only: true
+      owner_handle: "my\u202ehandle"
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 6
+        findings:
+          - {category: local_home_path, line: 5}
+          - {category: private_server_path, line: 6}
+          - {category: email_address, line: 7}
+          - {category: secret_token, line: 8}
+          - {category: secret_token, line: 9}
+          - {category: owner_handle, line: 10}
+        clean: false
+
+  - id: diogenes_r81_r84_alm_tag_hangul_cgj_vs_braille_caught
+    inputs:
+      text: "diff --git a/cfg.txt b/cfg.txt\n--- a/cfg.txt\n+++ b/cfg.txt\n@@ -1,1 +1,6 @@\n+p1 = /Us\u061cers/bob/secret\n+p2 = /Us\U000e0041ers/bob/secret\n+p3 = /ho\u3164me/realuser/key\n+p4 = /sr\u034fv/data/prod\n+p5 = /Us\ufe00ers/bob/token\n+p6 = /ho\u2800me/realuser/env\n"
+      diff_added_only: true
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 6
+        findings:
+          - {category: local_home_path, line: 5}
+          - {category: local_home_path, line: 6}
+          - {category: local_home_path, line: 7}
+          - {category: local_home_path, line: 9}
+          - {category: local_home_path, line: 10}
+          - {category: private_server_path, line: 8}
+        clean: false
+
+  - id: diogenes_r92_vss_e0100_e01ef_caught
+    inputs:
+      text: "diff --git a/cfg.txt b/cfg.txt\n--- a/cfg.txt\n+++ b/cfg.txt\n@@ -1,1 +1,2 @@\n+p1 = /Us\U000e0100ers/bob/secret\n+p2 = /ho\U000e01efme/realuser/key\n"
+      diff_added_only: true
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        scrub_status: DIRTY
+        finding_count: 2
+        findings:
+          - {category: local_home_path, line: 5}
+          - {category: local_home_path, line: 6}
+        clean: false

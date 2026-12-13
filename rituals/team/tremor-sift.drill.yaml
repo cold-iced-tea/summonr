@@ -1,0 +1,897 @@
+drill: tremor-sift-v1
+ritual: tremor-sift
+cases:
+  - id: all_laminar_clean
+    inputs:
+      elegies:
+        - run_id: run-clean-01
+          ritual: petition-brief
+          aspect: advocate
+          status: returned
+          mana_used_bps: 3200
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1800
+        - run_id: run-clean-02
+          ritual: petition-brief
+          aspect: advocate
+          status: held
+          mana_used_bps: 4100
+          parse_retries: 1
+          recovered_abstain: false
+          inquest_margin_bps: 2500
+          surprisal_bps: 2200
+        - run_id: run-clean-03
+          ritual: petition-brief
+          aspect: skeptic
+          status: abstained
+          mana_used_bps: 2900
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1500
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 3
+        excluded_non_rest_runs: 0
+        total_tremor_runs: 0
+        hotspot_count: 0
+        fault_hotspots: []
+        tremor_events: []
+        brace_level: steady_laminar
+        strain_by_group:
+          - ritual: petition-brief
+            aspect: advocate
+            group_key: petition-brief::advocate
+            runs_examined: 2
+            tremor_runs: 0
+            total_brushes: 0
+            strain_bps: 0
+            mana_brushes: 0
+            retry_brushes: 0
+            recovered_abstain_brushes: 0
+            close_split_brushes: 0
+            surprisal_brushes: 0
+            fault_hotspot: false
+            brace_action: steady_laminar
+          - ritual: petition-brief
+            aspect: skeptic
+            group_key: petition-brief::skeptic
+            runs_examined: 1
+            tremor_runs: 0
+            total_brushes: 0
+            strain_bps: 0
+            mana_brushes: 0
+            retry_brushes: 0
+            recovered_abstain_brushes: 0
+            close_split_brushes: 0
+            surprisal_brushes: 0
+            fault_hotspot: false
+            brace_action: steady_laminar
+
+  - id: isolated_single_tremor_watch
+    inputs:
+      elegies:
+        - run_id: run-watch-01
+          ritual: review-panel
+          aspect: triage
+          status: returned
+          mana_used_bps: 8700
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 3400
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 1
+        excluded_non_rest_runs: 0
+        total_tremor_runs: 1
+        hotspot_count: 0
+        fault_hotspots: []
+        brace_level: watch_elevated
+        strain_by_group:
+          - ritual: review-panel
+            aspect: triage
+            group_key: review-panel::triage
+            runs_examined: 1
+            tremor_runs: 1
+            total_brushes: 1
+            strain_bps: 10000
+            mana_brushes: 1
+            retry_brushes: 0
+            recovered_abstain_brushes: 0
+            close_split_brushes: 0
+            surprisal_brushes: 0
+            fault_hotspot: false
+            brace_action: elevate_monitoring
+        tremor_events:
+          - run_id: run-watch-01
+            ritual: review-panel
+            aspect: triage
+            group_key: review-panel::triage
+            status: returned
+            mana_delta_bps: 8700
+            retry_delta: 0
+            surprisal_delta_bps: 3400
+            mana_brush: true
+            retry_brush: false
+            recovered_abstain_brush: false
+            close_inquest_split_brush: false
+            surprisal_spike_brush: false
+            brush_count: 1
+            has_tremor: true
+
+  - id: mana_and_retry_fault_hotspot
+    inputs:
+      elegies:
+        - run_id: run-hot-01
+          ritual: petition-inquest
+          aspect: schema-parse
+          status: returned
+          mana_used_bps: 8800
+          parse_retries: 2
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 3100
+        - run_id: run-hot-02
+          ritual: petition-inquest
+          aspect: schema-parse
+          status: held
+          mana_used_bps: 9100
+          parse_retries: 3
+          recovered_abstain: false
+          inquest_margin_bps: 2000
+          surprisal_bps: 4200
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 2
+        excluded_non_rest_runs: 0
+        total_tremor_runs: 2
+        hotspot_count: 1
+        brace_level: brace_recommended
+        fault_hotspots:
+          - ritual: petition-inquest
+            aspect: schema-parse
+            group_key: petition-inquest::schema-parse
+            runs_examined: 2
+            tremor_runs: 2
+            total_brushes: 4
+            strain_bps: 10000
+            mana_brushes: 2
+            retry_brushes: 2
+            recovered_abstain_brushes: 0
+            close_split_brushes: 0
+            surprisal_brushes: 0
+            fault_hotspot: true
+            brace_action: propose_ward_tightening
+
+  - id: abstain_inquest_surprisal_cluster
+    inputs:
+      elegies:
+        - run_id: run-ais-01
+          ritual: petition-inquest
+          aspect: deliberation
+          status: held
+          mana_used_bps: 5200
+          parse_retries: 0
+          recovered_abstain: true
+          inquest_margin_bps: 400
+          surprisal_bps: 8600
+        - run_id: run-ais-02
+          ritual: petition-inquest
+          aspect: deliberation
+          status: returned
+          mana_used_bps: 6100
+          parse_retries: 1
+          recovered_abstain: true
+          inquest_margin_bps: 400
+          surprisal_bps: 8600
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 2
+        excluded_non_rest_runs: 0
+        total_tremor_runs: 2
+        hotspot_count: 1
+        brace_level: brace_recommended
+        fault_hotspots:
+          - ritual: petition-inquest
+            aspect: deliberation
+            group_key: petition-inquest::deliberation
+            runs_examined: 2
+            tremor_runs: 2
+            total_brushes: 6
+            strain_bps: 10000
+            mana_brushes: 0
+            retry_brushes: 0
+            recovered_abstain_brushes: 2
+            close_split_brushes: 2
+            surprisal_brushes: 2
+            fault_hotspot: true
+            brace_action: propose_hold_escalation
+        tremor_events:
+          - run_id: run-ais-01
+            ritual: petition-inquest
+            aspect: deliberation
+            group_key: petition-inquest::deliberation
+            status: held
+            mana_delta_bps: 5200
+            retry_delta: 0
+            surprisal_delta_bps: 8600
+            mana_brush: false
+            retry_brush: false
+            recovered_abstain_brush: true
+            close_inquest_split_brush: true
+            surprisal_spike_brush: true
+            brush_count: 3
+            has_tremor: true
+          - run_id: run-ais-02
+            ritual: petition-inquest
+            aspect: deliberation
+            group_key: petition-inquest::deliberation
+            status: returned
+            mana_delta_bps: 6100
+            retry_delta: 1
+            surprisal_delta_bps: 8600
+            mana_brush: false
+            retry_brush: false
+            recovered_abstain_brush: true
+            close_inquest_split_brush: true
+            surprisal_spike_brush: true
+            brush_count: 3
+            has_tremor: true
+
+  - id: multi_group_hotspot_isolation
+    inputs:
+      elegies:
+        - run_id: run-iso-01
+          ritual: petition-brief
+          aspect: skeptic
+          status: returned
+          mana_used_bps: 4500
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: 600
+          surprisal_bps: 2500
+        - run_id: run-iso-02
+          ritual: petition-brief
+          aspect: skeptic
+          status: held
+          mana_used_bps: 4800
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: 300
+          surprisal_bps: 2900
+        - run_id: run-iso-03
+          ritual: petition-brief
+          aspect: advocate
+          status: returned
+          mana_used_bps: 3100
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1200
+        - run_id: run-iso-04
+          ritual: petition-brief
+          aspect: advocate
+          status: failed
+          mana_used_bps: 9900
+          parse_retries: 5
+          recovered_abstain: true
+          inquest_margin_bps: 0
+          surprisal_bps: 9900
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 3
+        excluded_non_rest_runs: 1
+        total_tremor_runs: 2
+        hotspot_count: 1
+        brace_level: brace_recommended
+        strain_by_group:
+          - ritual: petition-brief
+            aspect: skeptic
+            group_key: petition-brief::skeptic
+            runs_examined: 2
+            tremor_runs: 2
+            total_brushes: 2
+            strain_bps: 10000
+            mana_brushes: 0
+            retry_brushes: 0
+            recovered_abstain_brushes: 0
+            close_split_brushes: 2
+            surprisal_brushes: 0
+            fault_hotspot: true
+            brace_action: propose_inquest_review
+          - ritual: petition-brief
+            aspect: advocate
+            group_key: petition-brief::advocate
+            runs_examined: 1
+            tremor_runs: 0
+            total_brushes: 0
+            strain_bps: 0
+            mana_brushes: 0
+            retry_brushes: 0
+            recovered_abstain_brushes: 0
+            close_split_brushes: 0
+            surprisal_brushes: 0
+            fault_hotspot: false
+            brace_action: steady_laminar
+        fault_hotspots:
+          - ritual: petition-brief
+            aspect: skeptic
+            group_key: petition-brief::skeptic
+            runs_examined: 2
+            tremor_runs: 2
+            total_brushes: 2
+            strain_bps: 10000
+            mana_brushes: 0
+            retry_brushes: 0
+            recovered_abstain_brushes: 0
+            close_split_brushes: 2
+            surprisal_brushes: 0
+            fault_hotspot: true
+            brace_action: propose_inquest_review
+
+  - id: empty_elegy_cohort
+    inputs:
+      elegies: []
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 0
+        excluded_non_rest_runs: 0
+        total_tremor_runs: 0
+        hotspot_count: 0
+        strain_by_group: []
+        fault_hotspots: []
+        tremor_events: []
+        brace_level: steady_laminar
+
+  - id: fenced_json_baseline_centered_no_false_alarm
+    inputs:
+      model_baselines:
+        - model: ollama/fenced-json-model
+          mana_mu0_bps: 3000
+          retry_mu0: 2
+          surprisal_mu0_bps: 8200
+      elegies:
+        - run_id: run-fenced-01
+          ritual: petition-brief
+          aspect: advocate
+          model: ollama/fenced-json-model
+          status: returned
+          mana_used_bps: 3100
+          parse_retries: 2
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 8200
+        - run_id: run-fenced-02
+          ritual: petition-brief
+          aspect: advocate
+          model: ollama/fenced-json-model
+          status: held
+          mana_used_bps: 3300
+          parse_retries: 2
+          recovered_abstain: false
+          inquest_margin_bps: 2400
+          surprisal_bps: 8200
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 2
+        excluded_non_rest_runs: 0
+        total_tremor_runs: 0
+        hotspot_count: 0
+        fault_hotspots: []
+        tremor_events: []
+        brace_level: steady_laminar
+        strain_by_group:
+          - ritual: petition-brief
+            aspect: advocate
+            group_key: petition-brief::advocate
+            runs_examined: 2
+            tremor_runs: 0
+            total_brushes: 0
+            strain_bps: 0
+            mana_brushes: 0
+            retry_brushes: 0
+            recovered_abstain_brushes: 0
+            close_split_brushes: 0
+            surprisal_brushes: 0
+            fault_hotspot: false
+            brace_action: steady_laminar
+
+  - id: fenced_json_true_shift_above_baseline
+    inputs:
+      model_baselines:
+        - model: ollama/fenced-json-model
+          mana_mu0_bps: 1000
+          retry_mu0: 2
+          surprisal_mu0_bps: 8200
+      elegies:
+        - run_id: run-shift-01
+          ritual: petition-brief
+          aspect: advocate
+          model: ollama/fenced-json-model
+          status: returned
+          mana_used_bps: 9600
+          parse_retries: 4
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 8400
+        - run_id: run-shift-02
+          ritual: petition-brief
+          aspect: advocate
+          model: ollama/fenced-json-model
+          status: held
+          mana_used_bps: 9700
+          parse_retries: 5
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 8500
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 2
+        excluded_non_rest_runs: 0
+        total_tremor_runs: 2
+        hotspot_count: 1
+        brace_level: brace_recommended
+        fault_hotspots:
+          - ritual: petition-brief
+            aspect: advocate
+            group_key: petition-brief::advocate
+            runs_examined: 2
+            tremor_runs: 2
+            total_brushes: 4
+            strain_bps: 10000
+            mana_brushes: 2
+            retry_brushes: 2
+            recovered_abstain_brushes: 0
+            close_split_brushes: 0
+            surprisal_brushes: 0
+            fault_hotspot: true
+            brace_action: propose_ward_tightening
+        tremor_events:
+          - run_id: run-shift-01
+            ritual: petition-brief
+            aspect: advocate
+            group_key: petition-brief::advocate
+            status: returned
+            mana_delta_bps: 8600
+            retry_delta: 2
+            surprisal_delta_bps: 200
+            mana_brush: true
+            retry_brush: true
+            recovered_abstain_brush: false
+            close_inquest_split_brush: false
+            surprisal_spike_brush: false
+            brush_count: 2
+            has_tremor: true
+          - run_id: run-shift-02
+            ritual: petition-brief
+            aspect: advocate
+            group_key: petition-brief::advocate
+            status: held
+            mana_delta_bps: 8700
+            retry_delta: 3
+            surprisal_delta_bps: 300
+            mana_brush: true
+            retry_brush: true
+            recovered_abstain_brush: false
+            close_inquest_split_brush: false
+            surprisal_spike_brush: false
+            brush_count: 2
+            has_tremor: true
+
+  - id: duplicate_run_id_and_empty_group_rejected
+    inputs:
+      elegies:
+        - run_id: run-dup-01
+          ritual: petition-brief
+          aspect: advocate
+          status: returned
+          mana_used_bps: 9000
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1200
+        - run_id: run-dup-01
+          ritual: petition-brief
+          aspect: advocate
+          status: returned
+          mana_used_bps: 9000
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1200
+        - run_id: run-empty-group
+          ritual: ""
+          aspect: "   "
+          status: returned
+          mana_used_bps: 9500
+          parse_retries: 3
+          recovered_abstain: true
+          inquest_margin_bps: 100
+          surprisal_bps: 9500
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 1
+        excluded_non_rest_runs: 1
+        total_tremor_runs: 1
+        hotspot_count: 0
+        brace_level: watch_elevated
+
+  - id: bb_r4_0006_padded_run_id_replay_collapses_to_single_run
+    inputs:
+      model_baselines:
+        - model: m1
+          mana_mu0_bps: 1000
+          retry_mu0: 0
+          surprisal_mu0_bps: 0
+      elegies:
+        - run_id: "r1"
+          ritual: auth-check
+          aspect: token
+          model: m1
+          status: returned
+          mana_used_bps: 9600
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: " r1"
+          ritual: auth-check
+          aspect: token
+          model: m1
+          status: returned
+          mana_used_bps: 9600
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 1
+        total_tremor_runs: 1
+        hotspot_count: 0
+        brace_level: watch_elevated
+
+  - id: bb_r4_0006_padded_ritual_and_aspect_merge_into_hotspot
+    inputs:
+      model_baselines:
+        - model: m1
+          mana_mu0_bps: 1000
+          retry_mu0: 0
+          surprisal_mu0_bps: 0
+      elegies:
+        - run_id: r1
+          ritual: "auth-check"
+          aspect: " token"
+          model: m1
+          status: returned
+          mana_used_bps: 9600
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: r2
+          ritual: "auth-check "
+          aspect: "token "
+          model: m1
+          status: returned
+          mana_used_bps: 9600
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 2
+        total_tremor_runs: 2
+        hotspot_count: 1
+        brace_level: brace_recommended
+
+  - id: bb_r4_0006_padded_model_baseline_matches_centered_observables
+    inputs:
+      model_baselines:
+        - model: " m1 "
+          mana_mu0_bps: 3000
+          retry_mu0: 2
+          surprisal_mu0_bps: 8200
+      elegies:
+        - run_id: r-base-1
+          ritual: auth-check
+          aspect: token
+          model: m1
+          status: returned
+          mana_used_bps: 3100
+          parse_retries: 2
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 8200
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 1
+        total_tremor_runs: 0
+        hotspot_count: 0
+        brace_level: steady_laminar
+
+  - id: sf2_zwsp_run_id_ritual_aspect_and_model_normalized
+    inputs:
+      model_baselines:
+        - model: "qwen3:4b\u200b"
+          mana_mu0_bps: 2000
+          retry_mu0: 0
+          surprisal_mu0_bps: 0
+      elegies:
+        - run_id: "run-1"
+          ritual: "review-panel"
+          aspect: "security"
+          model: "qwen3:4b"
+          status: returned
+          mana_used_bps: 9200
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: "run-1\u200b"
+          ritual: "review-panel"
+          aspect: "security"
+          model: "qwen3:4b"
+          status: returned
+          mana_used_bps: 9200
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: "\u200b"
+          ritual: "\u200b"
+          aspect: "\ufeff"
+          model: "qwen3:4b"
+          status: returned
+          mana_used_bps: 9500
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: "run-2"
+          ritual: "review-panel\u200b"
+          aspect: "auth\u2060"
+          model: "qwen3:4b\ufeff"
+          status: returned
+          mana_used_bps: 9000
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: "run-3"
+          ritual: "review-panel"
+          aspect: "auth"
+          model: "qwen3:4b"
+          status: returned
+          mana_used_bps: 9000
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 3
+        excluded_non_rest_runs: 1
+        total_tremor_runs: 0
+        hotspot_count: 0
+        brace_level: steady_laminar
+
+  - id: sf4_bidi_soft_hyphen_nbsp_run_id_ritual_aspect_and_model_normalized
+    inputs:
+      model_baselines:
+        - model: "qwen3\u202e"
+          mana_mu0_bps: 2000
+          retry_mu0: 0
+          surprisal_mu0_bps: 0
+      elegies:
+        - run_id: "r-1"
+          ritual: "check"
+          aspect: "gate"
+          model: "qwen3"
+          status: returned
+          mana_used_bps: 9200
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: "r-1\u202e"
+          ritual: "check"
+          aspect: "gate"
+          model: "qwen3\u00ad"
+          status: returned
+          mana_used_bps: 9200
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: "\u202e\u00ad"
+          ritual: "\u2066"
+          aspect: "\u202e"
+          model: "qwen3"
+          status: returned
+          mana_used_bps: 9500
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+      fault_hotspot_min_tremors: 2
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 1
+        excluded_non_rest_runs: 1
+        total_tremor_runs: 0
+        hotspot_count: 0
+        brace_level: steady_laminar
+
+  - id: diogenes_r81_alm_and_tag_id_dedup_and_blank_rejection
+    inputs:
+      model_baselines:
+        - {model: "qwen3\u061c", mana_mu0_bps: 9000, retry_mu0: 0, surprisal_mu0_bps: 1000}
+      elegies:
+        - run_id: "r-1"
+          ritual: "check"
+          aspect: "gate"
+          model: "qwen3"
+          status: returned
+          mana_used_bps: 9000
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: "r-1\u061c"
+          ritual: "check"
+          aspect: "gate"
+          model: "qwen3\U000e0041"
+          status: returned
+          mana_used_bps: 9200
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: "\u061c\U000e0041\u3164"
+          ritual: "\u061c"
+          aspect: "\U000e0041"
+          model: "qwen3"
+          status: returned
+          mana_used_bps: 9500
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+      fault_hotspot_min_tremors: 2
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 1
+        excluded_non_rest_runs: 1
+        total_tremor_runs: 0
+        hotspot_count: 0
+        brace_level: steady_laminar
+
+  - id: diogenes_r92_vss_e0100_e01ef_dedup_and_blank_id_excluded
+    inputs:
+      model_baselines:
+        - {model: "qwen3", mana_mu0_bps: 9000, retry_mu0: 0, surprisal_mu0_bps: 1000}
+        - {model: "qwen3\U000e0100", mana_mu0_bps: 9000, retry_mu0: 0, surprisal_mu0_bps: 1000}
+      elegies:
+        - run_id: "r-1"
+          ritual: "check"
+          aspect: "gate"
+          model: "qwen3"
+          status: returned
+          mana_used_bps: 9000
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: "r-1\U000e0100"
+          ritual: "check"
+          aspect: "gate"
+          model: "qwen3\U000e01ef"
+          status: returned
+          mana_used_bps: 9200
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+        - run_id: "\U000e0100\U000e01ef"
+          ritual: "\U000e0100"
+          aspect: "\U000e01ef"
+          model: "qwen3"
+          status: returned
+          mana_used_bps: 9500
+          parse_retries: 0
+          recovered_abstain: false
+          inquest_margin_bps: -1
+          surprisal_bps: 1000
+      fault_hotspot_min_tremors: 2
+    expect:
+      outcome: returned
+      model_calls: 0
+      result:
+        schema_version: tremor-sift/1
+        advisory_only: true
+        hard_reject_forbidden: true
+        runs_scanned: 1
+        excluded_non_rest_runs: 1
+        total_tremor_runs: 0
+        hotspot_count: 0
+        brace_level: steady_laminar

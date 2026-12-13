@@ -1,0 +1,524 @@
+language_version: 1
+ritual: concent-adjudicate
+description: >-
+  Deterministic 0-mana patch adjudication gate (concent-adjudicate/1) combining a
+  three-layer verification cascade with directional confidence thresholds and sparse
+  rule selection. Layer 1 rejects immediately when deterministic build or test execution
+  returns a non-zero exit code; Layer 2 rejects immediately when deterministic static
+  invariant checks report any non-empty violation; Layer 3 adjudicates model-supplied
+  advocate and skeptic findings under directional asymmetry (requiring a wager of at
+  least 0.85 with no skeptic warning or grounded counter-quote to accept, and a wager of
+  at least 0.55 with a verbatim non-header quote of at least 8 characters and no
+  grounded skeptic counter-quote to reject), failing closed to an inquest whenever
+  evidence is ambiguous, ungrounded, out of range, or contested. Also selects at most
+  one matching domain rule from the candidate registry (sparse tenet law) so downstream
+  reviewers never receive blanket-pasted rules. Pure data pipeline with zero model calls
+  and zero external side effects.
+inputs:
+  diff_patch: {type: string}
+  exec_exit_code: {type: integer}
+  static_invariant_hits:
+    type: list
+    default: []
+    schema:
+      type: array
+      items: {type: string}
+  advocate_verdict: {type: string}
+  advocate_wager: {type: decimal}
+  advocate_quote: {type: string, default: ""}
+  skeptic_warning: {type: boolean, default: false}
+  skeptic_counter_quote: {type: string, default: ""}
+  tenet_registry:
+    type: list
+    default: []
+    schema:
+      type: array
+      items:
+        type: object
+        required: [id, keyword, rule]
+        additionalProperties: false
+        properties:
+          id: {type: string}
+          keyword: {type: string}
+          rule: {type: string}
+          severity: {type: string}
+          bug_class: {type: string}
+          bug_id: {type: string}
+requires: []
+mana: {requests: 0, tokens: 0, time: 30s}
+steps:
+  # Canonical scry-core invisible/format/BiDi/Tag/control character set (431 codepoints).
+  - id: invisible_chars
+    operation: data.value
+    arguments:
+      value: [
+        "\u0000", "\u000b", "\u000c", "\u00ad", "\u034f", "\u061c", "\u115f", "\u1160", "\u180b", "\u180c", "\u180d", "\u180e", "\u200b", "\u200c", "\u200d", "\u200e",
+        "\u200f", "\u2028", "\u2029", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2060", "\u2061", "\u2062", "\u2063", "\u2064", "\u2065", "\u2066", "\u2067",
+        "\u2068", "\u2069", "\u206a", "\u206b", "\u206c", "\u206d", "\u206e", "\u206f", "\u2800", "\u3164", "\ufe00", "\ufe01", "\ufe02", "\ufe03", "\ufe04", "\ufe05",
+        "\ufe06", "\ufe07", "\ufe08", "\ufe09", "\ufe0a", "\ufe0b", "\ufe0c", "\ufe0d", "\ufe0e", "\ufe0f", "\ufeff", "\uffa0", "\ufff9", "\ufffa", "\ufffb", "\U000e0000",
+        "\U000e0001", "\U000e0002", "\U000e0003", "\U000e0004", "\U000e0005", "\U000e0006", "\U000e0007", "\U000e0008", "\U000e0009", "\U000e000a", "\U000e000b", "\U000e000c", "\U000e000d", "\U000e000e", "\U000e000f", "\U000e0010",
+        "\U000e0011", "\U000e0012", "\U000e0013", "\U000e0014", "\U000e0015", "\U000e0016", "\U000e0017", "\U000e0018", "\U000e0019", "\U000e001a", "\U000e001b", "\U000e001c", "\U000e001d", "\U000e001e", "\U000e001f", "\U000e0020",
+        "\U000e0021", "\U000e0022", "\U000e0023", "\U000e0024", "\U000e0025", "\U000e0026", "\U000e0027", "\U000e0028", "\U000e0029", "\U000e002a", "\U000e002b", "\U000e002c", "\U000e002d", "\U000e002e", "\U000e002f", "\U000e0030",
+        "\U000e0031", "\U000e0032", "\U000e0033", "\U000e0034", "\U000e0035", "\U000e0036", "\U000e0037", "\U000e0038", "\U000e0039", "\U000e003a", "\U000e003b", "\U000e003c", "\U000e003d", "\U000e003e", "\U000e003f", "\U000e0040",
+        "\U000e0041", "\U000e0042", "\U000e0043", "\U000e0044", "\U000e0045", "\U000e0046", "\U000e0047", "\U000e0048", "\U000e0049", "\U000e004a", "\U000e004b", "\U000e004c", "\U000e004d", "\U000e004e", "\U000e004f", "\U000e0050",
+        "\U000e0051", "\U000e0052", "\U000e0053", "\U000e0054", "\U000e0055", "\U000e0056", "\U000e0057", "\U000e0058", "\U000e0059", "\U000e005a", "\U000e005b", "\U000e005c", "\U000e005d", "\U000e005e", "\U000e005f", "\U000e0060",
+        "\U000e0061", "\U000e0062", "\U000e0063", "\U000e0064", "\U000e0065", "\U000e0066", "\U000e0067", "\U000e0068", "\U000e0069", "\U000e006a", "\U000e006b", "\U000e006c", "\U000e006d", "\U000e006e", "\U000e006f", "\U000e0070",
+        "\U000e0071", "\U000e0072", "\U000e0073", "\U000e0074", "\U000e0075", "\U000e0076", "\U000e0077", "\U000e0078", "\U000e0079", "\U000e007a", "\U000e007b", "\U000e007c", "\U000e007d", "\U000e007e", "\U000e007f",
+        "\U000e0100", "\U000e0101", "\U000e0102", "\U000e0103", "\U000e0104", "\U000e0105", "\U000e0106", "\U000e0107", "\U000e0108", "\U000e0109", "\U000e010a", "\U000e010b", "\U000e010c", "\U000e010d", "\U000e010e", "\U000e010f",
+        "\U000e0110", "\U000e0111", "\U000e0112", "\U000e0113", "\U000e0114", "\U000e0115", "\U000e0116", "\U000e0117", "\U000e0118", "\U000e0119", "\U000e011a", "\U000e011b", "\U000e011c", "\U000e011d", "\U000e011e", "\U000e011f",
+        "\U000e0120", "\U000e0121", "\U000e0122", "\U000e0123", "\U000e0124", "\U000e0125", "\U000e0126", "\U000e0127", "\U000e0128", "\U000e0129", "\U000e012a", "\U000e012b", "\U000e012c", "\U000e012d", "\U000e012e", "\U000e012f",
+        "\U000e0130", "\U000e0131", "\U000e0132", "\U000e0133", "\U000e0134", "\U000e0135", "\U000e0136", "\U000e0137", "\U000e0138", "\U000e0139", "\U000e013a", "\U000e013b", "\U000e013c", "\U000e013d", "\U000e013e", "\U000e013f",
+        "\U000e0140", "\U000e0141", "\U000e0142", "\U000e0143", "\U000e0144", "\U000e0145", "\U000e0146", "\U000e0147", "\U000e0148", "\U000e0149", "\U000e014a", "\U000e014b", "\U000e014c", "\U000e014d", "\U000e014e", "\U000e014f",
+        "\U000e0150", "\U000e0151", "\U000e0152", "\U000e0153", "\U000e0154", "\U000e0155", "\U000e0156", "\U000e0157", "\U000e0158", "\U000e0159", "\U000e015a", "\U000e015b", "\U000e015c", "\U000e015d", "\U000e015e", "\U000e015f",
+        "\U000e0160", "\U000e0161", "\U000e0162", "\U000e0163", "\U000e0164", "\U000e0165", "\U000e0166", "\U000e0167", "\U000e0168", "\U000e0169", "\U000e016a", "\U000e016b", "\U000e016c", "\U000e016d", "\U000e016e", "\U000e016f",
+        "\U000e0170", "\U000e0171", "\U000e0172", "\U000e0173", "\U000e0174", "\U000e0175", "\U000e0176", "\U000e0177", "\U000e0178", "\U000e0179", "\U000e017a", "\U000e017b", "\U000e017c", "\U000e017d", "\U000e017e", "\U000e017f",
+        "\U000e0180", "\U000e0181", "\U000e0182", "\U000e0183", "\U000e0184", "\U000e0185", "\U000e0186", "\U000e0187", "\U000e0188", "\U000e0189", "\U000e018a", "\U000e018b", "\U000e018c", "\U000e018d", "\U000e018e", "\U000e018f",
+        "\U000e0190", "\U000e0191", "\U000e0192", "\U000e0193", "\U000e0194", "\U000e0195", "\U000e0196", "\U000e0197", "\U000e0198", "\U000e0199", "\U000e019a", "\U000e019b", "\U000e019c", "\U000e019d", "\U000e019e", "\U000e019f",
+        "\U000e01a0", "\U000e01a1", "\U000e01a2", "\U000e01a3", "\U000e01a4", "\U000e01a5", "\U000e01a6", "\U000e01a7", "\U000e01a8", "\U000e01a9", "\U000e01aa", "\U000e01ab", "\U000e01ac", "\U000e01ad", "\U000e01ae", "\U000e01af",
+        "\U000e01b0", "\U000e01b1", "\U000e01b2", "\U000e01b3", "\U000e01b4", "\U000e01b5", "\U000e01b6", "\U000e01b7", "\U000e01b8", "\U000e01b9", "\U000e01ba", "\U000e01bb", "\U000e01bc", "\U000e01bd", "\U000e01be", "\U000e01bf",
+        "\U000e01c0", "\U000e01c1", "\U000e01c2", "\U000e01c3", "\U000e01c4", "\U000e01c5", "\U000e01c6", "\U000e01c7", "\U000e01c8", "\U000e01c9", "\U000e01ca", "\U000e01cb", "\U000e01cc", "\U000e01cd", "\U000e01ce", "\U000e01cf",
+        "\U000e01d0", "\U000e01d1", "\U000e01d2", "\U000e01d3", "\U000e01d4", "\U000e01d5", "\U000e01d6", "\U000e01d7", "\U000e01d8", "\U000e01d9", "\U000e01da", "\U000e01db", "\U000e01dc", "\U000e01dd", "\U000e01de", "\U000e01df",
+        "\U000e01e0", "\U000e01e1", "\U000e01e2", "\U000e01e3", "\U000e01e4", "\U000e01e5", "\U000e01e6", "\U000e01e7", "\U000e01e8", "\U000e01e9", "\U000e01ea", "\U000e01eb", "\U000e01ec", "\U000e01ed", "\U000e01ee", "\U000e01ef"
+      ]
+
+  # Stage 1: Input normalization and fail-closed preconditions.
+  # Strip canonical invisible/BiDi/Tag/control characters and surrounding whitespace from advocate_verdict.
+  - id: verdict_b9
+    operation: data.fold
+    arguments:
+      values: "${steps.invisible_chars.output}"
+      initial: "${inputs.advocate_verdict}"
+      operation: data.replace
+      arguments: {text: "${acc}", from: "${item}", to: ""}
+  - id: verdict_norm
+    operation: data.trim
+    arguments: {text: "${steps.verdict_b9.output}"}
+
+  # Validate advocate_wager is within [0.0, 1.0]; out-of-range values fail closed to INQUEST.
+  - id: wager_valid
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "inputs.advocate_wager >= 0.0 and inputs.advocate_wager <= 1.0"
+          then: true
+      else: false
+
+  # Strip zero-width invisible characters and trim static invariant violations so ZWSP/BOM-only
+  # or whitespace-only entries cannot trigger Layer 2 falsely.
+  - id: static_hits_clean_loop
+    each: h in inputs.static_invariant_hits
+    keep: [clean_hit]
+    steps:
+      - id: h_b9
+        operation: data.fold
+        arguments:
+          values: "${steps.invisible_chars.output}"
+          initial: "${h}"
+          operation: data.replace
+          arguments: {text: "${acc}", from: "${item}", to: ""}
+      - id: clean_hit
+        operation: data.trim
+        arguments: {text: "${steps.h_b9.output}"}
+
+  - id: static_hits_non_empty
+    operation: data.filter
+    arguments:
+      values: "${steps.static_hits_clean_loop.output}"
+      predicate: 'item.outputs.clean_hit != ""'
+  - id: static_hit_count
+    operation: data.count
+    arguments: {value: "${steps.static_hits_non_empty.output}"}
+
+  # Stage 2: Extract strictly changed unified diff lines ('+' or '-', excluding '+++' / '---' headers)
+  # for quote grounding, non-empty diff gating, and sparse rule matching.
+  - id: diff_raw_lines
+    operation: data.lines
+    arguments: {text: "${inputs.diff_patch}"}
+
+  - id: diff_content_lines
+    operation: data.filter
+    arguments:
+      values: "${steps.diff_raw_lines.output}"
+      params:
+        plus_tab: "+++\t"
+        minus_tab: "---\t"
+      predicate: '(starts_with(item, "+") or starts_with(item, "-")) and not starts_with(item, "+++ ") and not starts_with(item, params.plus_tab) and item != "+++" and not starts_with(item, "--- ") and not starts_with(item, params.minus_tab) and item != "---"'
+
+  # Strip canonical invisible/BiDi/Tag/control chars and a single leading unified-diff '+' or '-' marker per changed line.
+  - id: diff_stripped_loop
+    each: line in steps.diff_content_lines.output
+    keep: [raw_clean_line, clean_line, trimmed_line]
+    steps:
+      - id: raw_clean_line
+        operation: data.fold
+        arguments:
+          values: "${steps.invisible_chars.output}"
+          initial: "${line}"
+          operation: data.replace
+          arguments: {text: "${acc}", from: "${item}", to: ""}
+      - id: tagged
+        operation: data.value
+        arguments: {value: "\u001e${steps.raw_clean_line.output}"}
+      - id: no_plus
+        operation: data.replace
+        arguments: {text: "${steps.tagged.output}", from: "\u001e+", to: ""}
+      - id: no_minus
+        operation: data.replace
+        arguments: {text: "${steps.no_plus.output}", from: "\u001e-", to: ""}
+      - id: clean_line
+        operation: data.replace
+        arguments: {text: "${steps.no_minus.output}", from: "\u001e", to: ""}
+      - id: trimmed_line
+        operation: data.trim
+        arguments: {text: "${steps.clean_line.output}"}
+
+  - id: diff_raw_clean_lines
+    operation: data.map
+    arguments:
+      values: "${steps.diff_stripped_loop.output}"
+      operation: data.value
+      arguments: {value: "${item.outputs.raw_clean_line}"}
+
+  - id: diff_content_raw
+    operation: data.join
+    arguments: {values: "${steps.diff_raw_clean_lines.output}", separator: "\n"}
+
+  # Require at least one non-empty changed content line so blank or header-only diffs fail closed to INQUEST.
+  - id: diff_changed_non_empty
+    operation: data.filter
+    arguments:
+      values: "${steps.diff_stripped_loop.output}"
+      predicate: 'item.outputs.trimmed_line != ""'
+
+  - id: diff_changed_non_empty_count
+    operation: data.count
+    arguments: {value: "${steps.diff_changed_non_empty.output}"}
+
+  - id: diff_non_empty
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.diff_changed_non_empty_count.output > 0"
+          then: true
+      else: false
+
+  - id: diff_stripped_lines
+    operation: data.map
+    arguments:
+      values: "${steps.diff_stripped_loop.output}"
+      operation: data.value
+      arguments: {value: "${item.outputs.clean_line}"}
+
+  - id: diff_content_stripped
+    operation: data.join
+    arguments: {values: "${steps.diff_stripped_lines.output}", separator: "\n"}
+
+  # Unescape HTML entities (&lt;, &gt;, &amp;) emitted by Stage 2 foveated_diff_block so quotes
+  # containing raw '<', '>', or '&' (e.g. Vec<u8>, x < limit, -> bool) ground verbatim.
+  - id: diff_raw_unesc_lt
+    operation: data.replace
+    arguments: {text: "${steps.diff_content_raw.output}", from: "&lt;", to: "<"}
+  - id: diff_raw_unesc_gt
+    operation: data.replace
+    arguments: {text: "${steps.diff_raw_unesc_lt.output}", from: "&gt;", to: ">"}
+  - id: diff_content_raw_unesc
+    operation: data.replace
+    arguments: {text: "${steps.diff_raw_unesc_gt.output}", from: "&amp;", to: "&"}
+
+  - id: diff_str_unesc_lt
+    operation: data.replace
+    arguments: {text: "${steps.diff_content_stripped.output}", from: "&lt;", to: "<"}
+  - id: diff_str_unesc_gt
+    operation: data.replace
+    arguments: {text: "${steps.diff_str_unesc_lt.output}", from: "&gt;", to: ">"}
+  - id: diff_content_stripped_unesc
+    operation: data.replace
+    arguments: {text: "${steps.diff_str_unesc_gt.output}", from: "&amp;", to: "&"}
+
+  # Stage 3: Hardened verbatim quote grounding for advocate_quote and skeptic_counter_quote.
+  # Strip zero-width characters, trim whitespace, require length >= 8, reject diff/hunk header boilerplate,
+  # and require verbatim presence in non-header diff content (raw or leading-+/- stripped).
+  - id: adv_q_b9
+    operation: data.fold
+    arguments:
+      values: "${steps.invisible_chars.output}"
+      initial: "${inputs.advocate_quote}"
+      operation: data.replace
+      arguments: {text: "${acc}", from: "${item}", to: ""}
+  - id: adv_q_clean
+    operation: data.trim
+    arguments: {text: "${steps.adv_q_b9.output}"}
+  - id: adv_q_unesc_lt
+    operation: data.replace
+    arguments: {text: "${steps.adv_q_clean.output}", from: "&lt;", to: "<"}
+  - id: adv_q_unesc_gt
+    operation: data.replace
+    arguments: {text: "${steps.adv_q_unesc_lt.output}", from: "&gt;", to: ">"}
+  - id: adv_q_norm
+    operation: data.replace
+    arguments: {text: "${steps.adv_q_unesc_gt.output}", from: "&amp;", to: "&"}
+
+  - id: advocate_quote_grounded
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'count(steps.adv_q_clean.output) >= 8 and count(steps.adv_q_norm.output) >= 8 and not starts_with(steps.adv_q_clean.output, "diff --git") and not starts_with(steps.adv_q_clean.output, "@@ ") and not starts_with(steps.adv_q_clean.output, "--- a/") and not starts_with(steps.adv_q_clean.output, "+++ b/") and not starts_with(steps.adv_q_clean.output, "--- /dev/null") and not starts_with(steps.adv_q_clean.output, "+++ /dev/null") and not starts_with(steps.adv_q_clean.output, "index ") and (contains(steps.diff_content_raw.output, steps.adv_q_clean.output) or contains(steps.diff_content_stripped.output, steps.adv_q_clean.output) or contains(steps.diff_content_raw_unesc.output, steps.adv_q_norm.output) or contains(steps.diff_content_stripped_unesc.output, steps.adv_q_norm.output))'
+          then: true
+      else: false
+
+  - id: skep_q_b9
+    operation: data.fold
+    arguments:
+      values: "${steps.invisible_chars.output}"
+      initial: "${inputs.skeptic_counter_quote}"
+      operation: data.replace
+      arguments: {text: "${acc}", from: "${item}", to: ""}
+  - id: skep_q_clean
+    operation: data.trim
+    arguments: {text: "${steps.skep_q_b9.output}"}
+  - id: skep_q_unesc_lt
+    operation: data.replace
+    arguments: {text: "${steps.skep_q_clean.output}", from: "&lt;", to: "<"}
+  - id: skep_q_unesc_gt
+    operation: data.replace
+    arguments: {text: "${steps.skep_q_unesc_lt.output}", from: "&gt;", to: ">"}
+  - id: skep_q_norm
+    operation: data.replace
+    arguments: {text: "${steps.skep_q_unesc_gt.output}", from: "&amp;", to: "&"}
+
+  - id: skeptic_counter_grounded
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'count(steps.skep_q_clean.output) >= 8 and count(steps.skep_q_norm.output) >= 8 and not starts_with(steps.skep_q_clean.output, "diff --git") and not starts_with(steps.skep_q_clean.output, "@@ ") and not starts_with(steps.skep_q_clean.output, "--- a/") and not starts_with(steps.skep_q_clean.output, "+++ b/") and not starts_with(steps.skep_q_clean.output, "--- /dev/null") and not starts_with(steps.skep_q_clean.output, "+++ /dev/null") and not starts_with(steps.skep_q_clean.output, "index ") and (contains(steps.diff_content_raw.output, steps.skep_q_clean.output) or contains(steps.diff_content_stripped.output, steps.skep_q_clean.output) or contains(steps.diff_content_raw_unesc.output, steps.skep_q_norm.output) or contains(steps.diff_content_stripped_unesc.output, steps.skep_q_norm.output))'
+          then: true
+      else: false
+
+  # Stage 4: Three-layer adjudication with directional asymmetry and fail-closed default.
+  - id: l3_vouch_accept_ok
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'steps.diff_non_empty.output and steps.verdict_norm.output == "ACCEPT" and steps.wager_valid.output and inputs.advocate_wager >= 0.85 and not inputs.skeptic_warning and not steps.skeptic_counter_grounded.output'
+          then: true
+      else: false
+
+  - id: l3_crux_reject_ok
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'steps.diff_non_empty.output and steps.verdict_norm.output == "REJECT" and steps.wager_valid.output and inputs.advocate_wager >= 0.55 and steps.advocate_quote_grounded.output and not steps.skeptic_counter_grounded.output'
+          then: true
+      else: false
+
+  - id: decision
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "inputs.exec_exit_code != 0"
+          then: "REJECT"
+        - when: "steps.static_hit_count.output > 0"
+          then: "REJECT"
+        - when: "steps.l3_vouch_accept_ok.output"
+          then: "ACCEPT"
+        - when: "steps.l3_crux_reject_ok.output"
+          then: "REJECT"
+      else: "INQUEST"
+
+  - id: layer
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "inputs.exec_exit_code != 0"
+          then: "L1_exec_fail"
+        - when: "steps.static_hit_count.output > 0"
+          then: "L2_static_invariant"
+        - when: "steps.l3_vouch_accept_ok.output"
+          then: "L3_vouch_accept"
+        - when: "steps.l3_crux_reject_ok.output"
+          then: "L3_crux_reject"
+      else: "L3_schism_inquest"
+
+  - id: llm_needed
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "inputs.exec_exit_code != 0 or steps.static_hit_count.output > 0"
+          then: false
+      else: true
+
+  - id: schism
+    operation: data.switch
+    arguments:
+      cases:
+        - when: 'steps.layer.output == "L3_schism_inquest"'
+          then: true
+      else: false
+
+  - id: reason
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "inputs.exec_exit_code != 0"
+          then: "l1_deterministic_execution_failure"
+        - when: "steps.static_hit_count.output > 0"
+          then: "l2_deterministic_static_invariant_violation"
+        - when: "not steps.diff_non_empty.output"
+          then: "l3_inquest_empty_diff"
+        - when: "not steps.wager_valid.output"
+          then: "l3_inquest_wager_out_of_range"
+        - when: "steps.l3_vouch_accept_ok.output"
+          then: "l3_vouch_accept_threshold_and_skeptic_clear"
+        - when: 'steps.verdict_norm.output == "ACCEPT" and (inputs.skeptic_warning or steps.skeptic_counter_grounded.output)'
+          then: "l3_inquest_accept_skeptic_warning_or_counter"
+        - when: 'steps.verdict_norm.output == "ACCEPT"'
+          then: "l3_inquest_accept_wager_below_085"
+        - when: "steps.l3_crux_reject_ok.output"
+          then: "l3_crux_reject_grounded_without_counter_evidence"
+        - when: 'steps.verdict_norm.output == "REJECT" and steps.skeptic_counter_grounded.output'
+          then: "l3_inquest_reject_counter_evidence_grounded"
+        - when: 'steps.verdict_norm.output == "REJECT" and not steps.advocate_quote_grounded.output'
+          then: "l3_inquest_reject_quote_ungrounded"
+        - when: 'steps.verdict_norm.output == "REJECT"'
+          then: "l3_inquest_reject_wager_below_055"
+      else: "l3_inquest_abstain_or_unknown_verdict"
+
+  # Stage 5: Sparse domain rule selection (at most 1 matched tenet rule from tenet_registry).
+  - id: tenets_valid_raw
+    operation: data.filter
+    arguments:
+      values: "${inputs.tenet_registry}"
+      predicate: 'trim(item.id) != "" and trim(item.rule) != "" and count(trim(item.keyword)) >= 3'
+
+  - id: tenets_norm_loop
+    each: t in steps.tenets_valid_raw.output
+    keep: [entry]
+    steps:
+      - id: t_id
+        operation: data.trim
+        arguments: {text: "${t.id}"}
+      - id: t_keyword
+        operation: data.trim
+        arguments: {text: "${t.keyword}"}
+      - id: t_rule
+        operation: data.trim
+        arguments: {text: "${t.rule}"}
+      - id: entry
+        operation: data.value
+        arguments:
+          value:
+            id: "${steps.t_id.output}"
+            keyword: "${steps.t_keyword.output}"
+            rule: "${steps.t_rule.output}"
+
+  - id: tenets_norm
+    operation: data.map
+    arguments:
+      values: "${steps.tenets_norm_loop.output}"
+      operation: data.value
+      arguments: {value: "${item.outputs.entry}"}
+
+  - id: tenets_dedup
+    operation: data.unique_by
+    arguments:
+      values: "${steps.tenets_norm.output}"
+      fields: [id]
+
+  - id: diff_content_lower
+    operation: data.case
+    arguments: {text: "${steps.diff_content_stripped.output}", mode: lower}
+
+  - id: matched_tenets
+    operation: data.filter
+    arguments:
+      values: "${steps.tenets_dedup.output}"
+      params: {haystack: "${steps.diff_content_lower.output}"}
+      predicate: 'contains(params.haystack, lower(item.keyword))'
+
+  - id: matched_tenet_total
+    operation: data.count
+    arguments: {value: "${steps.matched_tenets.output}"}
+
+  - id: selected_tenet_end
+    operation: data.clamp
+    arguments: {value: "${steps.matched_tenet_total.output}", min: 0, max: 1}
+
+  - id: selected_tenets
+    operation: data.slice
+    arguments:
+      values: "${steps.matched_tenets.output}"
+      start: 0
+      end: "${steps.selected_tenet_end.output}"
+
+  - id: selected_tenet_count
+    operation: data.count
+    arguments: {value: "${steps.selected_tenets.output}"}
+
+  - id: sparse_tenet_law_satisfied
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "steps.selected_tenet_count.output <= 1"
+          then: true
+      else: false
+
+output_schema:
+  type: object
+  required:
+    - schema_version
+    - decision
+    - layer
+    - llm_needed
+    - schism
+    - advocate_quote_grounded
+    - skeptic_counter_grounded
+    - selected_tenets
+    - selected_tenet_count
+    - matched_tenet_total
+    - sparse_tenet_law_satisfied
+    - reason
+  additionalProperties: false
+  properties:
+    schema_version: {type: string, enum: ["concent-adjudicate/1"]}
+    decision: {type: string, enum: [ACCEPT, REJECT, INQUEST]}
+    layer:
+      type: string
+      enum:
+        - L1_exec_fail
+        - L2_static_invariant
+        - L3_vouch_accept
+        - L3_crux_reject
+        - L3_schism_inquest
+    llm_needed: {type: boolean}
+    schism: {type: boolean}
+    advocate_quote_grounded: {type: boolean}
+    skeptic_counter_grounded: {type: boolean}
+    selected_tenets:
+      type: array
+      maxItems: 1
+      items:
+        type: object
+        required: [id, keyword, rule]
+        additionalProperties: false
+        properties:
+          id: {type: string}
+          keyword: {type: string}
+          rule: {type: string}
+    selected_tenet_count: {type: integer, minimum: 0, maximum: 1}
+    matched_tenet_total: {type: integer, minimum: 0}
+    sparse_tenet_law_satisfied: {type: boolean}
+    reason: {type: string}
+
+return:
+  schema_version: "concent-adjudicate/1"
+  decision: "${steps.decision.output}"
+  layer: "${steps.layer.output}"
+  llm_needed: "${steps.llm_needed.output}"
+  schism: "${steps.schism.output}"
+  advocate_quote_grounded: "${steps.advocate_quote_grounded.output}"
+  skeptic_counter_grounded: "${steps.skeptic_counter_grounded.output}"
+  selected_tenets: "${steps.selected_tenets.output}"
+  selected_tenet_count: "${steps.selected_tenet_count.output}"
+  matched_tenet_total: "${steps.matched_tenet_total.output}"
+  sparse_tenet_law_satisfied: "${steps.sparse_tenet_law_satisfied.output}"
+  reason: "${steps.reason.output}"
