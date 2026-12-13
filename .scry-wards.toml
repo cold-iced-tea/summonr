@@ -1,0 +1,27 @@
+# Declarative Ward DAG purity and facade hygiene policy for Summonr.
+# Schema aligned with `scry dom check-diff --working-tree --wards .scry-wards.toml`
+# (`version = 1`, strict on unknown keys) and verified offline by
+# `scripts/check_crate_boundaries.py`.
+
+version = 1
+
+[[ward]]
+crate = "crates/summonr-authority"
+allowed_deps = ["crates/summonr-proto", "crates/summonr-ritual"]
+reason = "authority ward may depend only on proto and ritual"
+
+[[forbidden_pattern]]
+scope = "crates/summonr-core"
+extensions = ["rs"]
+contains_all = ["pub use summonr_", "::*"]
+reason = "crates/summonr-core must not glob-reexport sibling summonr_* crates"
+
+[[forbidden_pattern]]
+scope = "crates/summonr-core/src/lib.rs"
+contains = "pub use summonr_"
+reason = "crates/summonr-core/src/lib.rs must not `pub use summonr_*` (use `pub(crate) use`)"
+
+[[forbidden_pattern]]
+scope = "src/main.rs"
+contains = "use summonr_core::*"
+reason = "src/main.rs must not glob-import summonr_core"
