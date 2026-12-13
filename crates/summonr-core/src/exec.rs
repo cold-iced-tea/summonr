@@ -614,13 +614,6 @@ impl Scope {
     /// with the constant, length-independent sentinel `"<REDACTED>"`.
     pub(crate) fn redact_value(&self, raw: &Value, rendered: &Value) -> (Value, bool) {
         match (raw, rendered) {
-            (Value::String(_), _) => {
-                if self.value_taint(raw).is_secret() {
-                    (Value::String(REDACTED_SENTINEL.into()), true)
-                } else {
-                    (rendered.clone(), false)
-                }
-            }
             (Value::Object(raw_map), Value::Object(ren_map)) => {
                 let mut out = Map::new();
                 let mut changed = false;

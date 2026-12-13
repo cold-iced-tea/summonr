@@ -386,6 +386,7 @@ fn open_abs_no_symlinks(path: &str, flags: libc::c_int) -> Result<File, Fail> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+#[allow(clippy::unnecessary_cast)]
 fn identity_from_stat(st: &libc::stat) -> FileIdentity {
     FileIdentity {
         dev: st.st_dev as u64,
@@ -480,7 +481,7 @@ fn lock_dir_exclusive(parent: &File, deadline: Option<Instant>, leaf: &str) -> R
         }
         let err = std::io::Error::last_os_error();
         match err.raw_os_error() {
-            Some(libc::EINTR) => continue,
+            Some(libc::EINTR) => {}
             Some(libc::EWOULDBLOCK) => {
                 let now = Instant::now();
                 if now >= limit {
