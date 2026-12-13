@@ -1246,7 +1246,12 @@ impl Run {
                 // Fail closed on revive: checkpoints carry no provenance, so
                 // when this ritual could consult a model at all, every
                 // restored step is treated as model-dependent.
-                if !scope.frames[0].steps.is_empty() && may_consult_model(&steps) {
+                // Cleanup steps are checkpointed and restored like any
+                // other, so what they could do counts as well.
+                let cleanup = plan::compile(&self.def.finally).unwrap_or_default();
+                if !scope.frames[0].steps.is_empty()
+                    && (may_consult_model(&steps) || may_consult_model(&cleanup))
+                {
                     let restored: Vec<String> = scope.frames[0].steps.keys().cloned().collect();
                     scope.frames[0].model_tainted_steps.extend(restored);
                     // So a resumed loop and later regions see that model
@@ -1256,7 +1261,7 @@ impl Run {
                 // Likewise for the abstain mark: a checkpoint does not say
                 // what depended on an abstention, so when this ritual could
                 // abstain at all, every restored step does.
-                if !scope.frames[0].steps.is_empty() && may_abstain(&steps) {
+                if !scope.frames[0].steps.is_empty() && (may_abstain(&steps) || may_abstain(&cleanup)) {
                     let restored: Vec<String> = scope.frames[0].steps.keys().cloned().collect();
                     scope.frames[0].abstain_steps.extend(restored);
                     scope.frames[0].abstain_sticky = true;
@@ -1266,11 +1271,8 @@ impl Run {
                 // counts but not what a nested loop or a child ritual
                 // recorded, so when this ritual could have one at any depth,
                 // every restored step is behind it.
-                // Cleanup steps are checkpointed and restored like any other.
-                let cleanup_may_have_one = plan::compile(&self.def.finally)
-                    .is_ok_and(|f| may_have_continue_loop(&f));
                 if !scope.frames[0].steps.is_empty()
-                    && (may_have_continue_loop(&steps) || cleanup_may_have_one)
+                    && (may_have_continue_loop(&steps) || may_have_continue_loop(&cleanup))
                 {
                     let restored: Vec<String> = scope.frames[0].steps.keys().cloned().collect();
                     scope.frames[0].partial_failure_steps.extend(restored);

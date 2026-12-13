@@ -3006,6 +3006,33 @@ fn hold_model_floor_survives_revive() {
     assert_eq!(pending_petitions(&home), 1);
 }
 
+/// Cleanup steps are checkpointed and restored like any other, so a model
+/// step that exists only in `finally` keeps its mark across a revive.
+#[test]
+fn hold_model_floor_survives_revive_of_a_model_step_only_in_cleanup() {
+    let home = Home::new("");
+    let dir = home.root.join("floor-revive-cleanup");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let first = floor_flow_run(&home, "revive-cleanup-write", root, json!({
+        "mana": {"requests": 1, "time": "10s"},
+        "steps": [{"id": "noop", "operation": "data.trim", "arguments": {"text": " x "}}],
+        "finally": [
+            floor_flow_ask(),
+            {"id": "clean", "operation": "data.trim",
+             "arguments": {"text": "${steps.ask.output.category}"}},
+            {"id": "pad", "model": {"prompt": "exhaust"}},
+            floor_flow_write(root, "revived.txt", "${steps.clean.output}"),
+        ]
+    }));
+    assert_ne!(first["outcome"], "returned", "{first}");
+    assert!(!dir.join("revived.txt").exists(), "{first}");
+    let revived = home.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = home.wait_run(revived["summon"].as_str().unwrap());
+    assert!(!dir.join("revived.txt").exists(), "a restored model-derived value in cleanup must still be held: {done}");
+    assert_eq!(pending_petitions(&home), 1, "{done}");
+}
+
 #[test]
 fn hold_model_floor_holds_after_failures_on_model_values_outside_operations() {
     let home = Home::new("");
@@ -3816,6 +3843,30 @@ fn abstain_mark_survives_revive() {
     assert!(!dir.join("revived.txt").exists(), "an abstain-dependent write applied after revive");
     // The loop keeps going past failures, and a checkpoint does not say
     // whether one happened at some depth: the revived run holds for that too.
+    assert_eq!(pending_held_by(&home), vec![json!(["unknown", "partial_failure"])], "{done}");
+}
+
+/// The same for an abstention that happened only in cleanup.
+#[test]
+fn abstain_mark_survives_revive_of_a_loop_only_in_cleanup() {
+    let home = Home::new("");
+    let dir = home.root.join("unknown-revive-cleanup");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let first = abstain_flow_run(&home, "revive-cleanup-marked", root, json!({
+        "mana": {"time": "10s", "requests": 2},
+        "steps": [{"id": "noop", "operation": "data.trim", "arguments": {"text": " x "}}],
+        "finally": [
+            one_abstains_loop(),
+            {"id": "pad", "model": {"prompt": "exhaust"}},
+            {"if": "steps.loop.counts.failed == 0 and steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "revived.txt")]},
+        ]
+    }));
+    assert_ne!(first["outcome"], "returned", "{first}");
+    assert!(!dir.join("revived.txt").exists(), "{first}");
+    let revived = home.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = home.wait_run(revived["summon"].as_str().unwrap());
+    assert!(!dir.join("revived.txt").exists(), "an abstain-dependent write applied after revive: {done}");
     assert_eq!(pending_held_by(&home), vec![json!(["unknown", "partial_failure"])], "{done}");
 }
 
