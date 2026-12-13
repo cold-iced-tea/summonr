@@ -361,6 +361,9 @@ pub struct Scope {
     pub input_partial_failure: HashSet<String>,
     /// Set when a reference resolved to output an abstention withheld.
     pub withheld_read: WithheldRead,
+    /// The owner's `limits.data_bytes`: what one rendering may hold beyond
+    /// the largest single value it refers to.
+    pub data_bytes: usize,
 }
 
 /// The message of a withheld read seen by `Scope::lookup`, for the step
@@ -590,6 +593,10 @@ impl Env for Scope {
                 None => Err(format!("`{}` is not a known reference", shown())),
             },
         }
+    }
+
+    fn render_allowance(&self) -> usize {
+        self.data_bytes
     }
 
     fn withheld(&self, path: &[String]) -> bool {
@@ -1196,6 +1203,7 @@ impl Run {
         // watches this run's cancel signal.
         let _cancel = crate::cancel::enter(self.cancel.clone());
         let mut scope = Scope {
+            data_bytes: self.core.cfg.data_bytes(),
             inputs: self.inputs.clone(),
             frames: vec![Frame {
                 control_tainted: self.control_tainted,
@@ -3898,6 +3906,10 @@ impl Env for AbstainEnv<'_> {
 
     fn withheld(&self, path: &[String]) -> bool {
         path[0] != "output" && self.inner.withheld(path)
+    }
+
+    fn render_allowance(&self) -> usize {
+        self.inner.render_allowance()
     }
 }
 

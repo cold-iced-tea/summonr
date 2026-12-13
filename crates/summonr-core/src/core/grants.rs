@@ -999,6 +999,7 @@ impl Core {
             let Some((_, _, child)) = self.load_ritual(name, step.version)? else { continue };
             let child_inputs = inputs.and_then(|inputs| {
                 let scope = crate::exec::Scope {
+                    data_bytes: self.cfg.data_bytes(),
                     inputs: inputs.clone(),
                     frames: vec![],
                     input_tainted: HashSet::new(),

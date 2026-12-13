@@ -556,6 +556,12 @@ pub trait Env {
     fn withheld(&self, _path: &[String]) -> bool {
         false
     }
+    /// How many bytes one rendering against this environment may hold
+    /// beyond the largest single value it refers to. A run answers with
+    /// the owner's `limits.data_bytes`; offline it is the default.
+    fn render_allowance(&self) -> usize {
+        super::template::TEMPLATE_REPEAT_BYTES
+    }
 }
 
 fn as_bool(v: Value, what: &str) -> Result<bool, String> {
