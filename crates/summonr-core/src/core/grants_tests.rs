@@ -3814,7 +3814,9 @@ fn abstain_mark_survives_revive() {
         .unwrap();
     assert_eq!(done["outcome"], "held", "{done}");
     assert!(!dir.join("revived.txt").exists(), "an abstain-dependent write applied after revive");
-    assert_eq!(pending_held_by(&home), vec![json!(["unknown"])], "{done}");
+    // The loop keeps going past failures, and a checkpoint does not say
+    // whether one happened at some depth: the revived run holds for that too.
+    assert_eq!(pending_held_by(&home), vec![json!(["unknown", "partial_failure"])], "{done}");
 }
 
 #[test]
@@ -4401,6 +4403,152 @@ fn a_fallback_reached_through_a_partial_failure_holds_its_write() {
         assert_eq!(held.len(), seen, "{name}: {held:?}");
         assert!(held.iter().all(|h| h == &json!(["partial_failure"])), "{name}: {held:?}");
     }
+}
+
+/// A ritual with a continue-loop over `inputs.rows` (an item without `/a`
+/// fails), then `rest`, under a write grant whose floor is `never`.
+fn partial_failure_ritual(home: &Home, name: &str, root: &str, rest: Value, extra: Value) {
+    let mut steps = vec![json!({"id": "scan", "each": "r in inputs.rows", "on_failure": "continue", "steps": [
+        {"id": "a", "operation": "data.get", "arguments": {"value": "${r}", "path": "/a"}}
+    ]})];
+    steps.extend(rest.as_array().unwrap().iter().cloned());
+    let mut def = json!({
+        "ritual": name,
+        "inputs": {"rows": {"type": "list"}, "out": {"type": "string"}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "steps": steps,
+        "return": {"failed": "${steps.scan.counts.failed}"}
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        def[k] = v.clone();
+    }
+    home.inscribe_def(def, false);
+    home.call("grant", json!({
+        "ritual": name,
+        "scopes": [{"reagent": "file", "select": ["write_text"]}],
+        "on": {"root": root},
+        "hold": "never",
+    })).unwrap();
+}
+
+fn literal_write(root: &str) -> Value {
+    json!({"id": "write", "operation": "file.write_text",
+           "arguments": {"root": root, "path": "${inputs.out}", "text": "literal"}})
+}
+
+/// Once control in a frame has depended on a partial failure, what follows
+/// in that frame does too: a write after it is held, as after a condition
+/// that read an abstention.
+#[test]
+fn what_follows_a_condition_on_a_partial_failure_is_held() {
+    let home = Home::new("");
+    let dir = home.root.join("pf-sticky");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let boom = |fallback: Value| json!({"id": "boom", "operation": "data.get",
+        "arguments": {"value": {"x": 1}, "path": "/missing"}, "fallback": [fallback]});
+    let mut held_so_far = 0;
+    for (name, rest) in [
+        // An assertion that passes only because an item failed, then an
+        // unrelated failure whose fallback writes.
+        ("pf-assert-fallback", json!([
+            {"assert": "steps.scan.counts.invalid > 0 or inputs.floor == 0", "message": "too few failures"},
+            boom(literal_write(root)),
+        ])),
+        // The same through an `if`, and a plain write after it.
+        ("pf-if-write", json!([
+            {"if": "steps.scan.counts.invalid >= inputs.floor",
+             "then": [{"id": "note", "operation": "data.trim", "arguments": {"text": " x "}}]},
+            literal_write(root),
+        ])),
+    ] {
+        partial_failure_ritual(&home, name, root, rest, json!({
+            "inputs": {"rows": {"type": "list"}, "out": {"type": "string"}, "floor": {"type": "integer"}},
+        }));
+        // No item failed: nothing read a partial failure, the write runs.
+        let clean = format!("{name}-clean.txt");
+        let run = home.run(json!({"target": name, "args": {"rows": [{"a": 1}], "out": clean, "floor": 0}}));
+        assert_eq!(run["outcome"], "returned", "{name}: {run}");
+        assert_eq!(std::fs::read_to_string(dir.join(&clean)).unwrap(), "literal");
+        // An item failed and the condition read it: the write is held.
+        let partial = format!("{name}-partial.txt");
+        let run = home.run(json!({"target": name, "args": {"rows": [{"a": 1}, {"b": 2}], "out": partial, "floor": 1}}));
+        assert_eq!(run["outcome"], "held", "{name}: {run}");
+        assert!(!dir.join(&partial).exists(), "{name}: the write ran unheld");
+        held_so_far += 1;
+        let held = pending_held_by(&home);
+        assert_eq!(held.len(), held_so_far, "{name}: {held:?}");
+        assert!(held.iter().all(|h| h == &json!(["partial_failure"])), "{name}: {held:?}");
+    }
+}
+
+/// Cleanup that runs because the body failed on a partial failure is behind
+/// that partial failure.
+#[test]
+fn cleanup_after_a_body_that_failed_on_a_partial_failure_holds_its_write() {
+    let home = Home::new("");
+    let dir = home.root.join("pf-finally");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    partial_failure_ritual(&home, "pf-finally", root, json!([
+        {"id": "use", "operation": "data.get", "arguments": {"value": "${steps.scan.values}", "path": "/7"}},
+    ]), json!({"finally": [literal_write(root)]}));
+
+    // The body fails either way. With no failed item, cleanup writes.
+    let run = home.run(json!({"target": "pf-finally", "args": {"rows": [{"a": 1}], "out": "clean.txt"}}));
+    assert_eq!(run["outcome"], "invalid", "{run}");
+    assert_eq!(std::fs::read_to_string(dir.join("clean.txt")).unwrap(), "literal");
+
+    let run = home.run(json!({"target": "pf-finally", "args": {"rows": [{"a": 1}, {"b": 2}], "out": "partial.txt"}}));
+    assert!(!dir.join("partial.txt").exists(), "cleanup wrote unheld: {run}");
+    assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{run}");
+}
+
+/// A checkpoint says nothing of what a restored step depended on. A revived
+/// ritual that could have had a partial failure anywhere, a nested loop
+/// included, treats every restored step as behind one.
+#[test]
+fn revive_restores_partial_failures_from_nested_loops() {
+    let home = Home::new("");
+    let dir = home.root.join("pf-revive");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(json!({
+        "ritual": "pf-revive",
+        "model": "mock/keyword",
+        "inputs": {"groups": {"type": "list"}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "mana": {"requests": 1, "time": "10s"},
+        "steps": [
+            {"id": "outer", "each": "g in inputs.groups", "steps": [
+                {"id": "inner", "each": "r in g", "on_failure": "continue", "steps": [
+                    {"id": "a", "operation": "data.get", "arguments": {"value": "${r}", "path": "/a"}}
+                ]},
+                {"id": "n", "operation": "data.value", "arguments": {"value": "${steps.inner.counts.failed}"}},
+            ]},
+            {"id": "ask", "model": {"prompt": "one"}},
+            {"id": "pad", "model": {"prompt": "exhaust"}},
+            {"id": "use", "operation": "data.get",
+             "arguments": {"value": "${steps.outer.values}", "path": "/9"},
+             "fallback": [{"id": "write", "operation": "file.write_text",
+                           "arguments": {"root": root, "path": "revived.txt", "text": "literal"}}]},
+        ],
+    }), false);
+    home.call("grant", json!({
+        "ritual": "pf-revive",
+        "scopes": [{"reagent": "file", "select": ["write_text"]}],
+        "on": {"root": root},
+        "hold": "never",
+    })).unwrap();
+    let first = home.run(json!({"target": "pf-revive", "args": {"groups": [[{"a": 1}, {"b": 2}]]}}));
+    assert_eq!(first["outcome"], "exhausted", "{first}");
+    let revived = home.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = home
+        .call("wait", json!({"summon": revived["summon"], "timeout_ms": 20000}))
+        .unwrap();
+    assert!(!dir.join("revived.txt").exists(), "the fallback wrote unheld after revive: {done}");
+    assert_eq!(done["outcome"], "held", "{done}");
+    assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{done}");
 }
 
 #[test]
