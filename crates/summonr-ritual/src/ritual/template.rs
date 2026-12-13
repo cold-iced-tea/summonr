@@ -111,9 +111,10 @@ pub const TEMPLATE_REPEAT_BYTES: usize = 1 << 20;
 /// Several renderings whose results are kept together (the fields of one
 /// set of arguments) share one budget through `render_value_sharing`.
 pub struct RenderBudget {
-    seen: std::collections::HashSet<Vec<String>>,
-    ceiling: usize,
-    spent: usize,
+    /// For each root: its whole size, and the bytes copied from under it.
+    roots: std::collections::HashMap<Vec<String>, (usize, usize)>,
+    /// Bytes copied beyond each root's own size, over all roots.
+    excess: usize,
 }
 
 impl Default for RenderBudget {
@@ -124,7 +125,7 @@ impl Default for RenderBudget {
 
 impl RenderBudget {
     pub fn new() -> Self {
-        Self { seen: Default::default(), ceiling: TEMPLATE_REPEAT_BYTES, spent: 0 }
+        Self { roots: Default::default(), excess: 0 }
     }
 
     /// The value a reference is part of: an input, a step's record, or a
@@ -140,9 +141,11 @@ impl RenderBudget {
 
     fn charge(&mut self, r: &[String], bytes: usize, env: &dyn Env) -> Result<(), String> {
         let root = Self::root(r);
-        if self.seen.insert(root.to_vec()) {
-            // Everything under one root may be copied in once: parts of it
-            // that do not overlap never add up to more than the whole.
+        // Everything under one root may be copied in once: parts of it
+        // that do not overlap never add up to more than the whole. Each
+        // root answers for itself: what was not copied from one root is
+        // no allowance for copying another twice.
+        let (whole, spent) = self.roots.entry(root.to_vec()).or_insert_with(|| {
             // A root the ritual may not read whole (an abstained step, whose
             // status alone is readable) is not read to be measured either.
             let whole = if root.len() == r.len() || env.withheld(root) {
@@ -150,10 +153,12 @@ impl RenderBudget {
             } else {
                 env.lookup(root).map(|v| value_bytes(&v)).unwrap_or(0).max(bytes)
             };
-            self.ceiling = self.ceiling.saturating_add(whole);
-        }
-        self.spent = self.spent.saturating_add(bytes);
-        if self.spent > self.ceiling {
+            (whole, 0)
+        });
+        let before = spent.saturating_sub(*whole);
+        *spent = spent.saturating_add(bytes);
+        self.excess = self.excess.saturating_add(spent.saturating_sub(*whole) - before);
+        if self.excess > TEMPLATE_REPEAT_BYTES {
             return Err(format!(
                 "repeating `${{{}}}` makes this template pass {TEMPLATE_REPEAT_BYTES} bytes of repeated values; refer to a large value once",
                 r.join(".")
@@ -274,6 +279,17 @@ mod budget_tests {
         let twice = json!("${stages.prev.output.text}${stages.prev.output.text}");
         assert!(render_value(&twice, &env).is_err());
         assert!(render_value(&json!("${stages.prev.output.text}${stages.big.output.text}"), &env).is_ok());
+    }
+
+    /// A small part of one value pays nothing toward repeating another.
+    #[test]
+    fn an_unused_remainder_of_one_root_does_not_pay_for_another() {
+        let env = Tree(json!({"stages": {
+            "a": {"output": {"tag": "", "text": "x".repeat(4 * TEMPLATE_REPEAT_BYTES)}},
+            "b": {"output": {"tag": "", "text": "x".repeat(4 * TEMPLATE_REPEAT_BYTES)}},
+            "c": {"output": {"text": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}}));
+        let grown = json!("${stages.a.output.tag}${stages.b.output.tag}${stages.c.output.text}${stages.c.output.text}");
+        assert!(render_value(&grown, &env).is_err());
     }
 
     /// A root that may not be read whole is not read to be measured.
