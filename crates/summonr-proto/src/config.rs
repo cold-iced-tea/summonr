@@ -278,6 +278,9 @@ pub struct PetitionsConfig {
     /// When true, the principal who started a summon cannot permit its held petitions.
     #[serde(default)]
     pub independent_reviewer: bool,
+    /// Ritual -> trusted claim ID -> True Name. Checked again on local held writes.
+    #[serde(default)]
+    pub leyline_claims: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// Whether a spending pool funds routine production runs or R&D experiments.

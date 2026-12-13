@@ -796,6 +796,40 @@ impl Core {
                     current: None, message: "the operation no longer has its recorded binding".into(),
                 });
             }
+            // The owner selects the required claims. Neither the petition arguments nor
+            // a model's previous verification result can waive this live check.
+            if let Some(required) = self.cfg.petitions.leyline_claims.get(&step_ritual) {
+                let stale = || Fail::Stale {
+                    current: None,
+                    message: "Leyline claims are stale, suspended or unverifiable".into(),
+                };
+                const CHECK: &str = "leyline_claim_check";
+                if required.is_empty()
+                    || self.cfg.mcp_reagents.get("leyline")
+                        .and_then(|m| m.tools.get(CHECK)).is_none_or(|t| t.effect != "read")
+                {
+                    return Err(stale());
+                }
+                // authorize_op_grants already narrowed the intersected grants to
+                // operations allowed for both the principal and any delegator.
+                let claims: Vec<_> = required.iter().map(|(id, symbol)| {
+                    json!({"claim_id":id,"symbol_id":symbol})
+                }).collect();
+                let request = json!({"action":"verify","claims":claims,"task_id":pet.summon});
+                let check_auth = reagent::Authority { expected_digest: None, ..auth };
+                let trace = reagent::call(root, "leyline", CHECK, &request, &check_auth)
+                    .map_err(|_| stale())?;
+                let nodes = trace["nodes"].as_array().ok_or_else(stale)?;
+                if trace["format"] != "scry-trace/1" || trace["status"] != "ok"
+                    || nodes.len() != required.len()
+                    || !nodes.iter().zip(required).all(|(node, (id, symbol))| {
+                        node["id"] == *id && node["label"] == *symbol
+                            && matches!(node["status"].as_str(), Some("TRUE" | "FALSE"))
+                    })
+                {
+                    return Err(stale());
+                }
+            }
             // Check recorded premises just before dispatch. An external writer
             // can still race the gap between this observation and the effect.
             for (ev_path, pin) in &pet.evidence_digests {
