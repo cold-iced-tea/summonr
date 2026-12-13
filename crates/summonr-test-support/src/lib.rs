@@ -11,16 +11,67 @@ use std::path::{Path, PathBuf};
 #[must_use = "the directory is deleted when its guard drops"]
 pub struct TempDir(PathBuf);
 
+/// Where each live `TempDir` is noted, beside the directories and not in
+/// them (a test may count on its directory being empty). A note outlives
+/// its directory's guard only when the run was killed.
+const NOTES: &str = ".summonr-test-tempdirs";
+
+/// A directory noted this long ago was left by a run that was killed: its
+/// guard never dropped. No test runs for an hour.
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 impl TempDir {
     pub fn new(prefix: &str) -> Self {
-        let path = std::env::temp_dir().join(summonr_proto::util::new_id(prefix));
+        let root = std::env::temp_dir();
+        // Once per test process, before it adds its own.
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| sweep_stale(&root, STALE_AFTER));
+        let name = summonr_proto::util::new_id(prefix);
+        let path = root.join(&name);
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
             .unwrap_or_else(|error| {
                 panic!("create temporary directory {}: {error}", path.display())
             });
+        // Best effort: without its note the directory is only never swept.
+        let notes = root.join(NOTES);
+        let _ = fs::DirBuilder::new().mode(0o700).create(&notes);
+        let _ = fs::write(notes.join(&name), b"");
         Self(path)
+    }
+}
+
+/// Removes the directories under `root` that an earlier `TempDir` made and
+/// never removed: those with a note older than `stale_after`. Anything
+/// without a note is left alone, and so is anything that cannot be removed.
+fn sweep_stale(root: &Path, stale_after: std::time::Duration) {
+    let notes = root.join(NOTES);
+    // Only a real directory of notes is believed, not a link to one.
+    if !fs::symlink_metadata(&notes).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&notes) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .and_then(|m| m.modified().ok())
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age >= stale_after);
+        if !stale {
+            continue;
+        }
+        let left = root.join(entry.file_name());
+        if fs::symlink_metadata(&left).is_ok_and(|m| m.is_dir()) {
+            let _ = fs::remove_dir_all(&left);
+        }
+        if !left.exists() {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -40,6 +91,9 @@ impl AsRef<Path> for TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        if let (Some(root), Some(name)) = (self.0.parent(), self.0.file_name()) {
+            let _ = fs::remove_file(root.join(NOTES).join(name));
+        }
         if let Err(error) = fs::remove_dir_all(&self.0) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 eprintln!("remove temporary directory {}: {error}", self.display());
@@ -165,3 +219,46 @@ pub const JPEG_1X1: &[u8] = &[
 
 /// Like cargo: a long build log on stderr, then the failure on stdout.
 pub const LOUD_FAILURE: &str = "i=0\nwhile [ $i -lt 40 ]; do echo \"   Compiling crate-$i v1.0.0 (a long line of build noise that pads the log out)\" >&2; i=$((i+1)); done\necho 'test widget::spins ... FAILED'\nexit 101\n";
+
+#[cfg(test)]
+mod tempdir_tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_noted_directory_is_swept_and_nothing_else() {
+        let root = TempDir::new("summonr-sweep-root");
+        fs::create_dir(root.join(NOTES)).unwrap();
+        let noted = |name: &str, age_secs: u64| {
+            let dir = root.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("state.db"), b"left behind").unwrap();
+            let note = fs::File::create(root.join(NOTES).join(name)).unwrap();
+            note.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs))
+                .unwrap();
+            dir
+        };
+        let stale = noted("summonr-safe-killed", 2 * 60 * 60);
+        let fresh = noted("summonr-safe-running", 60);
+        let unnoted = root.join("summonr-drill-someone-elses");
+        fs::create_dir(&unnoted).unwrap();
+
+        sweep_stale(&root, STALE_AFTER);
+
+        assert!(!stale.exists(), "a killed run's directory was left");
+        assert!(!root.join(NOTES).join("summonr-safe-killed").exists(), "its note was left");
+        assert!(fresh.exists(), "a running test's directory was removed");
+        assert!(unnoted.exists(), "a directory TempDir did not make was removed");
+    }
+
+    #[test]
+    fn a_new_directory_is_empty_noted_and_forgotten_on_drop() {
+        let dir = TempDir::new("summonr-noted");
+        let path = dir.to_path_buf();
+        let note = std::env::temp_dir().join(NOTES).join(path.file_name().unwrap());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        assert!(note.is_file());
+        drop(dir);
+        assert!(!path.exists());
+        assert!(!note.exists());
+    }
+}
