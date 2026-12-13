@@ -1,0 +1,51 @@
+ritual: repo-clean-guard
+description: Multi-repo clean-worktree and current-branch upstream tracking guard using git.repos discovery. Strictly read-only, 0 mana.
+reagents:
+  git: {select: [repos, info, status, ahead_behind]}
+  data: {select: [get, switch]}
+requires:
+  - {reagent: git, action: repos}
+  - {reagent: git, action: info}
+  - {reagent: git, action: status}
+  - {reagent: git, action: ahead_behind}
+mana: {requests: 0, tool_calls: 200, items: 50, time: 2m}
+steps:
+  - id: names
+    operation: git.repos
+    arguments: {}
+  - id: checks
+    each: name in steps.names.output
+    on_failure: continue
+    steps:
+      - id: info
+        operation: git.info
+        arguments: {repo: "${name}"}
+      - id: state
+        operation: git.status
+        arguments: {repo: "${name}"}
+      - id: active_branch
+        operation: data.switch
+        arguments:
+          cases:
+            - when: "steps.state.output.branch != null"
+              then: "${steps.state.output.branch}"
+          else: "${steps.info.output.trunk}"
+      - id: upstream
+        operation: git.ahead_behind
+        arguments: {repo: "${name}", from: "${steps.active_branch.output}", to: "${steps.info.output.remote}/${steps.active_branch.output}"}
+        fallback:
+          - id: upstream_trunk
+            operation: git.ahead_behind
+            arguments: {repo: "${name}", from: "${steps.active_branch.output}", to: "${steps.info.output.remote}/${steps.info.output.trunk}"}
+      - id: summary
+        operation: data.get
+        arguments:
+          value:
+            repo: "${name}"
+            branch: "${steps.active_branch.output}"
+            clean: "${steps.state.output.clean}"
+            ahead: "${steps.upstream.output.ahead}"
+            behind: "${steps.upstream.output.behind}"
+          path: ""
+return:
+  repos: "${steps.checks.output}"

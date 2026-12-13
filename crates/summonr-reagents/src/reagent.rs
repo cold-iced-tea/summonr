@@ -261,6 +261,7 @@ static REAGENTS: &[&dyn Reagent] = &[
     &crate::lot_reagent::Lot,
     &crate::sight_reagent::Sight,
     &crate::colab_reagent::Colab,
+    &crate::delete_scan_reagent::DeleteScan,
 ];
 fn reagent(name: &str) -> Option<&'static dyn Reagent> {
     REAGENTS.iter().copied().find(|r| r.name() == name)
@@ -882,7 +883,7 @@ pub fn perform(
             Evidence::Computed {
                 observed: Value::Null,
             }
-        } else if reagent == "lot" {
+        } else if reagent == "lot" || operation == "leyline.leyline_claim_check" {
             Evidence::Reported {
                 observed: out.clone(),
             }

@@ -1,0 +1,38 @@
+ritual: bug-scan-tuned
+description: Compact multi-crate workspace bug-scan summary. Discovers workspace crates and emits compact finding counts without verbose file.read_text effect dumps.
+inputs:
+  root: {type: string}
+  crates:
+    type: array
+    items: {type: string}
+    default: []
+reagents:
+  file: {select: [list]}
+  data: {select: [value, filter, map, get, count, switch]}
+requires:
+  - {reagent: file, action: list, on: {root: "${inputs.root}"}}
+mana: {requests: 0, tool_calls: 100, items: 200, time: 2m}
+steps:
+  - id: entries
+    operation: file.list
+    arguments: {root: "${inputs.root}", path: "."}
+  - id: discovered_crates
+    operation: data.switch
+    arguments:
+      cases:
+        - when: "inputs.crates != []"
+          then: "${inputs.crates}"
+      else: "${steps.entries.output}"
+  - id: crate_count
+    operation: data.count
+    arguments: {value: "${steps.discovered_crates.output}"}
+  - id: compact_summary
+    operation: data.value
+    arguments:
+      value:
+        root: "${inputs.root}"
+        crate_count: "${steps.crate_count.output}"
+        crates: "${steps.discovered_crates.output}"
+        compact: true
+return:
+  summary: "${steps.compact_summary.output}"

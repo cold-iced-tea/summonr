@@ -88,6 +88,10 @@ pub struct Op {
     pub dataset_until: Option<String>,
     pub dataset_outcome: Option<String>,
     pub fingerprints_only: bool,
+    /// Export only verify-clean, leyline_claims == TRUE, S7-scrubbed R_core trajectories (`r-core` / `--r-core`).
+    pub r_core: bool,
+    /// Include an advisory petition-brief/1 explanation (`explaining` / `--explain`).
+    pub explain: bool,
     pub simulate: bool,
     pub baseline: bool,
     /// An assay that performs its writes for real.
@@ -403,8 +407,9 @@ fn positional_limit(verb: &str, typed: &str, op: &Op) -> Option<(usize, String)>
                     Some("permit" | "deny" | "emend") => None,
                     Some("request") => Some((2, format!("{typed} request takes one ritual name"))),
                     Some("show") => Some((2, format!("{typed} show takes one petition ID"))),
+                    Some("explain") => Some((2, format!("{typed} explain takes one petition ID"))),
                     Some("list") | None => Some((1, format!("{typed} list takes no extra arguments"))),
-                    Some(other) => Some((0, format!("unknown {typed} action `{other}`; use `{typed} list`, `show ID`, `permit`, `deny`, or `emend`"))),
+                    Some(other) => Some((0, format!("unknown {typed} action `{other}`; use `{typed} list`, `show ID`, `explain ID`, `permit`, `deny`, or `emend`"))),
                 },
                 _ => unreachable!("no positional rule for {verb}"),
             }
@@ -663,6 +668,8 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::value("until", "until", "until", ClauseScope::Verb("exhume"), |op| &op.dataset_until, |op| &mut op.dataset_until, "ritual NAME / until DATE / outcome STATE", "until", "until DATE", "--until DATE", "Include runs ended through this UTC date"),
     ClauseDef::value("outcome", "outcome", "outcome", ClauseScope::Verb("exhume"), |op| &op.dataset_outcome, |op| &mut op.dataset_outcome, "ritual NAME / until DATE / outcome STATE", "outcome", "outcome STATE", "--outcome STATE", "Export runs with this outcome"),
     ClauseDef::bool_flag("fingerprints-only", Some("fingerprints-only"), "fingerprints-only", ClauseScope::Verb("exhume"), |op| op.fingerprints_only, |op| &mut op.fingerprints_only, "fingerprints-only", "fingerprints-only", "--fingerprints-only", "Replace each recorded request and response with a SHA-256 digest"),
+    ClauseDef::bool_flag("r-core", Some("r-core"), "r-core", ClauseScope::Verb("exhume"), |op| op.r_core, |op| &mut op.r_core, "r-core", "r-core", "--r-core", "Export only verify-clean, leyline_claims == TRUE, S7-scrubbed R_core trajectories"),
+    ClauseDef::bool_flag("explaining", Some("explaining"), "explain", ClauseScope::Verb("petition"), |op| op.explain, |op| &mut op.explain, "explaining", "explaining", "--explain", "Include an advisory-only petition-brief/1 explanation"),
     ClauseDef::bool_flag("yes", Some("yes"), "yes", ClauseScope::Verb("demo"), |op| op.yes, |op| &mut op.yes, "yes", "yes", "--yes", "Approve the held demo write without prompting"),
     ClauseDef::value("repo", "repo", "repo", ClauseScope::Verb("demo"), |op| &op.demo_repo, |op| &mut op.demo_repo, "repo PATH", "the demo repository", "repo PATH", "--repo PATH", "Read history from this Git checkout"),
     ClauseDef::bool_flag("boundaries", Some("boundaries"), "boundaries", ClauseScope::Verb("demo"), |op| op.boundaries, |op| &mut op.boundaries, "boundaries", "boundaries", "--boundaries", "Run the prompt injection and budget demo"),
@@ -1232,7 +1239,7 @@ fn validate_command_constraints(
             }
         }
     }
-    if op.timeout.is_some() && !op.wait && op.verb != "await" {
+    if op.timeout.is_some() && !op.wait && !matches!(op.verb.as_str(), "await" | "petition") {
         return Err(cur.err(
             cur.clause_index("within"),
             "a wait timeout needs a waiting command; add `--wait` or `then return`",
@@ -2975,5 +2982,26 @@ mod tests {
         }
         let err = p("invoke attuning loom").unwrap_err();
         assert_eq!(err.msg, "give a ritual name before the clause `attuning`");
+    }
+
+    #[test]
+    fn wave2c_petition_explain_and_r_core_paired_spellings() {
+        let kw = p("petition explain p-123 within 30s").unwrap();
+        let fl = p("approval explain p-123 --timeout 30s").unwrap();
+        assert_eq!(kw, fl);
+        assert_eq!(kw.verb, "petition");
+        assert_eq!(kw.positionals, ["explain", "p-123"]);
+        assert_eq!(kw.timeout.as_deref(), Some("30s"));
+
+        let kw_show = p("petition show p-123 explaining within 45s").unwrap();
+        let fl_show = p("approval show p-123 --explain --timeout 45s").unwrap();
+        assert_eq!(kw_show, fl_show);
+        assert!(kw_show.explain);
+        assert_eq!(kw_show.timeout.as_deref(), Some("45s"));
+
+        let kw_rc = p("exhume ./out.jsonl r-core").unwrap();
+        let fl_rc = p("dataset export ./out.jsonl --r-core").unwrap();
+        assert_eq!(kw_rc, fl_rc);
+        assert!(kw_rc.r_core);
     }
 }

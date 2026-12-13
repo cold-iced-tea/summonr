@@ -1,5 +1,6 @@
 pub mod cmd_reagent;
 pub mod colab_reagent;
+pub mod delete_scan_reagent;
 pub mod file_reagent;
 pub mod gh_reagent;
 pub mod git_reagent;

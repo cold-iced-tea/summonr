@@ -136,6 +136,27 @@ pub fn tools() -> Value {
             &[],
         ),
         tool(
+            "explain_held_action",
+            "Return an advisory-only, S7-redacted petition-brief/1 explanation (deterministic Layer 0 fact sheet + optional local two-family pro/con brief) for a held action. Strictly read-only with zero permit/deny authority.",
+            json!({
+                "petition_id": {"type": "string", "description": "Held petition ID from list_held_actions"},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300, "description": "Optional timeout for local Ollama advisory panel (fails open to Layer 0)"}
+            }),
+            &["petition_id"],
+        ),
+        tool(
+            "verify_retrieval_shadow",
+            "Self-auditing retrieval shadow check against Leyline symbol status. Emits strictly symbolic Marain v0.3 errors (zero natural-language hints).",
+            json!({
+                "symbol_id": {"type": "string"},
+                "expected_status": {"type": "string"},
+                "observed_status": {"type": "string"},
+                "expected_hash": {"type": "string"},
+                "observed_hash": {"type": "string"}
+            }),
+            &["symbol_id", "observed_status"],
+        ),
+        tool(
             "list_fences",
             "List external-effect fences (applied, dispatched, or failed write guards) for a run or across recent runs. Read-only: only the user can reconcile them.",
             json!({"run_id": {"type": "string", "description": "Optional run_id filter"}}),
@@ -793,6 +814,22 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 })).collect::<Vec<_>>(),
                 "note": "Only the user can approve or deny these: summonr petition permit ID, or summonr petition deny ID. A petition with requires_unbound needs permit ID --unbound.",
             }))
+        }
+        "explain_held_action" => {
+            let mut params = json!({"id": text("petition_id")});
+            if let Some(secs) = args.get("timeout_seconds").and_then(Value::as_u64) {
+                params["timeout_ms"] = json!(secs.saturating_mul(1000));
+            }
+            client.call("petition_explain", params)
+        }
+        "verify_retrieval_shadow" => {
+            verify_mcp_retrieval_shadow(
+                &text("symbol_id"),
+                args.get("expected_status").and_then(Value::as_str).unwrap_or("TRUE"),
+                &text("observed_status"),
+                args.get("expected_hash").and_then(Value::as_str),
+                args.get("observed_hash").and_then(Value::as_str),
+            )
         }
         "list_fences" => {
             let list = client.call("fence_list", json!({"summon": args.get("run_id").and_then(Value::as_str)}))?;
@@ -1527,6 +1564,46 @@ fn serve_connection_with_hosts(
             return;
         }
     }
+}
+
+/// Self-auditing retrieval shadow verifier (Roadmap #3, Marain v0.3 #5).
+/// Emits strictly symbolic errors with zero phrase-shaped natural-language hints.
+pub(crate) fn verify_mcp_retrieval_shadow(
+    symbol_id: &str,
+    expected_status: &str,
+    observed_status: &str,
+    expected_hash: Option<&str>,
+    observed_hash: Option<&str>,
+) -> Result<Value, RpcErr> {
+    if symbol_id.trim().is_empty() {
+        return Err(RpcErr::invalid("@err(code=SYMBOL_EMPTY)"));
+    }
+    if observed_status != expected_status {
+        return Err(RpcErr::conflict(format!(
+            "@err(code=SHADOW_STATUS_MISMATCH,sym={symbol_id},expected={expected_status},actual={observed_status})"
+        )));
+    }
+    if let Some(exp) = expected_hash {
+        match observed_hash {
+            Some(obs) if obs == exp => {}
+            Some(obs) => {
+                return Err(RpcErr::conflict(format!(
+                    "@err(code=SHADOW_HASH_MISMATCH,sym={symbol_id},expected={exp},actual={obs})"
+                )));
+            }
+            None => {
+                return Err(RpcErr::conflict(format!(
+                    "@err(code=SHADOW_HASH_MISSING,sym={symbol_id},expected={exp})"
+                )));
+            }
+        }
+    }
+    Ok(json!({
+        "status": "ok",
+        "symbol_id": symbol_id,
+        "verified_status": observed_status,
+        "hash_verified": expected_hash.is_some(),
+    }))
 }
 
 /// Streamable HTTP on `addr`, at a path that includes the secret token

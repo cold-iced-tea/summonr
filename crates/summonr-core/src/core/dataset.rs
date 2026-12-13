@@ -15,6 +15,10 @@ struct Export {
     replace: bool,
     #[serde(default)]
     fingerprints_only: bool,
+    /// Enchantment School `R_core` trajectory export: strictly `verify`-clean,
+    /// `leyline_claims == TRUE`, S7-scrubbed JSONL for local LoRA distillation.
+    #[serde(default)]
+    r_core: bool,
 }
 
 const IO_ERROR: &str = "storage_failed";
@@ -24,6 +28,79 @@ const SCHEMA_VERSION: u32 = 2;
 
 fn io_error(error: impl std::fmt::Display) -> RpcErr {
     RpcErr::new(IO_ERROR, 11, error.to_string())
+}
+
+/// Returns `true` iff the run's sealed `events` ledger contains at least one
+/// applied `leyline.leyline_claim_check` operation whose `scry-trace/1` evidence
+/// is `"ok"` with non-empty `nodes` all having `status == "TRUE"`, and NO
+/// `leyline.leyline_claim_check` event in the run failed or reported non-TRUE.
+/// NEVER trusts unauthenticated ritual `output["leyline_claims"]` JSON.
+pub(crate) fn run_leyline_claims_verified_in_ledger(
+    db: &Connection,
+    run_id: &str,
+) -> Result<bool, RpcErr> {
+    let mut stmt = db
+        .prepare("SELECT data FROM events WHERE summon=?1 AND kind='op' ORDER BY seq")
+        .map_err(storage_error)?;
+    let mut rows = stmt.query([run_id]).map_err(storage_error)?;
+    let mut verified_count = 0usize;
+    while let Some(row) = rows.next().map_err(storage_error)? {
+        let raw: String = row.get(0).map_err(storage_error)?;
+        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if data["operation"].as_str() != Some("leyline.leyline_claim_check") {
+            continue;
+        }
+        if data["state"].as_str() != Some("applied") {
+            return Ok(false);
+        }
+        let trace = &data["evidence"]["observed"];
+        if trace["format"].as_str() != Some("scry-trace/1")
+            || trace["status"].as_str() != Some("ok")
+        {
+            return Ok(false);
+        }
+        let Some(nodes) = trace["nodes"].as_array() else {
+            return Ok(false);
+        };
+        if nodes.is_empty()
+            || !nodes
+                .iter()
+                .all(|n| n.get("status").and_then(Value::as_str) == Some("TRUE"))
+        {
+            return Ok(false);
+        }
+        verified_count += 1;
+    }
+    Ok(verified_count > 0)
+}
+
+/// Returns `true` if the run has any unverified/failed write effect recorded in `events`.
+fn run_has_unverified_write_effect(db: &Connection, run_id: &str) -> Result<bool, RpcErr> {
+    let mut stmt = db
+        .prepare("SELECT kind, data FROM events WHERE summon=?1 AND kind IN ('op', 'check') ORDER BY seq")
+        .map_err(storage_error)?;
+    let mut rows = stmt.query([run_id]).map_err(storage_error)?;
+    while let Some(row) = rows.next().map_err(storage_error)? {
+        let kind: String = row.get(0).map_err(storage_error)?;
+        let raw: String = row.get(1).map_err(storage_error)?;
+        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let state = data.get("state").and_then(Value::as_str);
+        if kind == "check" {
+            if matches!(state, Some("unverified" | "failed")) {
+                return Ok(true);
+            }
+        } else if kind == "op" {
+            let effect = data.get("effect").and_then(Value::as_str).unwrap_or("");
+            if !matches!(effect, "read" | "pure") && matches!(state, Some("unverified" | "failed")) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn date_ms(db: &Connection, date: Option<&str>) -> Result<Option<i64>, RpcErr> {
@@ -76,7 +153,17 @@ impl Core {
                     return Err(RpcErr::invalid("since must be on or before until"));
                 }
                 let mut writer = BufWriter::new(file);
-                let count = write_dataset(&snapshot, &args, since, until, &mut writer)?;
+                let core_pub = self.key.public();
+                let extra_secrets = super::petition_brief::collect_configured_secrets(&self.cfg);
+                let count = write_dataset(
+                    &snapshot,
+                    &args,
+                    since,
+                    until,
+                    &core_pub,
+                    &extra_secrets,
+                    &mut writer,
+                )?;
                 snapshot.commit().map_err(storage_error)?;
                 writer.flush().map_err(io_error)?;
                 Ok(count)
@@ -99,6 +186,8 @@ fn write_dataset(
     args: &Export,
     since: Option<i64>,
     until: Option<i64>,
+    core_pub: &crate::keys::PublicKey,
+    extra_secrets: &[String],
     out: &mut impl Write,
 ) -> Result<usize, RpcErr> {
     let mut runs = db.prepare(
@@ -137,15 +226,80 @@ fn write_dataset(
         };
         let inputs = stored(7)?;
         let output = stored(8)?;
+        if args.r_core {
+            // Enchantment R_core gate:
+            // 1. Outcome must be `returned`, or `held` where every petition was `applied`.
+            if !matches!(outcome.as_deref(), Some("returned" | "held")) {
+                continue;
+            }
+            // 2. Cryptographically verify the run epitaph Ed25519 signature, hash, and body.
+            let epitaph_row: Option<(String, String, String, String)> = db
+                .query_row(
+                    "SELECT link, body, sig, hash FROM epitaphs WHERE run=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(storage_error)?;
+            let Some((ep_link, ep_body, ep_sig, ep_hash)) = epitaph_row else {
+                continue;
+            };
+            let Ok(parsed_link) = crate::epitaph::check_link(&ep_link, &ep_sig, core_pub) else {
+                continue;
+            };
+            if crate::epitaph::hash(&ep_link) != ep_hash {
+                continue;
+            }
+            let Ok(parsed_body) = crate::epitaph::check_body(&parsed_link, &ep_body) else {
+                continue;
+            };
+            if parsed_body["run"].as_str() != Some(id.as_str())
+                || parsed_body["outcome"].as_str() != outcome.as_deref()
+            {
+                continue;
+            }
+            // 3. Exclude any run with denied, stale, unverified, or non-applied petitions,
+            //    or unverified write effects. A `held` run must have at least one applied petition.
+            let has_non_applied_petition: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM petitions WHERE summon=?1 AND status != 'applied')",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(storage_error)?;
+            let has_applied_petition: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM petitions WHERE summon=?1 AND status = 'applied')",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(storage_error)?;
+            if has_non_applied_petition
+                || (outcome.as_deref() == Some("held") && !has_applied_petition)
+                || run_has_unverified_write_effect(db, &id)?
+            {
+                continue;
+            }
+            // 4. Verify Leyline claims from recorded `leyline_claim_check` ledger evidence
+            //    (NEVER trust unauthenticated ritual `output["leyline_claims"]` JSON).
+            if !run_leyline_claims_verified_in_ledger(db, &id)? {
+                continue;
+            }
+        }
         let (steps, drift) = model_steps(db, &id)?;
         let petitions = petitions(db, &id)?;
         let deps = def.as_deref().and_then(linear_dependencies);
         let assay = assay_labels(db, &id, series.as_deref())?;
         let redact = |value: Value| {
-            if args.fingerprints_only {
-                json!({"sha256":canonical_sha256(&value)})
+            let scrubbed = if args.r_core {
+                super::petition_brief::redact_s7_value(&value, extra_secrets).0
             } else {
                 value
+            };
+            if args.fingerprints_only {
+                json!({"sha256":canonical_sha256(&scrubbed)})
+            } else {
+                scrubbed
             }
         };
         // Like the request payload, a run's inputs and value can carry file
@@ -179,7 +333,12 @@ fn write_dataset(
             if !drift.is_empty() || !assay.drift.is_null() {
                 labels.insert("drift".into(), json!({"run":drift,"assay":assay.drift}));
             }
-            labels
+            let val = Value::Object(labels);
+            if args.r_core {
+                super::petition_brief::redact_s7_value(&val, extra_secrets).0
+            } else {
+                val
+            }
         };
         let mut emit = |line: Value| -> Result<(), RpcErr> {
             serde_json::to_writer(&mut *out, &line).map_err(io_error)?;

@@ -2494,6 +2494,18 @@ impl Run {
         // item failures is held for the owner so partial failures never
         // silently overwrite a clean status unheld.
         let partial_failure_hold = is_write && !floor_denied_in_sim && step_partial_failure;
+        // Enforced CPG taint-flow & blast-radius abjuration wards (outside the
+        // model, in Rust). No grant floor (including `never`) can turn these off.
+        let (taint_ward_hold, blast_radius_ward_hold) = if is_write && !floor_denied_in_sim {
+            evaluate_abjuration_wards(
+                &self.core.cfg.petitions.abjuration_wards,
+                op,
+                &args,
+                step_tainted,
+            )
+        } else {
+            (false, false)
+        };
         let mut held_by: Vec<&'static str> = Vec::new();
         if floor_hold {
             held_by.push("floor");
@@ -2504,13 +2516,24 @@ impl Run {
         if partial_failure_hold {
             held_by.push("partial_failure");
         }
+        if taint_ward_hold {
+            held_by.push("taint_ward");
+        }
+        if blast_radius_ward_hold {
+            held_by.push("blast_radius_ward");
+        }
         if step_hold {
             held_by.push("step");
         }
         if caller_hold {
             held_by.push("pact_caller");
         }
-        let callee_hold = step_hold || floor_hold || unknown_hold || partial_failure_hold;
+        let callee_hold = step_hold
+            || floor_hold
+            || unknown_hold
+            || partial_failure_hold
+            || taint_ward_hold
+            || blast_radius_ward_hold;
         let tag = pact
             .filter(|_| callee_hold || caller_hold)
             .map(|(tag, _)| (tag, callee_hold, caller_hold));
@@ -2672,7 +2695,9 @@ impl Run {
         // Neither is the ritual's choice, so neither needs `unbound: true`.
         let floor_held = held_by.contains(&"floor")
             || held_by.contains(&"unknown")
-            || held_by.contains(&"partial_failure");
+            || held_by.contains(&"partial_failure")
+            || held_by.contains(&"taint_ward")
+            || held_by.contains(&"blast_radius_ward");
         if unbound && !s.unbound && !floor_held {
             return Err(Fail::Invalid(format!(
                 "step {sid} hold: `{op}` has no target binding. Explicitly set `unbound: true` to allow an unbound petition."
@@ -2738,6 +2763,135 @@ impl Run {
             });
         Ok(json!({"held": true, "petition": pid}))
     }
+}
+
+fn collect_abjuration_targets(
+    val: &Value,
+    depth: usize,
+    paths: &mut Vec<String>,
+    blast_targets: &mut std::collections::BTreeSet<String>,
+) {
+    if depth == 0 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "path" | "file" | "target_path" | "target" | "destination" | "dest"
+                ) {
+                    if let Some(s) = v.as_str() {
+                        if !s.trim().is_empty() {
+                            paths.push(s.trim().to_string());
+                        }
+                    }
+                }
+                if matches!(kl.as_str(), "service" | "target") {
+                    if let Some(s) = v.as_str() {
+                        if !s.trim().is_empty() {
+                            blast_targets.insert(s.trim().to_string());
+                        }
+                    }
+                }
+                if matches!(kl.as_str(), "services" | "targets" | "direct_static") {
+                    if let Some(arr) = v.as_array() {
+                        for item in arr.iter().filter_map(Value::as_str) {
+                            if !item.trim().is_empty() {
+                                blast_targets.insert(item.trim().to_string());
+                            }
+                        }
+                    }
+                }
+                if matches!(kl.as_str(), "patch" | "diff") {
+                    if let Some(patch) = v.as_str() {
+                        for line in patch.lines() {
+                            let rest = line
+                                .strip_prefix("+++ ")
+                                .map(|r| (r, "b/"))
+                                .or_else(|| line.strip_prefix("--- ").map(|r| (r, "a/")));
+                            if let Some((r, prefix)) = rest {
+                                let candidate = r.trim().split('\t').next().unwrap_or("").trim();
+                                if candidate.is_empty() || candidate == "/dev/null" {
+                                    continue;
+                                }
+                                let stripped = candidate.strip_prefix(prefix).unwrap_or(candidate);
+                                if !stripped.is_empty() {
+                                    paths.push(stripped.to_string());
+                                    let scope = match stripped.split_once('/') {
+                                        Some((top, _)) if !top.is_empty() => top,
+                                        _ => ".",
+                                    };
+                                    blast_targets.insert(scope.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                collect_abjuration_targets(v, depth - 1, paths, blast_targets);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_abjuration_targets(item, depth - 1, paths, blast_targets);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Deterministic CPG taint-flow and blast-radius abjuration ward check,
+/// enforced in Rust outside the model. Returns `(taint_ward_hold, blast_radius_ward_hold)`.
+pub(crate) fn evaluate_abjuration_wards(
+    cfg: &crate::util::AbjurationWardConfig,
+    op: &str,
+    args: &Value,
+    step_tainted: bool,
+) -> (bool, bool) {
+    const BUILTIN_TAINT_PATHS: &[&str] = &[
+        "pii_to_plaintext_log",
+        "secret_to_external_http",
+        "untrusted_to_exec",
+    ];
+    let serialized_lower = args.to_string().to_ascii_lowercase();
+    let op_lower = op.to_ascii_lowercase();
+
+    let mut target_paths = Vec::new();
+    let mut blast_targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    collect_abjuration_targets(args, 8, &mut target_paths, &mut blast_targets);
+
+    let mut taint_hold = false;
+    if cfg.enforce_cpg_taint {
+        if BUILTIN_TAINT_PATHS
+            .iter()
+            .any(|p| serialized_lower.contains(p))
+            || cfg.taint_sinks.iter().any(|s| {
+                let sl = s.to_ascii_lowercase();
+                !sl.is_empty() && (op_lower.contains(&sl) || serialized_lower.contains(&sl))
+            })
+        {
+            taint_hold = true;
+        }
+        if !taint_hold
+            && step_tainted
+            && (op_lower.starts_with("http.")
+                || op_lower.starts_with("cmd.")
+                || op_lower.starts_with("shell.")
+                || target_paths.iter().any(|p| {
+                    let pl = p.to_ascii_lowercase();
+                    pl.ends_with(".log") || pl.contains("plaintext") || pl.contains("pii")
+                }))
+        {
+            taint_hold = true;
+        }
+    }
+
+    let blast_hold = blast_targets.len() > cfg.max_blast_radius_services;
+    (taint_hold, blast_hold)
+}
+
+impl Run {
 
     #[allow(clippy::too_many_arguments)]
     fn record_operation_ok(

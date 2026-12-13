@@ -271,6 +271,41 @@ pub struct CoreConfig {
     pub owner_channel: OwnerChannel,
 }
 
+/// Deterministic CPG taint-flow and blast-radius abjuration wards enforced in
+/// Rust outside the model (`petitions.abjuration_wards` in `config.yaml`).
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AbjurationWardConfig {
+    /// Enforce CPG taint-flow escalation to `hold: true` (`Outcome::Held`).
+    #[serde(default = "default_true")]
+    pub enforce_cpg_taint: bool,
+    /// Maximum number of distinct services/targets a write may touch before
+    /// escalating deterministically to `Outcome::Held`. Default: 1.
+    #[serde(default = "default_max_blast_radius_services")]
+    pub max_blast_radius_services: usize,
+    /// Additional tainted sink operation/path patterns (e.g. `PII_TO_PLAINTEXT_LOG`).
+    #[serde(default)]
+    pub taint_sinks: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_blast_radius_services() -> usize {
+    1
+}
+
+impl Default for AbjurationWardConfig {
+    fn default() -> Self {
+        Self {
+            enforce_cpg_taint: true,
+            max_blast_radius_services: 1,
+            taint_sinks: Vec::new(),
+        }
+    }
+}
+
 /// Petition approval policy (`petitions:` in `config.yaml`).
 #[derive(Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -281,6 +316,13 @@ pub struct PetitionsConfig {
     /// Ritual -> trusted claim ID -> True Name. Checked again on local held writes.
     #[serde(default)]
     pub leyline_claims: BTreeMap<String, BTreeMap<String, String>>,
+    /// When true, deterministically infer Leyline claim targets from held write
+    /// payloads (normalized and confined; unioned with explicit `leyline_claims`).
+    #[serde(default)]
+    pub auto_infer_leyline_claims: bool,
+    /// Enforced CPG taint-flow and blast-radius abjuration wards.
+    #[serde(default)]
+    pub abjuration_wards: AbjurationWardConfig,
 }
 
 /// Whether a spending pool funds routine production runs or R&D experiments.
