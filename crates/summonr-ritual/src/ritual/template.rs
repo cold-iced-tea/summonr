@@ -98,12 +98,66 @@ fn scalar_template_string(r: &[String], val: &Value) -> Result<String, String> {
     }
 }
 
+/// How many bytes one rendering may add by repeating values it refers to.
+pub const TEMPLATE_REPEAT_BYTES: usize = 1 << 20;
+
+/// Bounds what one rendering can allocate. Each distinct reference may be
+/// copied in once at whatever size it has, since the value already exists;
+/// every further copy is paid for out of `TEMPLATE_REPEAT_BYTES`. Without
+/// it a template naming one large value a thousand times allocates a
+/// thousand copies.
+struct RenderBudget {
+    seen: std::collections::HashSet<Vec<String>>,
+    allowed: usize,
+    spent: usize,
+}
+
+impl RenderBudget {
+    fn new() -> Self {
+        Self { seen: Default::default(), allowed: TEMPLATE_REPEAT_BYTES, spent: 0 }
+    }
+
+    fn charge(&mut self, r: &[String], bytes: usize) -> Result<(), String> {
+        if !self.seen.contains(r) {
+            self.seen.insert(r.to_vec());
+            self.allowed = self.allowed.saturating_add(bytes);
+        }
+        self.spent = self.spent.saturating_add(bytes);
+        if self.spent > self.allowed {
+            return Err(format!(
+                "repeating `${{{}}}` makes this template pass {TEMPLATE_REPEAT_BYTES} bytes of repeated values; refer to a large value once",
+                r.join(".")
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Roughly the bytes a value holds, without encoding it.
+fn value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 8,
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(value_bytes).fold(8, usize::saturating_add),
+        Value::Object(m) => m
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(value_bytes(v)))
+            .fold(8, usize::saturating_add),
+    }
+}
+
 /// A string that is exactly one `${ref}` yields the referenced typed value.
 /// Any other string has its references substituted as text (scalars only).
 pub fn render_template(s: &str, env: &dyn Env) -> Result<Value, String> {
+    render_template_within(s, env, &mut RenderBudget::new())
+}
+
+fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> Result<Value, String> {
     let parts = scan_template(s)?;
     if let Some(r) = single_template_ref(&parts) {
-        return env.lookup(r);
+        let val = env.lookup(r)?;
+        budget.charge(r, value_bytes(&val))?;
+        return Ok(val);
     }
     let mut out = String::new();
     for p in parts {
@@ -111,6 +165,7 @@ pub fn render_template(s: &str, env: &dyn Env) -> Result<Value, String> {
             TemplatePart::Lit(t) => out.push_str(&t),
             TemplatePart::Ref(r) => {
                 let val = env.lookup(&r)?;
+                budget.charge(&r, value_bytes(&val))?;
                 out.push_str(&scalar_template_string(&r, &val)?);
             }
         }
@@ -119,21 +174,67 @@ pub fn render_template(s: &str, env: &dyn Env) -> Result<Value, String> {
 }
 
 pub fn render_value(v: &Value, env: &dyn Env) -> Result<Value, String> {
+    render_value_within(v, env, &mut RenderBudget::new())
+}
+
+fn render_value_within(v: &Value, env: &dyn Env, budget: &mut RenderBudget) -> Result<Value, String> {
     Ok(match v {
-        Value::String(s) => render_template(s, env)?,
+        Value::String(s) => render_template_within(s, env, budget)?,
         Value::Array(a) => Value::Array(
             a.iter()
-                .map(|x| render_value(x, env))
+                .map(|x| render_value_within(x, env, budget))
                 .collect::<Result<_, _>>()?,
         ),
         Value::Object(m) => {
             let mut out = Map::new();
             for (k, x) in m {
-                out.insert(k.clone(), render_value(x, env)?);
+                out.insert(k.clone(), render_value_within(x, env, budget)?);
             }
             Value::Object(out)
         }
         other => other.clone(),
     })
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    struct One(Value);
+    impl Env for One {
+        fn lookup(&self, _path: &[String]) -> Result<Value, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_large_value_may_be_used_once_at_any_size() {
+        let big = "x".repeat(4 * TEMPLATE_REPEAT_BYTES);
+        let env = One(json!(big));
+        assert_eq!(render_value(&json!({"a": "${v}"}), &env).unwrap()["a"], json!(big));
+        let text = render_template("see: ${v}", &env).unwrap();
+        assert_eq!(text.as_str().unwrap().len(), big.len() + 5);
+    }
+
+    #[test]
+    fn repeating_a_large_value_is_refused() {
+        let env = One(json!("x".repeat(TEMPLATE_REPEAT_BYTES)));
+        // Twice is one free copy and one paid copy: exactly the allowance.
+        assert!(render_template("${v}${v}", &env).is_ok());
+        let err = render_template("${v}${v}${v}", &env).unwrap_err();
+        assert!(err.contains("`${v}`") && err.contains("refer to a large value once"), "{err}");
+        // The same across the fields of one rendering, typed values included.
+        let many: Vec<Value> = (0..1000).map(|_| json!("${v}")).collect();
+        assert!(render_value(&json!({"all": many}), &env).is_err());
+        let nested = One(json!({"k": ["y".repeat(TEMPLATE_REPEAT_BYTES)]}));
+        assert!(render_value(&json!(["${v}", "${v}", "${v}"]), &nested).is_err());
+    }
+
+    #[test]
+    fn small_values_repeat_freely() {
+        let env = One(json!("ab"));
+        let many: Vec<Value> = (0..10_000).map(|_| json!("${v}-${v}")).collect();
+        assert_eq!(render_value(&json!(many), &env).unwrap().as_array().unwrap().len(), 10_000);
+    }
 }
 
