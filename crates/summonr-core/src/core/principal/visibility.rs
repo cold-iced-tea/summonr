@@ -355,7 +355,14 @@ impl SqlVisibility {
                      ) SELECT 1 FROM anc WHERE (parent IS NULL OR parent = '') AND fam IN (?{p1}, ?{p2})))"
                 );
                 let _ = ids;
-                (clause, vec![canon, fname.clone()])
+                // An older root records its familiar by bare name. A bare
+                // name that reads as another principal (`agent`) is that
+                // principal's, as `summon_subjects_in` reads it, and is
+                // not matched for a familiar that happens to share it.
+                let bare_is_this_familiar = PrincipalId::parse(&Core::normalize_actor_id(fname))
+                    .is_none_or(|p| p == PrincipalId::Familiar(fname.clone()));
+                let bare = if bare_is_this_familiar { fname.clone() } else { canon.clone() };
+                (clause, vec![canon, bare])
             }
             Self::Principals {
                 ids,
