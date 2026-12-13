@@ -650,8 +650,11 @@ fn narrowed_parent_stops_running_familiar() {
         input_partial_failure: HashSet::new(),
         partial_failure_control: false,
         body_partial_failure: false,
+        body_partial_failure_sticky: false,
         abstain_control: false,
         abstain_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        partial_failure_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        partial_failure_step_mark: 0,
         abstain_step_mark: 0,
         read_evidence: Arc::new(Mutex::new(BTreeMap::new())),
     };
