@@ -2795,34 +2795,21 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
         }
     }
 
-    /// Which of a loop's lost items a reference accounts for. An item is
-    /// left out of `.values` when it failed and when its step was invalid,
-    /// and the two are counted apart: a guard on one says nothing of the
-    /// other.
-    #[derive(Clone, Copy)]
-    enum Accounts {
-        Failed,
-        Invalid,
-        Both,
-    }
-
-    fn ref_handles_failure(p: &[String]) -> Option<(&str, Accounts)> {
+    fn ref_handles_failure(p: &[String]) -> Option<&str> {
         if p.first().map(String::as_str) != Some("steps") {
             return None;
         }
         let sid = p.get(1)?.as_str();
-        if p.get(2).map(String::as_str) == Some("counts") {
-            return match p.get(3).map(String::as_str) {
-                None => Some((sid, Accounts::Both)),
-                Some("failed") => Some((sid, Accounts::Failed)),
-                Some("invalid") => Some((sid, Accounts::Invalid)),
-                Some(_) => None,
-            };
+        if p.get(2).map(String::as_str) == Some("counts")
+            && (p.len() == 3
+                || matches!(p.get(3).map(String::as_str), Some("failed" | "invalid")))
+        {
+            return Some(sid);
         }
         if p.get(2).map(String::as_str) == Some("output")
             && matches!(p.get(4).map(String::as_str), Some("status" | "error"))
         {
-            return Some((sid, Accounts::Both));
+            return Some(sid);
         }
         None
     }
@@ -2845,19 +2832,6 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
         dep_loops: BTreeMap<String, std::collections::BTreeSet<String>>,
         consumed: std::collections::BTreeSet<String>,
         handled: std::collections::BTreeSet<String>,
-        handled_failed: std::collections::BTreeSet<String>,
-        handled_invalid: std::collections::BTreeSet<String>,
-        envelope_vars: BTreeMap<String, String>,
-    }
-
-    impl State<'_> {
-        fn account(&mut self, sid: &str, what: Accounts) {
-            match what {
-                Accounts::Both => self.handled.insert(sid.to_string()),
-                Accounts::Failed => self.handled_failed.insert(sid.to_string()),
-                Accounts::Invalid => self.handled_invalid.insert(sid.to_string()),
-            };
-        }
     }
 
     fn walk(
@@ -2884,8 +2858,8 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
                         step_deps.extend(loops.iter().cloned());
                     }
                 }
-                if let Some((handled_id, what)) = ref_handles_failure(p) {
-                    st.account(handled_id, what);
+                if let Some(handled_id) = ref_handles_failure(p) {
+                    st.handled.insert(handled_id.to_string());
                 }
             }
             // Filtering `steps.<loop>.output` specifically to keep failed/non-returned items
@@ -2916,26 +2890,7 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
             if s.operation.as_deref() == Some("data.get") {
                 if let Some(path) = s.arguments.as_ref().and_then(|a| a.get("path")).and_then(Value::as_str) {
                     if path == "/error" || path.ends_with("/error") {
-                        // Only an error read out of a loop's own items says
-                        // anything about that loop: the value read is one
-                        // reference and nothing else, to the loop's `output`
-                        // or to a variable that walks it.
-                        let value = s.arguments.as_ref().and_then(|a| a.get("value")).and_then(Value::as_str);
-                        let lone = value
-                            .map(str::trim)
-                            .filter(|v| v.starts_with("${") && v.find('}') == Some(v.len() - 1))
-                            .and_then(|v| template_refs(v).ok())
-                            .and_then(|refs| refs.into_iter().next());
-                        if let Some(p) = lone {
-                            let target = if p.first().map(String::as_str) == Some("steps") {
-                                (p.get(2).map(String::as_str) == Some("output")).then(|| p.get(1).cloned()).flatten()
-                            } else {
-                                p.first().and_then(|var| st.envelope_vars.get(var).cloned())
-                            };
-                            if let Some(target) = target {
-                                st.handled.insert(target);
-                            }
-                        }
+                        st.handled.extend(step_deps.iter().cloned());
                     }
                 }
             }
@@ -2967,14 +2922,8 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
             };
             let mut child_vars = var_deps.clone();
             if let Some(each) = &s.each {
-                if let Some((var, src)) = each.split_once(" in ") {
+                if let Some((var, _)) = each.split_once(" in ") {
                     let vname = var.trim().to_string();
-                    // A variable that walks a loop's `output` is one of its
-                    // item envelopes, error included; any other is not.
-                    match src.trim().strip_prefix("steps.").and_then(|r| r.strip_suffix(".output")) {
-                        Some(id) if !id.contains('.') => st.envelope_vars.insert(vname.clone(), id.to_string()),
-                        _ => st.envelope_vars.remove(&vname),
-                    };
                     if !vname.is_empty() && !step_deps.is_empty() {
                         child_vars.entry(vname).or_default().extend(step_deps.iter().cloned());
                     }
@@ -3001,9 +2950,6 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
         dep_loops: BTreeMap::new(),
         consumed: std::collections::BTreeSet::new(),
         handled: std::collections::BTreeSet::new(),
-        handled_failed: std::collections::BTreeSet::new(),
-        handled_invalid: std::collections::BTreeSet::new(),
-        envelope_vars: BTreeMap::new(),
     };
     let empty_set = std::collections::BTreeSet::new();
     let empty_vars = BTreeMap::new();
@@ -3023,63 +2969,16 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
                 }
             }
         }
-        if let Some((handled_id, what)) = ref_handles_failure(p) {
-            st.account(handled_id, what);
+        if let Some(handled_id) = ref_handles_failure(p) {
+            st.handled.insert(handled_id.to_string());
         }
     }
-    // What handles a loop is found by the loop's id. Two steps may share an
-    // id in different scopes, and then a reference to one would count for
-    // the other.
-    fn count_ids(steps: &[Step], seen: &mut BTreeMap<String, usize>) {
-        for s in steps {
-            if let Some(id) = &s.id {
-                *seen.entry(id.clone()).or_default() += 1;
-            }
-            for block in [&s.then, &s.otherwise, &s.unknown, &s.steps, &s.fallback]
-                .into_iter()
-                .flatten()
-            {
-                count_ids(block, seen);
-            }
-            for block in s.cases.iter().flat_map(BTreeMap::values) {
-                count_ids(block, seen);
-            }
-        }
-    }
-    let mut id_uses = BTreeMap::new();
-    count_ids(&def.steps, &mut id_uses);
-    count_ids(&def.finally, &mut id_uses);
-    let mut reported = std::collections::BTreeSet::new();
     for loop_id in &st.continue_loops {
-        if !st.consumed.contains(loop_id) {
-            continue;
+        if st.consumed.contains(loop_id) && !st.handled.contains(loop_id) {
+            errors.push(format!(
+                "step {loop_id}: loop `{loop_id}` uses `on_failure: continue`, so failed items are omitted from `.values`; handle `steps.{loop_id}.counts.failed` in a guard, `assert:`, `data.switch`, or `return:` field (or remove `on_failure: continue`) so partial failures cannot pass as clean"
+            ));
         }
-        if id_uses.get(loop_id).copied().unwrap_or(0) > 1 {
-            if reported.insert(loop_id.clone()) {
-                errors.push(format!(
-                    "step {loop_id}: loop `{loop_id}` uses `on_failure: continue` and feeds a write or the return, and another step in this ritual is also called `{loop_id}`; give the loop an id no other step has, so that what handles its failed and invalid items can be told apart"
-                ));
-            }
-            continue;
-        }
-        if st.handled.contains(loop_id) {
-            continue;
-        }
-        let missing = match (st.handled_failed.contains(loop_id), st.handled_invalid.contains(loop_id)) {
-            (true, true) => continue,
-            (true, false) => format!(
-                "it handles `steps.{loop_id}.counts.failed` but not `steps.{loop_id}.counts.invalid` (an item whose step was invalid is counted there, not under `failed`); handle both, or `steps.{loop_id}.counts` whole,"
-            ),
-            (false, true) => format!(
-                "it handles `steps.{loop_id}.counts.invalid` but not `steps.{loop_id}.counts.failed`; handle both, or `steps.{loop_id}.counts` whole,"
-            ),
-            (false, false) => format!(
-                "handle `steps.{loop_id}.counts.failed` and `steps.{loop_id}.counts.invalid` (or `steps.{loop_id}.counts` whole)"
-            ),
-        };
-        errors.push(format!(
-            "step {loop_id}: loop `{loop_id}` uses `on_failure: continue`, so failed and invalid items are omitted from `.values`; {missing} in a guard, `assert:`, `data.switch`, or `return:` field (or remove `on_failure: continue`) so partial failures cannot pass as clean"
-        ));
     }
 }
 
