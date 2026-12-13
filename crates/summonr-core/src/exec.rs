@@ -613,7 +613,7 @@ impl Env for Scope {
                 }
             }
             var => match self.frames.iter().rev().find_map(|f| f.vars.get(var)) {
-                Some(v) => ritual::descend(&v, &path[1..], path),
+                Some(v) => ritual::descend(v, &path[1..], path),
                 None => Err(format!("`{}` is not a known reference", shown())),
             },
         }
@@ -3943,7 +3943,7 @@ struct AbstainEnv<'a> {
 impl Env for AbstainEnv<'_> {
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
         if path[0] == "output" {
-            ritual::descend(&self.output, &path[1..], path)
+            ritual::descend(self.output, &path[1..], path)
         } else {
             self.inner.lookup(path)
         }
