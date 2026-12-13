@@ -3783,6 +3783,14 @@ impl Run {
         }
         let counts = BatchCounts::from_items(n, &items);
         let failed = counts.failed + counts.invalid;
+        // Every item that did not return is left out of `.values`, whatever
+        // the reason (failed, invalid, unverified, held): what is done with
+        // the loop's result afterwards is done with a part of it. An
+        // abstained item is left out too, and has its own mark (`unknown`).
+        let omitted = items
+            .iter()
+            .filter(|i| !matches!(i.status, Outcome::Returned | Outcome::Abstained))
+            .count();
         if keep_going && failed > 0 {
             // `on_failure: continue` kept going; make sure someone sees it.
             let first = items.iter().find_map(|i| i.error.as_ref().map(|e| (i.item.clone(), e.clone())));
@@ -3825,7 +3833,7 @@ impl Run {
                 .model_tainted_steps
                 .insert(id.clone());
         }
-        if ((keep_going && failed > 0) || any_item_pf) && !id.is_empty() {
+        if (omitted > 0 || any_item_pf) && !id.is_empty() {
             scope
                 .frames
                 .last_mut()
