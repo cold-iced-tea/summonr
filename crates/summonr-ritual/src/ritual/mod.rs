@@ -951,7 +951,7 @@ pub use parse::{
     prepare_with_reader, Resolved, Resolver,
 };
 pub use lint::lint;
-pub use template::{render_template, render_value, template_refs};
+pub use template::{render_template, render_value, render_value_sharing, template_refs, RenderBudget};
 pub use types::{closed_obj, image_handle_type, nullable, Effect, Ty};
 pub use validate::{
     model_sites, validate_with_catalog, EmptyCatalog, ToolCatalog, ValidationReport,

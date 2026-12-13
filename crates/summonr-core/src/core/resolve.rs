@@ -446,11 +446,13 @@ impl Core {
                     withheld_read: Default::default(),
         };
         let mut out = Vec::with_capacity(requires.len());
+        // Every rendered requirement is kept, so they share one budget.
+        let mut budget = ritual::RenderBudget::new();
         for req in requires {
             let mut r = req.clone();
             let mut on_out = BTreeMap::new();
             for (k, v) in &req.on {
-                let rv = ritual::render_value(&Value::String(v.clone()), &input_scope)
+                let rv = ritual::render_value_sharing(&Value::String(v.clone()), &input_scope, &mut budget)
                     .map_err(RpcErr::invalid)?;
                 let s = match rv {
                     Value::String(s) => s,
@@ -463,7 +465,7 @@ impl Core {
             for (k, v) in &req.into {
                 into_out.insert(
                     k.clone(),
-                    ritual::render_value(v, &input_scope).map_err(RpcErr::invalid)?,
+                    ritual::render_value_sharing(v, &input_scope, &mut budget).map_err(RpcErr::invalid)?,
                 );
             }
             r.into = into_out;

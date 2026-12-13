@@ -106,20 +106,37 @@ pub const TEMPLATE_REPEAT_BYTES: usize = 1 << 20;
 /// every further copy is paid for out of `TEMPLATE_REPEAT_BYTES`. Without
 /// it a template naming one large value a thousand times allocates a
 /// thousand copies.
-struct RenderBudget {
+///
+/// Several renderings whose results are kept together (the fields of one
+/// set of arguments) share one budget through `render_value_sharing`.
+pub struct RenderBudget {
     seen: std::collections::HashSet<Vec<String>>,
     ceiling: usize,
     spent: usize,
 }
 
+impl Default for RenderBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RenderBudget {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { seen: Default::default(), ceiling: TEMPLATE_REPEAT_BYTES, spent: 0 }
     }
 
     fn charge(&mut self, r: &[String], bytes: usize) -> Result<(), String> {
-        if !self.seen.contains(r) {
-            self.seen.insert(r.to_vec());
+        // A list index is read as a number, so `0`, `00` and `000` name
+        // the same element and are one reference here too.
+        let same: Vec<String> = r
+            .iter()
+            .map(|seg| match seg.parse::<u64>() {
+                Ok(n) if seg.bytes().all(|b| b.is_ascii_digit()) => n.to_string(),
+                _ => seg.clone(),
+            })
+            .collect();
+        if self.seen.insert(same) {
             self.ceiling = self.ceiling.saturating_add(bytes);
         }
         self.spent = self.spent.saturating_add(bytes);
@@ -133,16 +150,20 @@ impl RenderBudget {
     }
 }
 
-/// Roughly the bytes a value holds, without encoding it.
+/// What every value costs to hold, whatever is in it: a list of a hundred
+/// thousand empty strings is not free to copy.
+const VALUE_NODE_BYTES: usize = std::mem::size_of::<Value>();
+
+/// Roughly the bytes a copy of a value allocates, without encoding it.
 fn value_bytes(v: &Value) -> usize {
     match v {
-        Value::Null | Value::Bool(_) | Value::Number(_) => 8,
-        Value::String(s) => s.len(),
-        Value::Array(a) => a.iter().map(value_bytes).fold(8, usize::saturating_add),
+        Value::Null | Value::Bool(_) | Value::Number(_) => VALUE_NODE_BYTES,
+        Value::String(s) => VALUE_NODE_BYTES.saturating_add(s.len()),
+        Value::Array(a) => a.iter().map(value_bytes).fold(VALUE_NODE_BYTES, usize::saturating_add),
         Value::Object(m) => m
             .iter()
             .map(|(k, v)| k.len().saturating_add(value_bytes(v)))
-            .fold(8, usize::saturating_add),
+            .fold(VALUE_NODE_BYTES, usize::saturating_add),
     }
 }
 
@@ -165,8 +186,10 @@ fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> 
             TemplatePart::Lit(t) => out.push_str(&t),
             TemplatePart::Ref(r) => {
                 let val = env.lookup(&r)?;
-                budget.charge(&r, value_bytes(&val))?;
-                out.push_str(&scalar_template_string(&r, &val)?);
+                // Into text a value costs exactly what it renders as.
+                let text = scalar_template_string(&r, &val)?;
+                budget.charge(&r, text.len())?;
+                out.push_str(&text);
             }
         }
     }
@@ -175,6 +198,11 @@ fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> 
 
 pub fn render_value(v: &Value, env: &dyn Env) -> Result<Value, String> {
     render_value_within(v, env, &mut RenderBudget::new())
+}
+
+/// `render_value` against a budget shared with other renderings.
+pub fn render_value_sharing(v: &Value, env: &dyn Env, budget: &mut RenderBudget) -> Result<Value, String> {
+    render_value_within(v, env, budget)
 }
 
 fn render_value_within(v: &Value, env: &dyn Env, budget: &mut RenderBudget) -> Result<Value, String> {
@@ -199,6 +227,63 @@ fn render_value_within(v: &Value, env: &dyn Env, budget: &mut RenderBudget) -> R
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    /// Looks a path up in a value, reading list indices as numbers.
+    struct Tree(Value);
+    impl Env for Tree {
+        fn lookup(&self, path: &[String]) -> Result<Value, String> {
+            let mut cur = &self.0;
+            for seg in path {
+                cur = match cur {
+                    Value::Array(a) => a.get(seg.parse::<usize>().map_err(|e| e.to_string())?),
+                    other => other.get(seg.as_str()),
+                }
+                .ok_or_else(|| format!("no `{seg}`"))?;
+            }
+            Ok(cur.clone())
+        }
+    }
+
+    #[test]
+    fn another_spelling_of_a_list_index_is_the_same_reference() {
+        let env = Tree(json!({"items": ["x".repeat(TEMPLATE_REPEAT_BYTES)]}));
+        let spellings: Vec<Value> = (1..=8).map(|n| json!(format!("${{items.{}}}", "0".repeat(n)))).collect();
+        assert!(render_value(&json!(spellings), &env).is_err());
+    }
+
+    #[test]
+    fn a_list_of_empty_strings_is_not_free_to_repeat() {
+        let env = Tree(json!({"items": vec![""; 100_000]}));
+        let many: Vec<Value> = (0..1000).map(|_| json!("${items}")).collect();
+        assert!(render_value(&json!(many), &env).is_err());
+    }
+
+    #[test]
+    fn a_number_in_text_costs_what_it_renders_as() {
+        let env = Tree(json!({"n": 1, "big": 1234567890123456789u64}));
+        // About 128 KiB of text: well inside the allowance.
+        assert!(render_template(&"${n}".repeat(131_074), &env).is_ok());
+        // Sixty thousand nineteen-digit numbers are over a megabyte.
+        assert!(render_template(&"${big}".repeat(60_000), &env).is_err());
+    }
+
+    #[test]
+    fn renderings_kept_together_share_one_budget() {
+        let env = Tree(json!({"payload": "x".repeat(TEMPLATE_REPEAT_BYTES)}));
+        let mut budget = RenderBudget::new();
+        let mut kept = Vec::new();
+        let mut refused = false;
+        for _ in 0..8 {
+            match render_value_sharing(&json!("${payload}"), &env, &mut budget) {
+                Ok(v) => kept.push(v),
+                Err(_) => {
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(refused, "kept {} copies", kept.len());
+    }
 
     struct One(Value);
     impl Env for One {

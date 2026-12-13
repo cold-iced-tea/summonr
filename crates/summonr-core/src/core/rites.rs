@@ -272,9 +272,12 @@ impl Core {
                     inputs: inputs.clone(),
                     stages: stages_env,
                 };
+                // The fields are kept together, so they are rendered against
+                // one budget.
+                let mut budget = ritual::RenderBudget::new();
                 let mut rendered_args = Map::new();
                 for (k, v) in &st_decl.inputs {
-                    let rv = ritual::render_value(v, &env).map_err(RpcErr::invalid)?;
+                    let rv = ritual::render_value_sharing(v, &env, &mut budget).map_err(RpcErr::invalid)?;
                     rendered_args.insert(k.clone(), rv);
                 }
 
