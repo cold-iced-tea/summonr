@@ -108,22 +108,22 @@ pub const TEMPLATE_REPEAT_BYTES: usize = 1 << 20;
 /// thousand copies.
 struct RenderBudget {
     seen: std::collections::HashSet<Vec<String>>,
-    allowed: usize,
+    ceiling: usize,
     spent: usize,
 }
 
 impl RenderBudget {
     fn new() -> Self {
-        Self { seen: Default::default(), allowed: TEMPLATE_REPEAT_BYTES, spent: 0 }
+        Self { seen: Default::default(), ceiling: TEMPLATE_REPEAT_BYTES, spent: 0 }
     }
 
     fn charge(&mut self, r: &[String], bytes: usize) -> Result<(), String> {
         if !self.seen.contains(r) {
             self.seen.insert(r.to_vec());
-            self.allowed = self.allowed.saturating_add(bytes);
+            self.ceiling = self.ceiling.saturating_add(bytes);
         }
         self.spent = self.spent.saturating_add(bytes);
-        if self.spent > self.allowed {
+        if self.spent > self.ceiling {
             return Err(format!(
                 "repeating `${{{}}}` makes this template pass {TEMPLATE_REPEAT_BYTES} bytes of repeated values; refer to a large value once",
                 r.join(".")
