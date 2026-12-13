@@ -1273,6 +1273,14 @@ impl Run {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         );
+        // A return that reads a partial failure and can be refused (by the
+        // output schema, or as text that must render) is a gate like an
+        // assertion: a caller that goes on does so because it passed.
+        if scope.value_is_partial_failure(&ret_raw)
+            && (self.def.output_schema.is_some() || interpolates_a_partial_failure(&ret_raw, &scope))
+        {
+            self.body_partial_failure_sticky = true;
+        }
         self.output_model_tainted = scope.is_control_tainted()
             || scope.value_is_model_tainted(&ret_raw)
             || (self.def.ret.is_empty()
@@ -3571,6 +3579,13 @@ impl Run {
                 bytes: AtomicU64::new(0),
             }));
         }
+        // In a loop that stops on failure an item runs only because the ones
+        // before it got through. Once one of them got through on a partial
+        // failure (or was restored, and could have), the rest are behind it.
+        let items_behind_pf = AtomicBool::new(!keep_going && resumed_pf);
+        if items_behind_pf.load(Ordering::SeqCst) {
+            scope.frames.last_mut().unwrap().partial_failure_control = true;
+        }
         if s.parallel <= 1 {
             for (i, item) in list.into_iter().enumerate() {
                 if i < resume_from {
@@ -3596,6 +3611,9 @@ impl Run {
                 if !frame.partial_failure_steps.is_empty() || frame.partial_failure_sticky {
                     any_item_pf = true;
                     self.mark_partial_failure_work();
+                }
+                if !keep_going && frame.partial_failure_sticky {
+                    scope.frames.last_mut().unwrap().partial_failure_control = true;
                 }
                 if let Some(f) = self.record_batch_item(
                     impure_before, &id, s.keep.as_deref(), top_level, keep_going, &mut items, label, frame, ran,
@@ -3653,6 +3671,9 @@ impl Run {
                                     break;
                                 }
                                 let mut wscope = scope.clone();
+                                if items_behind_pf.load(Ordering::SeqCst) {
+                                    wscope.frames.last_mut().unwrap().partial_failure_control = true;
+                                }
                                 let (label, frame, ran) = worker.run_each_item(
                                     &each_site,
                                     var,
@@ -3663,6 +3684,9 @@ impl Run {
                                 );
                                 if is_fatal_batch_err(&ran, keep_going) {
                                     aborted.store(true, Ordering::SeqCst);
+                                }
+                                if !keep_going && frame.partial_failure_sticky {
+                                    items_behind_pf.store(true, Ordering::SeqCst);
                                 }
                                 slots.lock().unwrap()[pos] = Some((label, frame, ran));
                             }
@@ -3869,6 +3893,23 @@ struct Recovered {
     abstain_marked: bool,
     /// Likewise for partial-failure propagation.
     partial_failure: bool,
+}
+
+/// Whether a template somewhere in `raw` puts a partial-failure value into
+/// text. Unlike a lone `${reference}`, that can fail on the value's type.
+fn interpolates_a_partial_failure(raw: &Value, scope: &Scope) -> bool {
+    match raw {
+        Value::String(s) => {
+            let t = s.trim();
+            let lone = t.starts_with("${") && t.ends_with('}') && t.matches("${").count() == 1;
+            !lone
+                && ritual::template_refs(s)
+                    .is_ok_and(|refs| refs.iter().any(|p| scope.path_is_partial_failure(p)))
+        }
+        Value::Array(a) => a.iter().any(|v| interpolates_a_partial_failure(v, scope)),
+        Value::Object(m) => m.values().any(|v| interpolates_a_partial_failure(v, scope)),
+        _ => false,
+    }
 }
 
 fn may_have_continue_loop(steps: &[Step]) -> bool {

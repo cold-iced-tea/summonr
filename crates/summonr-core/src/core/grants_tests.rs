@@ -4689,6 +4689,71 @@ fn a_loop_over_an_emptied_partial_result_marks_what_follows() {
     assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{run}");
 }
 
+/// In a loop that stops on failure, a later item runs only because the
+/// earlier ones got through: if one got through on a partial failure, the
+/// later item's write is behind it.
+#[test]
+fn a_later_item_is_behind_an_earlier_items_partial_failure() {
+    let home = Home::new("");
+    let dir = home.root.join("pf-later-item");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(json!({
+        "ritual": "pf-later-item",
+        "inputs": {"groups": {"type": "list"}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "steps": [
+            {"id": "outer", "each": "g in inputs.groups", "steps": [
+                inner_continue_loop("g.rows"),
+                {"assert": "steps.inner.counts.invalid > 0 or g.last", "message": "nothing failed"},
+                {"if": "g.last", "then": [
+                    {"id": "write", "operation": "file.write_text",
+                     "arguments": {"root": root, "path": "later.txt", "text": "literal"}}
+                ]},
+            ]},
+        ],
+    }), false);
+    grant_never(&home, "pf-later-item", root);
+    let run = home.run(json!({"target": "pf-later-item", "args": {"groups": [
+        {"rows": [{"b": 2}], "last": false},
+        {"rows": [{"a": 1}], "last": true},
+    ]}}));
+    assert!(!dir.join("later.txt").exists(), "the later item wrote unheld: {run}");
+    assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{run}");
+}
+
+/// A child whose output schema passes only because an item failed: the
+/// caller goes on because of that partial failure.
+#[test]
+fn a_childs_schema_on_a_partial_failure_reaches_its_caller() {
+    let home = Home::new("");
+    let dir = home.root.join("pf-child-schema");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(json!({
+        "ritual": "pf-schema-child",
+        "inputs": {"rows": {"type": "list"}},
+        "steps": [inner_continue_loop("inputs.rows")],
+        "return": {"invalid": "${steps.inner.counts.invalid}", "failed": "${steps.inner.counts.failed}"},
+        "output_schema": {"type": "object", "required": ["invalid"],
+                          "properties": {"invalid": {"type": "integer", "minimum": 1}}},
+    }), false);
+    home.inscribe_def(json!({
+        "ritual": "pf-schema-parent",
+        "inputs": {"rows": {"type": "list"}, "out": {"type": "string"}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "steps": [
+            {"id": "sub", "ritual": "pf-schema-child", "version": 1, "arguments": {"rows": "${inputs.rows}"}},
+            literal_write(root),
+        ],
+    }), false);
+    grant_never(&home, "pf-schema-parent", root);
+    let run = home.run(json!({"target": "pf-schema-parent", "args": {"rows": [{"a": 1}, {"b": 2}], "out": "after-schema.txt"}}));
+    assert!(!dir.join("after-schema.txt").exists(), "the caller wrote unheld: {run}");
+    assert_eq!(run["outcome"], "held", "{run}");
+    assert_eq!(pending_held_by(&home), vec![json!(["partial_failure"])], "{run}");
+}
+
 #[test]
 fn data_arg_grounded_and_switch_drive_zero_mana_tribunal_verdict() {
     let home = Home::new("");
