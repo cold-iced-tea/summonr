@@ -101,9 +101,10 @@ fn scalar_template_string(r: &[String], val: &Value) -> Result<String, String> {
 /// How many bytes one rendering may add by repeating values it refers to.
 pub const TEMPLATE_REPEAT_BYTES: usize = 1 << 20;
 
-/// Bounds what one rendering can allocate. Each distinct reference may be
-/// copied in once at whatever size it has, since the value already exists;
-/// every further copy is paid for out of `TEMPLATE_REPEAT_BYTES`. Without
+/// Bounds what one rendering can allocate. Each value referred to (an
+/// input, a step's record, a loop variable) may be copied in once at
+/// whatever size it has, since it already exists; every further copy of it
+/// or of a part of it is paid for out of `TEMPLATE_REPEAT_BYTES`. Without
 /// it a template naming one large value a thousand times allocates a
 /// thousand copies.
 ///
@@ -126,18 +127,28 @@ impl RenderBudget {
         Self { seen: Default::default(), ceiling: TEMPLATE_REPEAT_BYTES, spent: 0 }
     }
 
-    fn charge(&mut self, r: &[String], bytes: usize) -> Result<(), String> {
-        // A list index is read as a number, so `0`, `00` and `000` name
-        // the same element and are one reference here too.
-        let same: Vec<String> = r
-            .iter()
-            .map(|seg| match seg.parse::<u64>() {
-                Ok(n) if seg.bytes().all(|b| b.is_ascii_digit()) => n.to_string(),
-                _ => seg.clone(),
-            })
-            .collect();
-        if self.seen.insert(same) {
-            self.ceiling = self.ceiling.saturating_add(bytes);
+    /// The value a reference is part of: an input, a step's record, or a
+    /// loop variable. References are counted against it, not one by one,
+    /// because two paths can name the same data (`x` and `x.a`, or a list
+    /// index spelled `0` and `00`).
+    fn root(r: &[String]) -> &[String] {
+        match r.first().map(String::as_str) {
+            Some("inputs" | "steps") if r.len() >= 2 => &r[..2],
+            _ => &r[..r.len().min(1)],
+        }
+    }
+
+    fn charge(&mut self, r: &[String], bytes: usize, env: &dyn Env) -> Result<(), String> {
+        let root = Self::root(r);
+        if self.seen.insert(root.to_vec()) {
+            // Everything under one root may be copied in once: parts of it
+            // that do not overlap never add up to more than the whole.
+            let whole = if root.len() == r.len() {
+                bytes
+            } else {
+                env.lookup(root).map(|v| value_bytes(&v)).unwrap_or(0).max(bytes)
+            };
+            self.ceiling = self.ceiling.saturating_add(whole);
         }
         self.spent = self.spent.saturating_add(bytes);
         if self.spent > self.ceiling {
@@ -177,7 +188,7 @@ fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> 
     let parts = scan_template(s)?;
     if let Some(r) = single_template_ref(&parts) {
         let val = env.lookup(r)?;
-        budget.charge(r, value_bytes(&val))?;
+        budget.charge(r, value_bytes(&val), env)?;
         return Ok(val);
     }
     let mut out = String::new();
@@ -188,7 +199,7 @@ fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> 
                 let val = env.lookup(&r)?;
                 // Into text a value costs exactly what it renders as.
                 let text = scalar_template_string(&r, &val)?;
-                budget.charge(&r, text.len())?;
+                budget.charge(&r, text.len(), env)?;
                 out.push_str(&text);
             }
         }
@@ -249,6 +260,23 @@ mod budget_tests {
         let env = Tree(json!({"items": ["x".repeat(TEMPLATE_REPEAT_BYTES)]}));
         let spellings: Vec<Value> = (1..=8).map(|n| json!(format!("${{items.{}}}", "0".repeat(n)))).collect();
         assert!(render_value(&json!(spellings), &env).is_err());
+    }
+
+    #[test]
+    fn a_value_and_a_part_of_it_are_the_same_data() {
+        let env = Tree(json!({"inputs": {"x": {"a": "x".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}));
+        assert!(render_value(&json!({"left": "${inputs.x}", "right": "${inputs.x.a}"}), &env).is_err());
+        // Parts that do not overlap are each used once.
+        let env = Tree(json!({"inputs": {"x": {
+            "a": "x".repeat(2 * TEMPLATE_REPEAT_BYTES), "b": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}));
+        assert!(render_value(&json!({"left": "${inputs.x.a}", "right": "${inputs.x.b}"}), &env).is_ok());
+    }
+
+    #[test]
+    fn object_keys_that_look_like_numbers_are_different_values() {
+        let env = Tree(json!({"inputs": {"obj": {
+            "0": "x".repeat(2 * TEMPLATE_REPEAT_BYTES), "00": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}));
+        assert!(render_value(&json!(["${inputs.obj.0}", "${inputs.obj.00}"]), &env).is_ok());
     }
 
     #[test]
