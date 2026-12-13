@@ -42,4 +42,32 @@ summonr allow my-ritual --from my_mcp --select my_tool
 
 MCP reagent writes have **no built-in target-digest binding adapter**. Holding an MCP write requires explicit `unbound: true` on the step (`hold: true`, `unbound: true`).
 
+## Check Leyline claims before permitting a held write
+
+[Leyline](https://github.com/cold-iced-tea/leyline) tracks changes to symbols in Rust and Python. An owner can require a live check of specific claims when permitting a local held write. Use the same absolute repository and database paths that the trusted producer used to anchor the claims.
+
+```yaml
+mcp_reagents:
+  leyline:
+    command: ["/opt/bin/leyline", "--root", "/srv/project", "--db", "/srv/index/project.sqlite", "mcp", "--verify-only"]
+    tools:
+      leyline_claim_check: {effect: read}
+petitions:
+  leyline_claims:
+    publish-report:
+      review-17: "src/report.rs:render"
+```
+
+Each key under `leyline_claims` names a ritual. Its entries map claim IDs to exact symbol IDs. The rule applies to every local held write from that ritual. Choose the symbols explicitly. Keep the database outside the indexed tree and restrict anchor creation to the trusted producer.
+
+Include `leyline: {select: [leyline_claim_check]}` under the writing ritual's `reagents` and `- {reagent: leyline, action: leyline_claim_check}` under `requires`. Grant the operation before holding the write.
+
+```bash
+summonr allow publish-report --from leyline --select leyline_claim_check
+```
+
+At permit time Summonr checks the configured claims again under the original and current grants. Both TRUE and FALSE represent current assertions. Missing, mismatched, UNKNOWN or suspended claims mark the petition stale, as does an unavailable verifier. The existing target and evidence checks still apply. An external edit can race the interval between verification and dispatch.
+
+The [Leyline integration examples](https://github.com/cold-iced-tea/leyline/tree/main/integrations/summonr) include bounded rituals for search, dependencies, source reads and standalone verification.
+
 Next: [WebAssembly (`wasm`) reagents](wasm.md) · See [Conjuration, the art of calling helpers](../schools/conjuration/index.md).
