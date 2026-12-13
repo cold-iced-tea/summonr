@@ -669,7 +669,8 @@ impl Core {
             partial_failure_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             partial_failure_step_mark: 0,
             abstain_step_mark: 0,
-            read_evidence: Arc::new(Mutex::new(BTreeMap::new())),
+            read_evidence: Default::default(),
+            flow: Default::default(),
         };
         (id, run, cancel)
     }

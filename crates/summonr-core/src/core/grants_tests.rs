@@ -3004,6 +3004,11 @@ fn hold_model_floor_survives_revive() {
     assert_eq!(done["outcome"], "held", "{done}");
     assert!(!dir.join("revived.txt").exists(), "a restored model-derived value must still be held");
     assert_eq!(pending_petitions(&home), 1);
+    // Nothing this run restored had read a file, so the write can still
+    // be permitted.
+    let id = home.call("petitions", json!({"status": "pending"})).unwrap()[0]["id"].clone();
+    home.call("petition_decide", json!({"permit": true, "ids": [id]})).unwrap();
+    assert!(dir.join("revived.txt").exists());
 }
 
 /// Cleanup steps are checkpointed and restored like any other, so a model

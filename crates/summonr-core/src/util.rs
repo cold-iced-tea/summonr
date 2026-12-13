@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-pub use summonr_proto::config::*;
-pub use summonr_proto::util::*;
+pub(crate) use summonr_proto::config::*;
+pub(crate) use summonr_proto::util::*;
 
 /// `SUMMONR_HOME` keeps everything under one directory (used by tests and
 /// the demo). Otherwise the XDG locations apply. There is no shared /tmp
@@ -524,12 +524,28 @@ pub fn load_config(paths: &Paths) -> Result<Config, String> {
                 p.display()
             ));
         }
-        pool.budget_microusd()
+        let cost = pool.budget_microusd()
             .map_err(|e| format!("{}: pools.{name}.cost: {e}", p.display()))?;
-        pool.time_ms()
+        let time = pool.time_ms()
             .map_err(|e| format!("{}: pools.{name}.time: {e}", p.display()))?;
-        pool.window_ms()
+        let window = pool.window_ms()
             .map_err(|e| format!("{}: pools.{name}.every: {e}", p.display()))?;
+        // Reservations, watermark budgets and window arithmetic all use
+        // signed SQLite integers. Reject unrepresentable values at admission.
+        for (field, value) in [
+            ("cost", cost),
+            ("tokens", pool.tokens),
+            ("requests", pool.requests),
+            ("time", time),
+            ("every", Some(window)),
+        ] {
+            if value.is_some_and(|v| i64::try_from(v).is_err()) {
+                return Err(format!(
+                    "{}: pools.{name}.{field} exceeds the signed 64-bit storage range",
+                    p.display()
+                ));
+            }
+        }
         pool.expires_ms()
             .map_err(|e| format!("{}: pools.{name}.expires: {e}", p.display()))?;
         let mut seen_warn = std::collections::HashSet::new();

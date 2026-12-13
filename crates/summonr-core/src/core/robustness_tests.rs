@@ -551,8 +551,9 @@ fn sqlite_refuses_late_events_and_drops_do_not_reach_subscribers() {
     assert!(matches!(insert().unwrap_err(), rusqlite::Error::SqliteFailure(e, _)
         if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER));
 
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_SUB_QUEUE);
     home.core.event_subs.lock().unwrap().push(EventSub {
+        fd: -1,
         summon: Some(id.into()),
         slim: false,
         tx,
@@ -2768,4 +2769,22 @@ fn assay_does_not_unload_resident_model() {
         unloads.iter().any(|b| b["model"] == "evict" && b["keep_alive"] == json!(0)),
         "assay must still unload non-resident model: {unloads:?}"
     );
+}
+
+/// A subscriber that stops reading is dropped once its queue is full; the
+/// run that publishes is never made to wait or to hold events for it.
+#[test]
+fn a_subscriber_that_stops_reading_is_dropped_when_its_queue_fills() {
+    let home = Home::new("");
+    let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_SUB_QUEUE);
+    home.core.event_subs.lock().unwrap().push(EventSub { fd: -1, summon: None, slim: true, tx });
+    for n in 0..EVENT_SUB_QUEUE as i64 {
+        home.core.publish_event("s", "note", "", &json!({}), (n + 1, 0));
+    }
+    assert_eq!(home.core.event_subs.lock().unwrap().len(), 1);
+    home.core.publish_event("s", "note", "", &json!({}), (EVENT_SUB_QUEUE as i64 + 1, 0));
+    assert!(home.core.event_subs.lock().unwrap().is_empty());
+    // What was queued is still delivered; then the stream ends.
+    assert_eq!(rx.try_iter().count(), EVENT_SUB_QUEUE);
+    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
 }

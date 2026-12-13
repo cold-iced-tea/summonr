@@ -612,7 +612,7 @@
         let text = rec.to_string();
         let b64 = base64::engine::general_purpose::STANDARD.encode(PNG_1X1);
         assert!(!text.contains(&b64), "image bytes leaked over MCP");
-        assert!(text.contains(&crate::util::sha256_hex(PNG_1X1)), "{text}");
+        assert!(text.contains(&summonr_proto::util::sha256_hex(PNG_1X1)), "{text}");
         assert!(!ran.to_string().contains(&b64));
         core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
@@ -1674,3 +1674,13 @@ return:
         core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
     }
+
+#[test]
+fn stdio_stops_at_frame_limit_before_eof() {
+    let link: LinkFactory = Arc::new(|| panic!("unexpected RPC"));
+    let out: Shared = Arc::new(Mutex::new(Box::new(std::io::sink())));
+    let mut input = BufReader::new(std::io::repeat(b' '))
+        .take(summonr_proto::ipc_frame::MAX_FRAME as u64 + 4096);
+    assert_eq!(serve_lines(&link, &mut input, out), 2);
+    assert!(input.limit() > 0);
+}

@@ -2,6 +2,7 @@
 //! mana accounting shared with every ancestor, and authority checked by
 //! the core for every tool call.
 
+mod premises;
 use crate::backend::{self, ChatReq};
 use crate::core::Core;
 use crate::io::Io;
@@ -759,7 +760,8 @@ pub struct Run {
     pub(crate) abstain_step_mark: u64,
     /// SHA-256 digests of regular files read during this run tree, pinned onto any held write
     /// petition so `permit` fails closed (`Stale`, exit 5) if underlying read-evidence mutates.
-    pub read_evidence: Arc<Mutex<BTreeMap<String, String>>>,
+    pub(crate) read_evidence: Arc<Mutex<premises::Ledger>>,
+    pub(crate) flow: premises::Flow,
 }
 
 /// A running loop whose body is pure, and the bytes of item results
@@ -788,8 +790,22 @@ fn brief(v: &Value) -> String {
 }
 
 impl Run {
+    fn annotate(&self, mut data: Value) -> Value {
+        if data["step"]
+            .as_str()
+            .is_some_and(|id| self.flow.returns.contains(id))
+        {
+            data["return_source"] = json!(true);
+        }
+        if data.get("step").is_some() && !self.flow.deps.is_empty() {
+            data["dependencies"] = json!(self.flow.deps);
+        }
+        data
+    }
+
     fn emit(&self, kind: &str, text: impl Into<String>, data: Value) {
-        self.core.emit(&self.id, kind, &text.into(), data);
+        self.core
+            .emit(&self.id, kind, &text.into(), self.annotate(data));
     }
 
     /// Count a step that is not pure. Work done since a count was taken is
@@ -831,7 +847,8 @@ impl Run {
 
     /// A record of recomputable work; see `Core::emit_with`.
     fn emit_light(&self, kind: &str, text: impl Into<String>, data: Value) {
-        self.core.emit_with(&self.id, kind, &text.into(), data, false);
+        self.core
+            .emit_with(&self.id, kind, &text.into(), self.annotate(data), false);
     }
 
     /// Pre-execution principal guard: verifies via `Core::authorize_op_grants`
@@ -1121,6 +1138,7 @@ impl Run {
             body_abstained: false,
             body_abstain_marked: false,
             read_evidence: self.read_evidence.clone(),
+            flow: self.flow.clone(),
         }
     }
 
@@ -1228,6 +1246,7 @@ impl Run {
     }
 
     pub fn execute(&mut self) -> Finished {
+        self.flow.returns = Arc::new(ritual::return_dependencies(&self.def));
         // Blocking work inside steps (commands, servers, model requests)
         // watches this run's cancel signal.
         let _cancel = crate::cancel::enter(self.cancel.clone());
@@ -1286,6 +1305,23 @@ impl Run {
                 // Cleanup steps are checkpointed and restored like any
                 // other, so what they could do counts as well.
                 let cleanup = plan::compile(&self.def.finally).unwrap_or_default();
+                // Nor do checkpoints keep what a restored step read from a
+                // file: a held write of this run cannot say its evidence
+                // still stands.
+                // A step recorded as skipped was on a branch not taken: it
+                // ran nothing, so it read nothing.
+                let restored: BTreeSet<&str> = scope.frames[0]
+                    .steps
+                    .iter()
+                    .filter(|(_, record)| record.status != StepStatus::Skipped)
+                    .map(|(id, _)| id.as_str())
+                    .collect();
+                let cfg = &self.core.cfg;
+                if restored_observed_files(cfg, &steps, &restored)
+                    || restored_observed_files(cfg, &cleanup, &restored)
+                {
+                    self.read_evidence.lock().unwrap().lose();
+                }
                 if !scope.frames[0].steps.is_empty()
                     && (may_consult_model(&steps) || may_consult_model(&cleanup))
                 {
@@ -1690,7 +1726,16 @@ impl Run {
 
     fn run_steps(&mut self, steps: &[Step], scope: &mut Scope) -> Result<(), Fail> {
         self.steps_nesting += 1;
+        let outer = self.flow.clone();
         let ran = self.run_steps_nested(steps, scope);
+        // What the block's conditions read stays a premise of whatever
+        // follows the block: a failed assertion inside it would have
+        // stopped the run.
+        let gathered = std::mem::take(&mut self.flow.deps);
+        self.flow = outer;
+        if ran.is_ok() {
+            self.flow.deps.extend(gathered);
+        }
         self.steps_nesting -= 1;
         // A withheld read stops the frame, whatever error it surfaced as.
         ran.map_err(|f| {
@@ -1703,7 +1748,9 @@ impl Run {
     }
 
     fn run_steps_nested(&mut self, steps: &[Step], scope: &mut Scope) -> Result<(), Fail> {
+        let mut parent = self.flow.clone();
         for (step_idx, s) in steps.iter().enumerate() {
+            self.flow = parent.enter(s);
             if self.steps_nesting == 1 {
                 self.step_work_mark = self.model_work_count();
                 self.abstain_step_mark = self.abstain_work_count();
@@ -2126,6 +2173,11 @@ impl Run {
                     } else {
                         &m.otherwise
                     };
+                    self.emit_light(
+                        "branch.match",
+                        "matched arm",
+                        json!({"step":m.id.as_ref().unwrap_or(&m.value_source),"case":matched_key}),
+                    );
                     let val_partial_failure = scope.expr_is_partial_failure(&m.value);
                     if val_partial_failure {
                         self.mark_partial_failure_work();
@@ -2158,10 +2210,23 @@ impl Run {
             if let Some(m) = scope.take_withheld() {
                 return Err(Fail::Withheld(m));
             }
+            self.read_evidence.lock().unwrap().finish(&self.flow);
+            // The steps after a condition (an assertion is one) run because
+            // of how it came out: what it read is their premise too.
+            // Only in the root ritual's own frame. Not yet carried: a condition
+            // inside a loop item, a child ritual or a fallback. The ledger
+            // names what was read by bare step id, which cannot tell a
+            // child's or an iteration's step from another of the same name,
+            // so a premise carried inside one item would reach the same
+            // step in every other; see not-built-yet.
+            if matches!(s, Step::If(_) | Step::Match(_)) && top_level {
+                parent.deps.extend(self.flow.deps.iter().cloned());
+            }
             if top_level {
                 self.checkpoint_top(&scope.frames[0], s, self.impure_count() != impure_before);
             }
         }
+        self.flow = parent;
         Ok(())
     }
 
@@ -2228,6 +2293,7 @@ impl Run {
                 .ok_or_else(|| Fail::Failed(format!("step {sid}: data.switch cases[{idx}].when must be a string")))?;
             let expr = ritual::parse_expr(when_src)
                 .map_err(|e| Fail::Failed(format!("step {sid}: data.switch cases[{idx}].when `{when_src}`: {e}")))?;
+            self.flow.expr(&expr);
             if scope.expr_is_model_tainted(&expr) {
                 *tainted = true;
                 self.mark_model_work();
@@ -2273,6 +2339,7 @@ impl Run {
                 ("else", els)
             }
         };
+        self.flow.value(chosen_raw);
         if scope.value_is_model_tainted(chosen_raw) {
             *tainted = true;
             self.mark_model_work();
@@ -2371,6 +2438,9 @@ impl Run {
         // its condition (computed by this ritual) is true. It adds to the
         // step's own hold, never replaces it.
         let pact = self.core.pact_hold_for(&self.id, self.depth, sid);
+        if let Some(when) = pact.as_ref().and_then(|(_, when)| when.as_ref()) {
+            self.flow.value(when);
+        }
         // The caller's condition is read like the step's own `hold`: if it
         // reads a partial failure, so does this step, and so does a fallback
         // entered because the condition could not be read.
@@ -2617,9 +2687,17 @@ impl Run {
             .map(|(k, v)| (k.clone(), v.output.clone()))
             .collect();
         let selection: Vec<String> = self.selected.lock().unwrap().iter().cloned().collect();
+        let evidence_pins = self.read_evidence.lock().unwrap().snapshot(
+            &self.flow,
+            held_by
+                .iter()
+                .any(|cause| matches!(*cause, "unknown" | "partial_failure")),
+        );
+        let encoded =
+            serde_json::to_string(&evidence_pins).map_err(|e| Fail::Failed(e.to_string()))?;
         let pid = self
             .core
-            .propose(
+            .propose_with_evidence(
                 &self.id,
                 &self.root_ritual,
                 sid,
@@ -2635,10 +2713,10 @@ impl Run {
                 tag,
                 s.petition_ttl,
                 held_by,
+                Some(&encoded),
             )
             .map_err(|e| Fail::Failed(e.message))?;
-        let evidence_pins = self.read_evidence.lock().unwrap().clone();
-        self.core.pin_petition_evidence(&pid, &evidence_pins);
+
         let mut held_data = json!({"step": sid, "petition": pid, "operation": op, "arguments": args, "state": "held", "unbound": unbound, "held_by": held_by});
         if !evidence_pins.is_empty() {
             held_data["evidence_pins"] = json!(evidence_pins.len());
@@ -2696,26 +2774,22 @@ impl Run {
             _ => brief(&out),
         };
         let simulated = matches!(evidence, Evidence::Simulated { .. });
-        if effect == "read" && !simulated {
-            if let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) {
-                let candidate = match args.get("root").and_then(|v| v.as_str()) {
-                    Some(root) if !std::path::Path::new(raw_path).is_absolute() => {
-                        std::path::Path::new(root).join(raw_path)
-                    }
-                    _ => std::path::PathBuf::from(raw_path),
-                };
-                if let Ok(canon) = std::fs::canonicalize(&candidate) {
-                    if let Ok(meta) = std::fs::metadata(&canon) {
-                        if meta.is_file() && meta.len() <= 16 * 1024 * 1024 {
-                            if let Ok(bytes) = std::fs::read(&canon) {
-                                self.read_evidence.lock().unwrap().insert(
-                                    canon.to_string_lossy().into_owned(),
-                                    crate::util::sha256_hex(&bytes),
-                                );
-                            }
-                        }
-                    }
-                }
+        let mut observation = None;
+        if !simulated && effect != "pure" && (args["path"].is_string() || op.starts_with("file.")) {
+            let path = std::path::Path::new(args["root"].as_str().unwrap_or(""))
+                .join(args["path"].as_str().unwrap_or("."));
+            let path = path
+                .components()
+                .collect::<std::path::PathBuf>()
+                .to_string_lossy()
+                .into_owned();
+            let mut ledger = self.read_evidence.lock().unwrap();
+            if effect == "read" {
+                let digest = crate::cassette::read_digest(op, &out);
+                observation = Some((path.clone(), digest.clone()));
+                ledger.observe(path, sid, digest);
+            } else if op.starts_with("file.") {
+                ledger.mutate(&path, sid, op, &out);
             }
         }
         let state = if simulated { "simulated" } else { "applied" };
@@ -2725,14 +2799,19 @@ impl Run {
             if let Some(o) = ev.get_mut("observed") {
                 *o = digest_large(o);
             }
-            self.emit_light(
-                "op",
-                text,
-                json!({"step": sid, "operation": op, "arguments": digest_large(args), "effect": effect, "state": state, "evidence": ev}),
-            );
+            let mut data = json!({"step": sid, "operation": op, "arguments": digest_large(args), "effect": effect, "state": state, "evidence": ev});
+            if op == "data.arg_grounded" {
+                data["arguments"] = args.clone();
+                data["output"] = out.clone();
+            }
+            self.emit_light("op", text, data);
             return Ok(out);
         }
         let mut data = json!({"step": sid, "operation": op, "arguments": args, "effect": effect, "state": state, "evidence": evidence});
+        if let Some((path, digest)) = observation {
+            data["read_path"] = json!(path);
+            data["read_digest"] = json!(digest.as_deref().unwrap_or("unpinned"));
+        }
         if would_hold {
             data["would_hold"] = json!(true);
         }
@@ -3458,7 +3537,7 @@ impl Run {
                 if detail.is_empty() { "" } else { " " },
                 error.clone().unwrap_or(detail)
             ),
-            json!({"item": label, "status": status}),
+            self.annotate(json!({"step":id,"item": label,"status":status,"outputs_from":outputs.keys().collect::<Vec<_>>()})),
             durable,
         );
         fatal
@@ -3519,7 +3598,11 @@ impl Run {
         });
         let next_prefix = format!("{}{each_site}[{i}]/", self.fence_prefix);
         let prev_prefix = std::mem::replace(&mut self.fence_prefix, next_prefix);
+        // What one item's conditions read is no premise of the next item:
+        // each starts from what the loop itself had.
+        let before = self.flow.deps.clone();
         let ran = self.run_steps(body, scope);
+        self.flow.deps = before;
         self.fence_prefix = prev_prefix;
         let frame = scope.frames.pop().unwrap();
         // A withheld read ends an item that abstained as abstained. Its
@@ -3627,6 +3710,9 @@ impl Run {
         // Items restored from checkpoints say nothing of a partial failure
         // inside them: when the body could have had one, they did.
         let resumed_pf = resume_from > 0 && may_have_continue_loop(body);
+        if resume_from > 0 && may_observe_files(&self.core.cfg, body) {
+            self.read_evidence.lock().unwrap().lose();
+        }
         if resumed_pf {
             self.mark_partial_failure_work();
         }
@@ -4114,6 +4200,65 @@ fn may_consult_model(steps: &[Step]) -> bool {
 
 /// Whether any step here, at any depth, can abstain: a model step with
 /// `abstain_if`, or a child ritual (which may hold one).
+/// Whether any step here, at any depth, could read a file whose digest a
+/// held write would pin (or calls a child ritual, which may).
+/// Whether running this operation records what it read from a file: the
+/// same test `run_operation` applies, made on the definition.
+fn op_observes_a_file(cfg: &crate::util::Config, o: &plan::Operation) -> bool {
+    let effect = o
+        .operation
+        .split_once('.')
+        .and_then(|(reagent, tool)| reagent::tool_meta(Some(cfg), reagent, tool))
+        .map_or("unknown", |t| t.effect);
+    matches!(effect, "read" | "unknown")
+        && (o.operation.starts_with("file.") || o.arguments.contains_key("path"))
+}
+
+fn may_observe_files(cfg: &crate::util::Config, steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step {
+        Step::Operation(o) => op_observes_a_file(cfg, o) || may_observe_files(cfg, &o.fallback),
+        Step::Ritual(_) => true,
+        Step::Model(m) => may_observe_files(cfg, &m.fallback),
+        Step::If(b) => {
+            may_observe_files(cfg, &b.then)
+                || may_observe_files(cfg, &b.otherwise)
+                || b.unknown.as_deref().is_some_and(|u| may_observe_files(cfg, u))
+        }
+        Step::Match(m) => {
+            m.cases.values().any(|b| may_observe_files(cfg, b)) || may_observe_files(cfg, &m.otherwise)
+        }
+        Step::Each(e) => may_observe_files(cfg, &e.steps),
+    })
+}
+
+/// Whether a step restored from a checkpoint could have read a file when it
+/// first ran. Steps that have not run yet read theirs in this run, and a
+/// write is not a reading.
+fn restored_observed_files(
+    cfg: &crate::util::Config,
+    steps: &[Step],
+    restored: &BTreeSet<&str>,
+) -> bool {
+    let was = |id: &Option<String>| id.as_deref().is_some_and(|id| restored.contains(id));
+    steps.iter().any(|step| match step {
+        Step::Operation(o) => {
+            was(&o.id) && (op_observes_a_file(cfg, o) || may_observe_files(cfg, &o.fallback))
+        }
+        Step::Ritual(r) => was(&r.id),
+        Step::Model(m) => was(&m.id) && may_observe_files(cfg, &m.fallback),
+        Step::If(b) => {
+            restored_observed_files(cfg, &b.then, restored)
+                || restored_observed_files(cfg, &b.otherwise, restored)
+                || b.unknown.as_deref().is_some_and(|u| restored_observed_files(cfg, u, restored))
+        }
+        Step::Match(m) => {
+            m.cases.values().any(|b| restored_observed_files(cfg, b, restored))
+                || restored_observed_files(cfg, &m.otherwise, restored)
+        }
+        Step::Each(e) => was(&e.id) && may_observe_files(cfg, &e.steps),
+    })
+}
+
 fn may_abstain(steps: &[Step]) -> bool {
     steps.iter().any(|step| match step {
         Step::Model(m) => m.model.abstain_if.is_some() || may_abstain(&m.fallback),

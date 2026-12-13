@@ -247,7 +247,9 @@ impl Core {
             if !sub.slim {
                 ev["data"] = data.clone();
             }
-            sub.tx.send(ev).is_ok()
+            // Never blocks the run that published it: a subscriber that
+            // is gone, or that has stopped reading, is dropped.
+            sub.tx.try_send(ev).is_ok()
         });
     }
 

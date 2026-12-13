@@ -576,3 +576,16 @@ mod iso_tests {
         assert_eq!(super::iso_minute(951_782_400_000), "2000-02-29T00:00Z");
     }
 }
+
+#[test]
+fn canonical_nested_unicode_fixed_vector() {
+    let v = serde_json::json!({"b":-42, "a":[true,null,{"z":"é","x":1}]});
+    assert_eq!(
+        canonical_json(&v),
+        r#"{"a":[true,null,{"x":1,"z":"é"}],"b":-42}"#
+    );
+    assert_eq!(
+        canonical_sha256(&v),
+        "7544ffdcab63fdf881639265027da54a1e2ea598ae3c3377f9c4d05ced1dfb1f"
+    );
+}

@@ -926,6 +926,7 @@ mod diff;
 mod expr;
 mod inputs;
 mod lint;
+pub use lint::{lint, return_dependencies};
 mod parse;
 mod template;
 mod types;
@@ -950,7 +951,6 @@ pub use parse::{
     decode_stored_value, definition_error, legacy_content_hash, parse_definition, parse_file,
     prepare_with_reader, Resolved, Resolver,
 };
-pub use lint::lint;
 pub use template::{render_template, render_value, render_value_sharing, template_refs, RenderBudget, TEMPLATE_REPEAT_BYTES};
 pub use types::{closed_obj, image_handle_type, nullable, Effect, Ty};
 pub use validate::{

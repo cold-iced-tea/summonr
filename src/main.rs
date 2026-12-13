@@ -3,8 +3,30 @@
 //! every other command is a thin client of its socket.
 
 pub(crate) use summonr_core::{
-    core, epitaph, keys, link, listen, outcome_exit, presence, ritual, rpc, store, tls, util,
+    epitaph, link, listen, outcome_exit, presence, rpc, tls,
 };
+
+pub(crate) use summonr_ritual::ritual;
+
+mod keys {
+    pub(crate) use summonr_authority::keys::{generate, grouped, FamiliarGrant, PublicKey};
+    pub(crate) use summonr_core::keys::{load, save_new};
+}
+
+mod util {
+    pub(crate) use summonr_core::util::{
+        ensure_private_dir, load_config, lookup_passwd, resolve_paths,
+    };
+    #[cfg(test)]
+    pub(crate) use summonr_proto::config::{AgentUserConfig, AgentsConfig};
+    pub(crate) use summonr_proto::config::{Config, McpAuthConfig, Paths};
+    pub(crate) use summonr_proto::util::{
+        canonical_json, did_you_mean, fmt_ago, fmt_cost_microusd, fmt_dur, fmt_duration_ms,
+        fmt_offset, hex, new_id, now_iso, now_ms, parse_duration, thousands,
+    };
+}
+#[cfg(test)]
+pub(crate) use summonr_core::core;
 
 mod cli;
 #[cfg(test)]

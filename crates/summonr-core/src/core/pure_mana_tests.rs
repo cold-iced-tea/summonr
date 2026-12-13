@@ -353,3 +353,21 @@ fn a_run_with_no_time_ends_at_the_owner_run_time_inside_a_slow_collection() {
     assert!(error(&run).contains("in step slow"), "{run}");
     assert!(took < std::time::Duration::from_secs(15), "stopped {took:?} after starting");
 }
+
+#[test]
+fn replay_nested_pure_loops_keeps_live_limits() {
+    for (time, expected) in [(None, "invalid"), (Some("1s"), "exhausted")] {
+        let h = Home::new("");
+        nested_pure_loops(&h, time);
+        let cassette = h.path("pure.json");
+        std::fs::write(&cassette, r#"{"cassette_version":2,"entries":[]}"#).unwrap();
+        let run = h.run(json!({"target":"nested","replay":cassette}));
+        assert_eq!(run["outcome"], expected, "{run}");
+        assert_eq!(spent(&h, &run), (Some(0), 0));
+        assert!(error(&run).contains(if time.is_some() {
+            "time limit"
+        } else {
+            "limits.data_bytes"
+        }));
+    }
+}

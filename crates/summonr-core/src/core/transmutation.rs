@@ -84,6 +84,8 @@ impl requests::Validate for StepDownReq {
 
 struct ObservedStats {
     runs_sampled: usize,
+    outcomes: BTreeMap<String, usize>,
+    eligible: usize,
     max_requests: u64,
     max_tokens: u64,
     max_cost_microusd: Option<u64>,
@@ -148,6 +150,38 @@ fn suggest_tightened_mana(current: &Mana, stats: &ObservedStats) -> Option<Mana>
     changed.then_some(next)
 }
 
+/// Include zero counts so missing telemetry and an unobserved outcome
+/// remain distinguishable. Preserve any additional stored outcome names.
+pub(super) fn outcome_counts() -> BTreeMap<String, usize> {
+    [
+        "returned",
+        "held",
+        "abstained",
+        "failed",
+        "exhausted",
+        "invalid",
+    ]
+    .into_iter()
+    .map(|name| (name.to_owned(), 0))
+    .collect()
+}
+
+pub(super) fn untouched_model_sites(def: &Ritual) -> Vec<Value> {
+    let mut sites = Vec::new();
+    let mut blocks = vec![def.finally.as_slice(), def.steps.as_slice()];
+    while let Some(steps) = blocks.pop() {
+        for step in steps {
+            if let Some(m) = &step.model {
+                if m.name.is_some() || m.one_of.is_some() {
+                    sites.push(json!({"step":step.id,"name":m.name,"one_of":m.one_of}));
+                }
+            }
+            blocks.extend(step.child_blocks());
+        }
+    }
+    sites
+}
+
 fn count_held_steps(def: &Ritual) -> usize {
     fn walk_count(steps: &[ritual::Step]) -> usize {
         let mut n = 0;
@@ -169,9 +203,9 @@ impl Core {
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
-                "SELECT inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended
+                "SELECT inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended, outcome
                  FROM summons
-                 WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL
+                 WHERE ritual=?1 AND version=?2 AND status='ended' AND parent IS NULL
                  ORDER BY ended DESC, id DESC
                  LIMIT ?3",
             )
@@ -192,11 +226,15 @@ impl Core {
                     r.get::<_, Option<u64>>(4)?,
                     r.get::<_, Option<u64>>(5)?,
                     duration_ms,
+                    r.get::<_, Option<String>>(8)?
+                        .unwrap_or_else(|| "unknown".into()),
                 ))
             })
             .map_err(storage_error)?;
 
+        let mut outcomes = outcome_counts();
         let mut runs_sampled = 0usize;
+        let mut eligible = 0;
         let mut max_requests = 0u64;
         let mut max_tokens = 0u64;
         let mut max_cost_microusd: Option<u64> = None;
@@ -207,7 +245,7 @@ impl Core {
         let mut deterministic = true;
 
         for row in rows {
-            let (inp, res, reqs, toks, cost, tc, dur) = row.map_err(storage_error)?;
+            let (inp, res, reqs, toks, cost, tc, dur, outcome) = row.map_err(storage_error)?;
             runs_sampled += 1;
             max_requests = max_requests.max(reqs);
             max_tokens = max_tokens.max(toks);
@@ -218,6 +256,11 @@ impl Core {
                 max_tool_calls = Some(max_tool_calls.unwrap_or(0).max(t));
             }
             max_duration_ms = max_duration_ms.max(dur);
+            *outcomes.entry(outcome.clone()).or_default() += 1;
+            if !matches!(outcome.as_str(), "returned" | "held") {
+                continue;
+            }
+            eligible += 1;
             if let Some(res_str) = res {
                 outputs.insert(res_str.clone());
                 if let Some(inp_str) = inp {
@@ -234,6 +277,8 @@ impl Core {
 
         Ok(ObservedStats {
             runs_sampled,
+            outcomes,
+            eligible,
             max_requests,
             max_tokens,
             max_cost_microusd,
@@ -339,7 +384,7 @@ impl Core {
             let has_baseline = self.baseline(&name, version)?.is_some();
 
             let mut signals: Vec<&'static str> = Vec::new();
-            let suggested_mana = if stats.runs_sampled >= min_runs {
+            let suggested_mana = if stats.eligible >= min_runs {
                 suggest_tightened_mana(&def.mana, &stats)
             } else {
                 None
@@ -352,7 +397,7 @@ impl Core {
                 .into_iter()
                 .collect();
             let ready_for_crystallization = exec_class == "model_dependent"
-                && stats.runs_sampled >= min_runs
+                && stats.eligible >= min_runs
                 && stats.deterministic_on_repeat_inputs;
             if ready_for_crystallization {
                 signals.push("crystallization");
@@ -362,7 +407,7 @@ impl Core {
             // can step down from a frontier model to a cheaper/local model via Alchemy assay
             // while keeping `abstain_if` / `hold` spillways intact.
             let ready_for_step_down = exec_class == "model_dependent"
-                && stats.runs_sampled >= min_runs
+                && stats.eligible >= min_runs
                 && !model_sites.is_empty();
             if ready_for_step_down {
                 signals.push("model_step_down");
@@ -395,6 +440,10 @@ impl Core {
                     "execution_class": exec_class,
                     "signals": signals,
                     "runs_sampled": stats.runs_sampled,
+                    "outcomes": stats.outcomes,
+                    "returned_or_held": stats.eligible,
+                    "untouched_model_sites": untouched_model_sites(&def),
+                    "paired_assay_verified": false,
                     "has_baseline": has_baseline,
                     "observed_max": {
                         "requests": stats.max_requests,
@@ -453,10 +502,10 @@ impl Core {
             )));
         };
         let stats = self.observed_stats(&ritual, version)?;
-        if stats.runs_sampled < min_runs {
+        if stats.eligible < min_runs {
             return Err(RpcErr::conflict(format!(
-                "ritual `{ritual}` v{version} has only {} Returned run(s); need at least {min_runs} to propose mana tightening",
-                stats.runs_sampled
+                "ritual `{ritual}` v{version} has only {} returned or held run(s); need at least {min_runs} to propose mana tightening",
+                stats.eligible
             )));
         }
         let Some(suggested) = suggest_tightened_mana(&def.mana, &stats) else {
@@ -501,10 +550,10 @@ impl Core {
             )));
         };
         let stats = self.observed_stats(&ritual, version)?;
-        if stats.runs_sampled < min_runs {
+        if stats.eligible < min_runs {
             return Err(RpcErr::conflict(format!(
-                "ritual `{ritual}` v{version} has only {} Returned run(s); need at least {min_runs} to propose model step-down",
-                stats.runs_sampled
+                "ritual `{ritual}` v{version} has only {} returned or held run(s); need at least {min_runs} to propose model step-down",
+                stats.eligible
             )));
         }
         if def.model.as_deref() == Some(target_model.as_str()) {
@@ -562,6 +611,9 @@ return:
         assert_eq!(list.len(), 1);
         let c = &list[0];
         assert_eq!(c["ritual"], "loose-classifier");
+        assert_eq!(c["outcomes"]["returned"], 3);
+        assert_eq!(c["outcomes"]["failed"], 0);
+        assert_eq!(c["paired_assay_verified"], false);
         let signals = c["signals"].as_array().unwrap();
         assert!(signals.contains(&json!("mana_tightening")));
         assert!(signals.contains(&json!("crystallization")));
@@ -644,6 +696,7 @@ mana: {requests: 5, tokens: 2000}
 steps:
   - id: ask
     model:
+      name: mock/keyword
       prompt: "${inputs.text}"
       schema:
         type: object
@@ -658,6 +711,18 @@ return:
             assert_eq!(r["outcome"], "returned");
         }
 
+        for outcome in ["failed", "invalid", "held", "abstained", "exhausted"] {
+            let run = home.run_to_end("triage-tributary", json!({"text":outcome}));
+            home.core
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE summons SET outcome=?1 WHERE id=?2",
+                    params![outcome, run["id"].as_str().unwrap()],
+                )
+                .unwrap();
+        }
         let scan = home
             .call("transmutation_candidates", json!({"ritual": "triage-tributary"}))
             .unwrap();
@@ -665,6 +730,15 @@ return:
         let signals = c["signals"].as_array().unwrap();
         assert!(signals.contains(&json!("model_step_down")), "{c}");
         assert_eq!(c["model_step_down"]["ready"], true);
+        assert_eq!(c["runs_sampled"], 8);
+        assert_eq!(c["returned_or_held"], 4);
+        assert_eq!(
+            c["outcomes"],
+            json!({
+                "returned":3, "held":1, "failed":1, "invalid":1, "abstained":1, "exhausted":1
+            })
+        );
+        assert_eq!(c["untouched_model_sites"][0]["step"], "ask");
         assert_eq!(c["model_step_down"]["current_model"], "mock/keyword");
 
         let drafted = home
@@ -674,6 +748,8 @@ return:
             )
             .unwrap();
         assert!(drafted["id"].is_string(), "{drafted}");
+        assert_eq!(drafted["proof_summary"]["outcomes"], c["outcomes"]);
+        assert_eq!(drafted["proof_summary"]["paired_assay_verified"], false);
 
         let accepted = home
             .call("proposal_accept", json!({"id": drafted["id"]}))
@@ -684,4 +760,30 @@ return:
         let (_, _, v2_def) = home.core.load_ritual("triage-tributary", Some(2)).unwrap().unwrap();
         assert_eq!(v2_def.model.as_deref(), Some("mock/echo"));
     }
+}
+
+#[test]
+fn nested_model_choices_survive_default_revision() {
+    let mut def = ritual::parse_file(
+        r#"
+ritual: chooser
+model: mock/keyword
+steps:
+  - if: "true"
+    then:
+      - id: named
+        model: {name: mock/keyword, prompt: hi}
+    else:
+      - id: dynamic
+        model: {one_of: [mock/keyword, mock/echo], choose: "${inputs.pick}", prompt: hi}
+finally:
+  - id: cleanup
+    model: {name: mock/echo, prompt: done}
+"#,
+    )
+    .unwrap();
+    let sites = untouched_model_sites(&def);
+    assert_eq!(sites.len(), 3);
+    def.model = Some("mock/echo".into());
+    assert_eq!(untouched_model_sites(&def), sites);
 }

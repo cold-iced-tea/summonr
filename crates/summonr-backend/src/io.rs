@@ -92,6 +92,11 @@ impl summonr_reagents::reagent::ToolIo for &dyn Io {
 /// The real backends and reagents.
 pub struct Live;
 
+#[cfg(test)]
+thread_local! {
+    static FILE_PROBES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
 impl Io for Live {
     fn chat(
         &self,
@@ -113,6 +118,10 @@ impl Io for Live {
         let (reagent, tool) = operation
             .split_once('.')
             .ok_or_else(|| reagent::Fail::Failed(format!("bad operation `{operation}`")))?;
+        #[cfg(test)]
+        if matches!(reagent, "file" | "sight") {
+            FILE_PROBES.set(FILE_PROBES.get() + 1);
+        }
         reagent::call(root, reagent, tool, args, auth)
     }
 }
@@ -870,6 +879,37 @@ mod tests {
             output: Some(output),
             error: None,
         }
+    }
+
+    #[test]
+    fn replay_read_digest_never_calls_live_files() {
+        let root = std::env::temp_dir().join(crate::util::new_id("replay"));
+        let root = root.to_str().unwrap();
+        let args = json!({"root":root,"path":"a"});
+        let grants = [reagent::need("file", "read_text", &[("root", root)], &[])];
+        let selected = Mutex::new(HashSet::new());
+        let auth = auth_with(&grants, &selected);
+        let replay = Replay::new(Cassette {
+            entries: vec![tool_entry(
+                "file.read_text",
+                args.clone(),
+                json!({"text":"recorded"}),
+            )],
+            ..Default::default()
+        });
+        FILE_PROBES.set(0);
+        let out = replay.call(None, "file.read_text", &args, &auth).unwrap();
+        assert_eq!(
+            cassette::read_digest("file.read_text", &out),
+            Some(crate::util::sha256_hex(b"recorded"))
+        );
+        assert_eq!(
+            cassette::read_digest("file.read_json", &json!({"value":1})),
+            None
+        );
+        assert_eq!(FILE_PROBES.get(), 0);
+        let _ = Live.call(None, "file.read_text", &args, &auth);
+        assert_eq!(FILE_PROBES.get(), 1);
     }
 
     #[test]

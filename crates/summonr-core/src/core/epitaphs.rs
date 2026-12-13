@@ -143,6 +143,18 @@ pub(super) fn write_pact_epitaph(tx: &rusqlite::Transaction, core: &crate::keys:
     Ok(())
 }
 
+// Fingerprint the stored binding, including exact JSON text. No plaintext
+// premise paths or arguments are added to the exported chain.
+fn petition_binding(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Value> {
+    db.query_row("SELECT operation,digest,unbound,evidence_digests,held_by,arguments FROM petitions WHERE id=?1", [id], |r| {
+        Ok(json!({
+            "operation":r.get::<_,String>(0)?, "digest":r.get::<_,Option<String>>(1)?,
+            "unbound":r.get::<_,i64>(2)?, "evidence_digests":r.get::<_,Option<String>>(3)?,
+            "held_by":r.get::<_,Option<String>>(4)?, "arguments":r.get::<_,String>(5)?
+        }))
+    })
+}
+
 /// Seal a post-run petition decision onto the epitaph chain inside the same
 /// transaction that records the decision.
 #[allow(clippy::too_many_arguments)]
@@ -171,11 +183,12 @@ pub(super) fn write_petition_epitaph(
     if let Some(c) = correction {
         payload["correction"] = c.clone();
     }
+    payload["binding"] = petition_binding(tx, petition_id)?;
     let payload = payload.to_string();
     let fp = fingerprint_part(tx, &run, "decision", payload.as_bytes())?;
     let audit_head = audit_head_in(tx)?;
     let mut body = json!({
-        "v": 2,
+        "v": 3,
         "kind": "petition",
         "run": run,
         "petition": petition_id,
@@ -279,6 +292,9 @@ fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Resul
             .as_deref()
             .map(|c| serde_json::from_str(c).unwrap_or_else(|_| json!(c)))
             .unwrap_or(Value::Null);
+    }
+    if body["v"] == 3 {
+        payload["binding"] = petition_binding(db, petition_id)?;
     }
     let payload = payload.to_string();
     let salt: Option<String> = db
@@ -979,7 +995,7 @@ impl Core {
             .cloned()
             .collect();
         let mut out = json!({
-            "ok": problem.is_none(), "checked": hashes.len(), "not_checkable": unchecked,
+            "ok": problem.is_none() && unexplained_missing.is_empty(), "checked": hashes.len(), "not_checkable": unchecked,
             "pruned": pruned_missing, "unexplained_missing": unexplained_missing,
             "problem": problem.map(|(seq, reason)| json!({"seq": seq, "reason": reason})),
             "witnesses": witnesses, "timestamps": timestamps,
@@ -1018,5 +1034,37 @@ impl Core {
             }
         }
         Ok(out)
+    }
+}
+
+#[test]
+fn legacy_petition_payloads_verify_without_binding_fields() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE petitions(id, summon, status, decided, result, decided_by, correction);
+         INSERT INTO petitions VALUES ('p','s','denied',42,'{}','owner',NULL);
+         CREATE TABLE epitaph_salts(run,part,salt);
+         INSERT INTO epitaph_salts VALUES ('petition:p','decision','00000000000000000000000000000000');",
+    ).unwrap();
+    for version in [1, 2] {
+        let mut payload = json!({"id":"p","summon":"s","status":"denied","decided":42,"result":{}});
+        let mut body = json!({"v":version,"petition":"p"});
+        if version == 2 {
+            payload["decided_by"] = json!("owner");
+            body["decided_by"] = json!("owner");
+        }
+        body["fingerprint"] = json!(epitaph::fingerprint(
+            &[0; 16],
+            payload.to_string().as_bytes()
+        ));
+        assert!(matches!(
+            recheck_petition(&db, "petition:p", &body),
+            Ok(Recheck::Matches)
+        ));
+        body["fingerprint"] = json!("changed");
+        assert!(matches!(
+            recheck_petition(&db, "petition:p", &body),
+            Ok(Recheck::Changed(_))
+        ));
     }
 }
