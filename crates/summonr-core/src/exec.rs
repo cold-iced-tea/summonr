@@ -2184,13 +2184,15 @@ impl Run {
             self.read_evidence.lock().unwrap().finish(&self.flow);
             // The steps after a condition (an assertion is one) run because
             // of how it came out: what it read is their premise too.
-            if matches!(s, Step::If(_) | Step::Match(_)) {
+            // Only in the ritual's own frame. Not yet carried: a condition
+            // inside a loop item, a child ritual or a fallback. The ledger
+            // names what was read by bare step id, which cannot tell a
+            // child's or an iteration's step from another of the same name,
+            // so a premise carried inside one item would reach the same
+            // step in every other; see not-built-yet.
+            if matches!(s, Step::If(_) | Step::Match(_)) && scope.frames.len() == 1 {
                 parent.deps.extend(self.flow.deps.iter().cloned());
             }
-            // Not yet carried: a condition inside a loop, a child ritual or
-            // a fallback. The ledger names what was read by bare step id,
-            // which cannot tell a child's or an iteration's step from
-            // another of the same name; see not-built-yet.
             if top_level {
                 self.checkpoint_top(&scope.frames[0], s, self.impure_count() != impure_before);
             }

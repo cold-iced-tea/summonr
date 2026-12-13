@@ -1669,10 +1669,12 @@ fn one_items_condition_is_not_a_premise_of_the_next_items_write() {
                 {"id":"read_a","operation":"file.read_text","arguments":{"root":root,"path":"a"}},
                 {"assert":"steps.read_a.output.text == 'old'"},
                 {"id":"rewrite","operation":"file.write_text","arguments":{"root":root,"path":"a","text":"new"}}],
-             "else":[
-                {"id":"read_b","operation":"file.read_text","arguments":{"root":root,"path":"b"}},
+             "else":[]},
+            // A step every item runs, after the condition.
+            {"id":"read_b","operation":"file.read_text","arguments":{"root":root,"path":"b"}},
+            {"if":"x == 'b'","then":[
                 {"id":"write","operation":"file.write_text","hold":true,
-                 "arguments":{"root":root,"path":"out","text":"${steps.read_b.output.text}"}}]}]}],
+                 "arguments":{"root":root,"path":"out","text":"${steps.read_b.output.text}"}}],"else":[]}]}],
         "reagents":{"file":{"select":["read_text","write_text"]}},
         "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
     h.call("grant",json!({"ritual":"item-premise","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
