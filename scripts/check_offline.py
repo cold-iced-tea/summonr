@@ -153,7 +153,13 @@ def main():
                 continue
             target = href.split('#')[0]
             assert (source.parent / target).exists(), (source, href)
-    print('PASS: offline compiler, signed proposal handoff, production MCP handoff, idempotency, user-only policy, HTTP boundaries, book links')
+
+    for script in ('scripts/check_crate_boundaries.py', 'scripts/test_pre_pr_fence.py'):
+        res = subprocess.run([sys.executable, '-B', str(ROOT / script)],
+                             text=True, capture_output=True, timeout=30)
+        assert res.returncode == 0, (script, res.returncode, res.stdout, res.stderr)
+
+    print('PASS: offline compiler, signed proposal handoff, production MCP handoff, idempotency, user-only policy, HTTP boundaries, book links, ward/fence self-tests')
 
 if __name__ == '__main__':
     main()

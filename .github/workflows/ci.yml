@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -26,6 +28,59 @@ jobs:
         run: cargo test --manifest-path panels/Cargo.toml -p panels-model --locked
       - name: Build
         run: cargo build --workspace --locked
+      - name: Crate boundaries & Ward DAG policy check
+        run: python3 -B scripts/check_crate_boundaries.py
+      - name: Pre-PR fence self-tests (Threats 1-5 & 7)
+        run: python3 -B scripts/test_pre_pr_fence.py
+      - name: Cache pinned scry & leyline binaries
+        if: vars.SCRY_REV != '' && vars.LEYLINE_REV != ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/arch-tools/bin
+          key: ${{ runner.os }}-arch-tools-${{ vars.SCRY_REV }}-${{ vars.LEYLINE_REV }}
+      - name: Provision pinned scry & leyline binaries
+        env:
+          SCRY_REPO: ${{ vars.SCRY_REPO }}
+          SCRY_REV: ${{ vars.SCRY_REV }}
+          LEYLINE_REPO: ${{ vars.LEYLINE_REPO }}
+          LEYLINE_REV: ${{ vars.LEYLINE_REV }}
+          ARCH_CHECK_ALLOW_UNPROVISIONED: ${{ vars.ARCH_CHECK_ALLOW_UNPROVISIONED }}
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="$HOME/.local/arch-tools"
+          mkdir -p "$TOOLS_DIR/bin"
+          export PATH="$TOOLS_DIR/bin:$PATH"
+          echo "$TOOLS_DIR/bin" >> "$GITHUB_PATH"
+
+          if ! command -v scry >/dev/null 2>&1 && [[ -n "${SCRY_REPO:-}" && -n "${SCRY_REV:-}" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              pkg-config \
+              libxkbcommon-dev \
+              libxkbcommon-x11-dev \
+              libwayland-dev \
+              libxcb1-dev \
+              libxcb-shape0-dev \
+              libxcb-xfixes0-dev \
+              libvulkan-dev \
+              libfontconfig1-dev
+            cargo install --git "$SCRY_REPO" --rev "$SCRY_REV" --locked --root "$TOOLS_DIR" scry
+          fi
+          if ! command -v leyline >/dev/null 2>&1 && [[ -n "${LEYLINE_REPO:-}" && -n "${LEYLINE_REV:-}" ]]; then
+            cargo install --git "$LEYLINE_REPO" --rev "$LEYLINE_REV" --locked --root "$TOOLS_DIR" leyline-cli
+          fi
+
+          if ! command -v scry >/dev/null 2>&1 || ! command -v leyline >/dev/null 2>&1; then
+            if [[ "${ARCH_CHECK_ALLOW_UNPROVISIONED:-}" == "true" ]]; then
+              echo "::warning::ARCH_CHECK_ALLOW_UNPROVISIONED=true explicitly set; skipping scripts/arch-check.sh because scry and/or leyline are not provisioned."
+            else
+              echo "::error::scry and/or leyline binaries are not provisioned (configure SCRY_REPO/SCRY_REV and LEYLINE_REPO/LEYLINE_REV, or set ARCH_CHECK_ALLOW_UNPROVISIONED=true to explicitly opt out)."
+              exit 2
+            fi
+          fi
+      - name: Pre-PR architectural fence (fail-closed)
+        if: vars.ARCH_CHECK_ALLOW_UNPROVISIONED != 'true'
+        run: scripts/arch-check.sh
       - name: Offline integration & book links
         run: python3 -B scripts/check_offline.py
       - name: Authority decision-path check
