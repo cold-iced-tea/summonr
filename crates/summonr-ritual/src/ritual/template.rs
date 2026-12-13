@@ -98,12 +98,81 @@ fn scalar_template_string(r: &[String], val: &Value) -> Result<String, String> {
     }
 }
 
+/// How many bytes one rendering may hold beyond the largest single value
+/// it refers to, unless the environment says otherwise (a run uses the
+/// owner's `limits.data_bytes`, which has the same default).
+pub const TEMPLATE_REPEAT_BYTES: usize = 1 << 20;
+
+/// Bounds what one rendering can allocate, at the one place every reference
+/// is substituted. The values a rendering copies in may together be as
+/// large as the largest single one of them (it already exists, at whatever
+/// size it has) plus the environment's `render_allowance`. So one large value may be
+/// passed on, with small ones beside it; a large value repeated, or two
+/// large values joined, is refused. Without it a template naming one large
+/// value a thousand times allocates a thousand copies, and each step that
+/// joins what came before doubles what the run holds.
+///
+/// The rule looks only at sizes, never at which reference named what: two
+/// paths to the same data and two different values of the same size are
+/// treated alike.
+///
+/// Several renderings whose results are kept together (the fields of one
+/// set of arguments) share one budget through `render_value_sharing`.
+#[derive(Default)]
+pub struct RenderBudget {
+    /// Bytes copied in so far.
+    total: usize,
+    /// The largest single value copied in.
+    largest: usize,
+}
+
+impl RenderBudget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn charge(&mut self, r: &[String], bytes: usize, allowance: usize) -> Result<(), String> {
+        self.total = self.total.saturating_add(bytes);
+        self.largest = self.largest.max(bytes);
+        if self.total > self.largest.saturating_add(allowance) {
+            return Err(format!(
+                "with `${{{}}}` this template holds more than {allowance} bytes beyond the largest value it refers to; refer to a large value once, and do not join two large values",
+                r.join(".")
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What every value costs to hold, whatever is in it: a list of a hundred
+/// thousand empty strings is not free to copy.
+const VALUE_NODE_BYTES: usize = std::mem::size_of::<Value>();
+
+/// Roughly the bytes a copy of a value allocates, without encoding it.
+fn value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => VALUE_NODE_BYTES,
+        Value::String(s) => VALUE_NODE_BYTES.saturating_add(s.len()),
+        Value::Array(a) => a.iter().map(value_bytes).fold(VALUE_NODE_BYTES, usize::saturating_add),
+        Value::Object(m) => m
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(value_bytes(v)))
+            .fold(VALUE_NODE_BYTES, usize::saturating_add),
+    }
+}
+
 /// A string that is exactly one `${ref}` yields the referenced typed value.
 /// Any other string has its references substituted as text (scalars only).
 pub fn render_template(s: &str, env: &dyn Env) -> Result<Value, String> {
+    render_template_within(s, env, &mut RenderBudget::new())
+}
+
+fn render_template_within(s: &str, env: &dyn Env, budget: &mut RenderBudget) -> Result<Value, String> {
     let parts = scan_template(s)?;
     if let Some(r) = single_template_ref(&parts) {
-        return env.lookup(r);
+        let val = env.lookup(r)?;
+        budget.charge(r, value_bytes(&val), env.render_allowance())?;
+        return Ok(val);
     }
     let mut out = String::new();
     for p in parts {
@@ -111,7 +180,10 @@ pub fn render_template(s: &str, env: &dyn Env) -> Result<Value, String> {
             TemplatePart::Lit(t) => out.push_str(&t),
             TemplatePart::Ref(r) => {
                 let val = env.lookup(&r)?;
-                out.push_str(&scalar_template_string(&r, &val)?);
+                // Into text a value costs exactly what it renders as.
+                let text = scalar_template_string(&r, &val)?;
+                budget.charge(&r, text.len(), env.render_allowance())?;
+                out.push_str(&text);
             }
         }
     }
@@ -119,21 +191,235 @@ pub fn render_template(s: &str, env: &dyn Env) -> Result<Value, String> {
 }
 
 pub fn render_value(v: &Value, env: &dyn Env) -> Result<Value, String> {
+    render_value_within(v, env, &mut RenderBudget::new())
+}
+
+/// `render_value` against a budget shared with other renderings.
+pub fn render_value_sharing(v: &Value, env: &dyn Env, budget: &mut RenderBudget) -> Result<Value, String> {
+    render_value_within(v, env, budget)
+}
+
+fn render_value_within(v: &Value, env: &dyn Env, budget: &mut RenderBudget) -> Result<Value, String> {
     Ok(match v {
-        Value::String(s) => render_template(s, env)?,
+        Value::String(s) => render_template_within(s, env, budget)?,
         Value::Array(a) => Value::Array(
             a.iter()
-                .map(|x| render_value(x, env))
+                .map(|x| render_value_within(x, env, budget))
                 .collect::<Result<_, _>>()?,
         ),
         Value::Object(m) => {
             let mut out = Map::new();
             for (k, x) in m {
-                out.insert(k.clone(), render_value(x, env)?);
+                out.insert(k.clone(), render_value_within(x, env, budget)?);
             }
             Value::Object(out)
         }
         other => other.clone(),
     })
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    /// Looks a path up in a value, reading list indices as numbers.
+    struct Tree(Value);
+    impl Env for Tree {
+        fn lookup(&self, path: &[String]) -> Result<Value, String> {
+            let mut cur = &self.0;
+            for seg in path {
+                cur = match cur {
+                    Value::Array(a) => a.get(seg.parse::<usize>().map_err(|e| e.to_string())?),
+                    other => other.get(seg.as_str()),
+                }
+                .ok_or_else(|| format!("no `{seg}`"))?;
+            }
+            Ok(cur.clone())
+        }
+    }
+
+    #[test]
+    fn another_spelling_of_a_list_index_is_the_same_reference() {
+        let env = Tree(json!({"items": ["x".repeat(TEMPLATE_REPEAT_BYTES)]}));
+        let spellings: Vec<Value> = (1..=8).map(|n| json!(format!("${{items.{}}}", "0".repeat(n)))).collect();
+        assert!(render_value(&json!(spellings), &env).is_err());
+    }
+
+    /// One large value may be passed on with small ones beside it; two
+    /// large values may not be joined, whichever they are.
+    #[test]
+    fn two_large_values_are_not_joined() {
+        let env = Tree(json!({"stages": {
+            "big": {"output": {"text": "x".repeat(4 * TEMPLATE_REPEAT_BYTES), "tag": "t"}},
+            "prev": {"output": {"text": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}}));
+        assert!(render_value(&json!("${stages.prev.output.text}${stages.prev.output.text}"), &env).is_err());
+        assert!(render_value(&json!("${stages.prev.output.text}${stages.big.output.text}"), &env).is_err());
+        assert!(render_value(&json!({"a": "${stages.prev.output.text}", "b": "${stages.big.output.text}"}), &env).is_err());
+        assert!(render_value(&json!("${stages.big.output.tag}: ${stages.big.output.text}"), &env).is_ok());
+    }
+
+    /// Whatever a loop variable or an input is called, and however much of
+    /// the environment one reference takes in, only sizes count.
+    #[test]
+    fn names_do_not_change_what_is_allowed() {
+        let env = Tree(json!({
+            "stages": "x".repeat(TEMPLATE_REPEAT_BYTES),
+            "inputs": {"a": "y".repeat(TEMPLATE_REPEAT_BYTES)}}));
+        assert!(render_value(&json!(["${stages}", "${stages}", "${stages}"]), &env).is_err());
+        assert!(render_value(&json!(["${inputs}", "${inputs}", "${inputs}"]), &env).is_err());
+        assert!(render_value(&json!(["${inputs}", "${inputs.a}", "${inputs.a}"]), &env).is_err());
+    }
+
+    /// What a chain of steps can hold grows by a fixed amount a step, not
+    /// by doubling: a step may not join two earlier large values.
+    #[test]
+    fn joining_what_came_before_does_not_double() {
+        let unit = TEMPLATE_REPEAT_BYTES;
+        let env = Tree(json!({"a": "x".repeat(unit), "b": "y".repeat(2 * unit), "c": "z".repeat(3 * unit)}));
+        // b + a is the largest plus the allowance: allowed, exactly.
+        assert!(render_template("${a}${b}", &env).is_ok());
+        assert!(render_template("${a}${b}${c}", &env).is_err());
+        assert!(render_template("${b}${c}", &env).is_err());
+    }
+
+    /// A small part of one value pays nothing toward repeating another.
+    #[test]
+    fn an_unused_remainder_of_one_root_does_not_pay_for_another() {
+        let env = Tree(json!({"stages": {
+            "a": {"output": {"tag": "", "text": "x".repeat(4 * TEMPLATE_REPEAT_BYTES)}},
+            "b": {"output": {"tag": "", "text": "x".repeat(4 * TEMPLATE_REPEAT_BYTES)}},
+            "c": {"output": {"text": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}}));
+        let grown = json!("${stages.a.output.tag}${stages.b.output.tag}${stages.c.output.text}${stages.c.output.text}");
+        assert!(render_value(&grown, &env).is_err());
+    }
+
+    /// The same references in either order render alike.
+    #[test]
+    fn the_order_of_fields_does_not_decide_the_outcome() {
+        let env = Tree(json!({"inputs": {"big": "x".repeat(TEMPLATE_REPEAT_BYTES)}}));
+        let mut budget = RenderBudget::new();
+        render_value_sharing(&json!("prefix ${inputs.big}"), &env, &mut budget).unwrap();
+        render_value_sharing(&json!("${inputs.big}"), &env, &mut budget).unwrap();
+        let mut budget = RenderBudget::new();
+        render_value_sharing(&json!("${inputs.big}"), &env, &mut budget).unwrap();
+        render_value_sharing(&json!("prefix ${inputs.big}"), &env, &mut budget).unwrap();
+    }
+
+    /// Nothing but the reference itself is read to measure it.
+    #[test]
+    fn a_withheld_root_is_not_looked_up() {
+        struct Abstained(std::cell::Cell<usize>);
+        impl Env for Abstained {
+            fn lookup(&self, path: &[String]) -> Result<Value, String> {
+                if path.len() == 3 && path[2] == "status" {
+                    return Ok(json!("abstained"));
+                }
+                self.0.set(self.0.get() + 1);
+                Err("withheld".into())
+            }
+            fn withheld(&self, path: &[String]) -> bool {
+                path.len() != 3 || path[2] != "status"
+            }
+        }
+        let env = Abstained(std::cell::Cell::new(0));
+        assert_eq!(render_value(&json!("${steps.ask.status}"), &env).unwrap(), json!("abstained"));
+        assert_eq!(env.0.get(), 0, "the whole step was read to size a status read");
+    }
+
+    #[test]
+    fn a_value_and_a_part_of_it_are_the_same_data() {
+        let env = Tree(json!({"inputs": {"x": {"a": "x".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}));
+        assert!(render_value(&json!({"left": "${inputs.x}", "right": "${inputs.x.a}"}), &env).is_err());
+    }
+
+    #[test]
+    fn a_list_of_empty_strings_is_not_free_to_repeat() {
+        let env = Tree(json!({"items": vec![""; 100_000]}));
+        let many: Vec<Value> = (0..1000).map(|_| json!("${items}")).collect();
+        assert!(render_value(&json!(many), &env).is_err());
+    }
+
+    #[test]
+    fn a_number_in_text_costs_what_it_renders_as() {
+        let env = Tree(json!({"n": 1, "big": 1234567890123456789u64}));
+        // About 128 KiB of text: well inside the allowance.
+        assert!(render_template(&"${n}".repeat(131_074), &env).is_ok());
+        // Sixty thousand nineteen-digit numbers are over a megabyte.
+        assert!(render_template(&"${big}".repeat(60_000), &env).is_err());
+    }
+
+    #[test]
+    fn renderings_kept_together_share_one_budget() {
+        let env = Tree(json!({"payload": "x".repeat(TEMPLATE_REPEAT_BYTES)}));
+        let mut budget = RenderBudget::new();
+        let mut kept = Vec::new();
+        let mut refused = false;
+        for _ in 0..8 {
+            match render_value_sharing(&json!("${payload}"), &env, &mut budget) {
+                Ok(v) => kept.push(v),
+                Err(_) => {
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(refused, "kept {} copies", kept.len());
+    }
+
+    struct One(Value);
+    impl Env for One {
+        fn lookup(&self, _path: &[String]) -> Result<Value, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_large_value_may_be_used_once_at_any_size() {
+        let big = "x".repeat(4 * TEMPLATE_REPEAT_BYTES);
+        let env = One(json!(big));
+        assert_eq!(render_value(&json!({"a": "${v}"}), &env).unwrap()["a"], json!(big));
+        let text = render_template("see: ${v}", &env).unwrap();
+        assert_eq!(text.as_str().unwrap().len(), big.len() + 5);
+    }
+
+    #[test]
+    fn repeating_a_large_value_is_refused() {
+        let env = One(json!("x".repeat(TEMPLATE_REPEAT_BYTES)));
+        // Twice is the largest value and the allowance, exactly.
+        assert!(render_template("${v}${v}", &env).is_ok());
+        let err = render_template("${v}${v}${v}", &env).unwrap_err();
+        assert!(err.contains("`${v}`") && err.contains("refer to a large value once"), "{err}");
+        // The same across the fields of one rendering, typed values included.
+        let many: Vec<Value> = (0..1000).map(|_| json!("${v}")).collect();
+        assert!(render_value(&json!({"all": many}), &env).is_err());
+        let nested = One(json!({"k": ["y".repeat(TEMPLATE_REPEAT_BYTES)]}));
+        assert!(render_value(&json!(["${v}", "${v}", "${v}"]), &nested).is_err());
+    }
+
+    /// A run's environment carries the owner's data limit as its allowance.
+    #[test]
+    fn the_environment_sets_the_allowance() {
+        struct Roomy(Tree);
+        impl Env for Roomy {
+            fn lookup(&self, path: &[String]) -> Result<Value, String> {
+                self.0.lookup(path)
+            }
+            fn render_allowance(&self) -> usize {
+                4 * TEMPLATE_REPEAT_BYTES
+            }
+        }
+        let tree = || Tree(json!({"a": "x".repeat(2 * TEMPLATE_REPEAT_BYTES), "b": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}));
+        let both = json!({"values": "${a}", "against": "${b}"});
+        assert!(render_value(&both, &tree()).is_err());
+        assert!(render_value(&both, &Roomy(tree())).is_ok());
+        assert!(render_value(&json!(["${a}", "${a}", "${b}", "${b}"]), &Roomy(tree())).is_err());
+    }
+
+    #[test]
+    fn small_values_repeat_freely() {
+        let env = One(json!("ab"));
+        let many: Vec<Value> = (0..10_000).map(|_| json!("${v}-${v}")).collect();
+        assert_eq!(render_value(&json!(many), &env).unwrap().as_array().unwrap().len(), 10_000);
+    }
 }
 

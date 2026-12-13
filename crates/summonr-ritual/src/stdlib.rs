@@ -866,10 +866,14 @@ fn path_parts(path: &str) -> Result<Value, String> {
     Ok(json!({"parent": parent, "leaf": leaf, "segments": segments}))
 }
 
-struct ItemEnv(Value);
+/// One item's bindings, and the data limit of the call it is part of.
+struct ItemEnv(Value, usize);
 impl Env for ItemEnv {
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
         ritual::descend(self.0.clone(), path, path)
+    }
+    fn render_allowance(&self) -> usize {
+        self.1
     }
 }
 
@@ -917,7 +921,7 @@ pub fn collection_with_limit(
         if let Some(tick) = tick {
             tick()?;
         }
-        let env = ItemEnv(json!({"item":item,"index":index,"acc":acc,"params":params}));
+        let env = ItemEnv(json!({"item":item,"index":index,"acc":acc,"params":params}), limit);
         let output = if let Some(expr) = &predicate {
             ritual::eval_with_limit(expr, &env, limit).map_err(invalid)?
         } else {
@@ -2242,9 +2246,21 @@ mod tests {
         .is_err());
         assert!(run("slice", json!({"values":[1],"start":0,"end":2})).is_err());
     }
+    /// An item template may hold what the call's data limit allows, as a
+    /// step's own arguments may.
+    #[test]
+    fn an_item_template_has_the_calls_data_limit_as_its_allowance() {
+        let half = vec!["x".repeat(1000); 1100];
+        let call = json!({"values": [{"l": half, "r": half}], "operation": "data.concat",
+            "arguments": {"left": "${item.l}", "right": "${item.r}"}});
+        let err = collection_with_limit("map", &call, None, ritual::TEMPLATE_REPEAT_BYTES).unwrap_err();
+        assert!(err.message().contains("refer to a large value once"), "{}", err.message());
+        assert!(collection_with_limit("map", &call, None, 4 * ritual::TEMPLATE_REPEAT_BYTES).is_ok());
+    }
+
     #[test]
     fn comparisons_preserve_large_integer_literals() {
-        let env = ItemEnv(json!({}));
+        let env = ItemEnv(json!({}), ritual::TEMPLATE_REPEAT_BYTES);
         for expression in [
             "9007199254740993 > 9007199254740992",
             "-2 < -1",
