@@ -793,7 +793,28 @@ impl Core {
             }
             // The owner selects the required claims. Neither the petition arguments nor
             // a model's previous verification result can waive this live check.
-            if let Some(required) = self.cfg.petitions.leyline_claims.get(&step_ritual) {
+            // A write held inside a child ritual is the calling ritual's write
+            // too: the claims of every ritual up the chain of calls apply,
+            // not only those of the one the step is written in.
+            let mut guarded = vec![step_ritual.clone()];
+            {
+                let db = self.db.lock().unwrap();
+                let mut at = pet.summon.clone();
+                for _ in 0..64 {
+                    let parent: Option<String> = db
+                        .query_row("SELECT parent FROM summons WHERE id=?1", params![at], |row| row.get(0))
+                        .map_err(|e| Fail::Failed(e.to_string()))?;
+                    let Some(parent) = parent else { break };
+                    let ritual: String = db
+                        .query_row("SELECT ritual FROM summons WHERE id=?1", params![parent], |row| row.get(0))
+                        .map_err(|e| Fail::Failed(e.to_string()))?;
+                    if !guarded.contains(&ritual) {
+                        guarded.push(ritual);
+                    }
+                    at = parent;
+                }
+            }
+            for required in guarded.iter().filter_map(|ritual| self.cfg.petitions.leyline_claims.get(ritual)) {
                 let stale = || Fail::Stale {
                     current: None,
                     message: "Leyline claims are stale, suspended or unverifiable".into(),
