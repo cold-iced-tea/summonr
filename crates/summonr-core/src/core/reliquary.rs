@@ -591,41 +591,52 @@ impl Core {
             }
         }
 
-        // Inscribe missing or changed rituals in topological order (children first, root last).
+        // Inscribe missing or changed rituals in topological order (children
+        // first, root last), and record the author's evidence, as one
+        // change: a pack is saved whole or not at all.
         let now = now_ms();
-        for pr in &all_rituals {
-            if let Some((existing_v, existing_h, _)) = self.load_ritual(&pr.name, None)? {
-                if existing_h == pr.hash {
-                    inscribed.push(json!({"ritual": pr.name, "version": existing_v, "hash": existing_h, "status": "unchanged"}));
-                    continue;
+        let mut reactivated_total = 0usize;
+        self.db.tx(|tx| {
+            for pr in &all_rituals {
+                if let Some((existing_v, existing_h, _)) = Store::ritual_in(tx, &pr.name, None)? {
+                    if existing_h == pr.hash {
+                        inscribed.push(json!({"ritual": pr.name, "version": existing_v, "hash": existing_h, "status": "unchanged"}));
+                        continue;
+                    }
                 }
+                let next_v = Store::next_ritual_version(tx, &pr.name)?;
+                let def_json = serde_json::to_string(&pr.definition).unwrap_or_default();
+                tx.execute(
+                    "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![pr.name, next_v, pr.hash, def_json, now],
+                )?;
+                // Grants never travel, but ones made here for this same
+                // content earlier apply to it again.
+                let reactivated = Store::grant_bindings(tx, &pr.name)?
+                    .iter()
+                    .filter(|(_, bound)| bound.as_deref() == Some(pr.hash.as_str()))
+                    .count();
+                reactivated_total += reactivated;
+                inscribed.push(json!({"ritual": pr.name, "version": next_v, "hash": pr.hash,
+                    "status": "inscribed", "reactivated_grants": reactivated}));
             }
-            let db = self.db.lock().unwrap();
-            let next_v = Store::next_ritual_version(&db, &pr.name)?;
-            let def_json = serde_json::to_string(&pr.definition).unwrap_or_default();
-            self.persisted(db.execute(
-                "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![pr.name, next_v, pr.hash, def_json, now],
-            ));
-            inscribed.push(json!({"ritual": pr.name, "version": next_v, "hash": pr.hash, "status": "inscribed"}));
-        }
-
-        // Record author-claimed evidence separately from local baselines.
-        for ev in &pack.manifest.evidence {
-            let ev_json = serde_json::to_string(ev).unwrap_or_default();
-            self.persisted(self.db.lock().unwrap().execute(
-                "INSERT OR REPLACE INTO reliquary_evidence (ritual, version, author_key, pack_hash, evidence_json, imported)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    ev.ritual,
-                    ev.version,
-                    pack.manifest.author_key,
-                    pack.manifest_hash,
-                    ev_json,
-                    now,
-                ],
-            ));
-        }
+            for ev in &pack.manifest.evidence {
+                let ev_json = serde_json::to_string(ev).unwrap_or_default();
+                tx.execute(
+                    "INSERT OR REPLACE INTO reliquary_evidence (ritual, version, author_key, pack_hash, evidence_json, imported)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        ev.ritual,
+                        ev.version,
+                        pack.manifest.author_key,
+                        pack.manifest_hash,
+                        ev_json,
+                        now,
+                    ],
+                )?;
+            }
+            Ok(())
+        })?;
 
         // Compute missing grants on the root ritual (grants never travel).
         let grants = self.grants_for(&pack.manifest.root.name, &pack.manifest.root.hash)?;
@@ -651,6 +662,7 @@ impl Core {
             "missing_grants": missing,
             "author_claimed_evidence": pack.manifest.evidence.len(),
             "grants_transferred": false,
+            "reactivated_grants": reactivated_total,
         }))
     }
 
@@ -775,7 +787,31 @@ mod tests {
         assert!(b.load_ritual("root", None).unwrap().is_some());
         assert!(b.grants_for("root", &b.load_ritual("root", None).unwrap().unwrap().1).unwrap().is_empty());
         assert_eq!(imp["missing_grants"].as_array().unwrap().len(), 1);
+        assert_eq!(imp["reactivated_grants"], 0, "{imp}");
 
+        // B grants the imported root, moves on to its own version, then
+        // imports the pack again over it: the grant made for the pack's
+        // content applies again, and the import says so.
+        b.grant(json!({"ritual": "root", "scopes": [{"reagent": "mail", "select": ["locate"]}]}))
+            .unwrap();
+        let own_path = tmp.join("root-own.yaml");
+        std::fs::write(
+            &own_path,
+            std::fs::read_to_string(&parent_path).unwrap().replace("ritual: root\n", "ritual: root\ndescription: B's own\n"),
+        )
+        .unwrap();
+        b.inscribe(json!({"path": own_path.to_str().unwrap(), "replace": true})).unwrap();
+        assert!(b.grants_for("root", &b.load_ritual("root", None).unwrap().unwrap().1).unwrap().is_empty());
+        let again = b
+            .reliquary_import(json!({
+                "file": pack_file.to_str().unwrap(),
+                "key": a.key.public().text(),
+                "replace": true,
+            }))
+            .unwrap();
+        assert_eq!(again["reactivated_grants"], 1, "{again}");
+        assert_eq!(again["inscribed"][1]["reactivated_grants"], 1, "{again}");
+        assert_eq!(b.grants_for("root", &b.load_ritual("root", None).unwrap().unwrap().1).unwrap().len(), 1);
     }
 
     fn tempfile_dir(label: &str) -> crate::store::test_support::TempDir {

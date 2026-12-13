@@ -35,11 +35,16 @@ pub(crate) fn inscribe_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     )
                 })
             }
-            .and_then(|mut d| {
+            .map(|mut d| {
                 if op.replace && op.confirm && d["unchanged"] != true && d["inscribed"].is_null() {
                     let ritual_name = s(&d, "ritual").to_string();
                     let hash = s(&d, "hash").to_string();
-                    if !ritual_name.is_empty() && !hash.is_empty() {
+                    // The save is done by now. A confirmation that fails
+                    // must not hide what the save reported.
+                    if let Err(e) = (|| -> Result<(), rpc::RpcErr> {
+                        if ritual_name.is_empty() || hash.is_empty() {
+                            return Ok(());
+                        }
                         let preview = client.call("grant_confirm", json!({"ritual": ritual_name}))?;
                         let has_pending = preview["pending"].as_array().is_some_and(|a| !a.is_empty());
                         let has_open_targets = preview["open_target_steps"]
@@ -64,11 +69,19 @@ pub(crate) fn inscribe_command(op: &Op, client: &mut rpc::Client) -> i32 {
                         } else if has_pending {
                             d["grants_pending_confirm"] = preview["confirm_command"].clone();
                         }
+                        Ok(())
+                    })() {
+                        d["grants_confirm_error"] = json!(e.message);
                     }
                 }
-                Ok(d)
+                d
             });
-            finish(res, json_out, |d| match d["inscribed"].as_array() {
+            crate::cli::output::finish_with_exit(
+                res,
+                json_out,
+                // Saved, but the confirmation asked for did not happen.
+                |d| i32::from(!d["grants_confirm_error"].is_null()),
+                |d| match d["inscribed"].as_array() {
                 // A directory, children first.
                 Some(all) => {
                     for r in all {
@@ -108,6 +121,9 @@ pub(crate) fn inscribe_command(op: &Op, client: &mut rpc::Client) -> i32 {
                         );
                     } else if let Some(cmd) = d["grants_pending_confirm"].as_str() {
                         row("grants", &format!("authority changed; confirm with `{cmd}`"));
+                    }
+                    if let Some(why) = d["grants_confirm_error"].as_str() {
+                        row("grants", &format!("saved, but not confirmed: {why}"));
                     }
                     effects(&d["effects"]);
                     print_warnings(&d["warnings"]);

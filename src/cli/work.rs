@@ -3,7 +3,7 @@ use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{bold, paint, Ink};
 use crate::util::{self, fmt_ago, Paths};
-use crate::{core, finish, row, rubric, s};
+use crate::{core, count, finish, row, rubric, s};
 use serde_json::{json, Value};
 
 
@@ -315,6 +315,16 @@ pub(crate) fn reliquary_command(op: &Op, client: &mut Client) -> i32 {
             );
             for r in d["inscribed"].as_array().into_iter().flatten() {
                 println!("  {} v{} ({})", s(r, "ritual"), r["version"], s(r, "status"));
+                let again = r["reactivated_grants"].as_u64().unwrap_or(0);
+                if again > 0 {
+                    println!(
+                        "  {} {} made here for this same content earlier {} again; review with `summonr allow list {}`",
+                        paint(Ink::Gold, "!"),
+                        count(again, "grant", "grants"),
+                        if again == 1 { "applies" } else { "apply" },
+                        s(r, "ritual")
+                    );
+                }
             }
             for m in d["missing_grants"].as_array().into_iter().flatten() {
                 println!("  {} missing grant: {}", paint(Ink::Gold, "!"), m.as_str().unwrap_or(""));

@@ -273,3 +273,46 @@ fn refused_while_a_pact_in_force_pins_it() {
     h.core.db.lock().unwrap().execute("UPDATE pacts SET state='ended' WHERE id='pc-1'", []).unwrap();
     h.call("ritual_remove", json!({"name": RECEIPT})).unwrap();
 }
+
+/// Removing the latest version makes the one before it current, with the
+/// grants made for it: the removal says so.
+#[test]
+fn removing_the_latest_version_says_which_grants_apply_again() {
+    let h = Home::new("");
+    let dir = h.root.join("efface-back");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let save = |text: &str, replace: bool| {
+        let def = json!({
+            "ritual": "back-again",
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "out.txt", "text": text}}],
+        });
+        let path = h.root.join(format!("{}.json", new_id("r")));
+        std::fs::write(&path, def.to_string()).unwrap();
+        h.call("inscribe", json!({"path": path.to_str().unwrap(), "replace": replace})).unwrap()
+    };
+    let first = save("first", false);
+    h.grant_file_write("back-again", root, None);
+    let second = save("second", true);
+    assert!(h.core.grants_for("back-again", second["hash"].as_str().unwrap()).unwrap().is_empty());
+
+    let out = h.call("ritual_remove", json!({"name": "back-again", "version": 2})).unwrap();
+    assert_eq!(out["latest"], 1, "{out}");
+    assert_eq!(out["reactivated_grants"], 1, "{out}");
+    assert!(
+        out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("applies again")),
+        "{out}"
+    );
+    assert_eq!(h.core.grants_for("back-again", first["hash"].as_str().unwrap()).unwrap().len(), 1);
+}
+
+/// Removing an older version changes nothing about which grants apply.
+#[test]
+fn removing_an_older_version_reactivates_nothing() {
+    let h = receipt_home();
+    assert_eq!(new_version(&h, "second"), 2);
+    let out = h.call("ritual_remove", json!({"name": RECEIPT, "version": 1})).unwrap();
+    assert_eq!(out["reactivated_grants"], 0, "{out}");
+}
