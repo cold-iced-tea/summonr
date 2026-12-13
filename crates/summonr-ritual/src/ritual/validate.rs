@@ -2847,6 +2847,7 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
         handled: std::collections::BTreeSet<String>,
         handled_failed: std::collections::BTreeSet<String>,
         handled_invalid: std::collections::BTreeSet<String>,
+        envelope_vars: BTreeMap<String, String>,
     }
 
     impl State<'_> {
@@ -2916,18 +2917,23 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
                 if let Some(path) = s.arguments.as_ref().and_then(|a| a.get("path")).and_then(Value::as_str) {
                     if path == "/error" || path.ends_with("/error") {
                         // Only an error read out of a loop's own items says
-                        // anything about that loop.
-                        let mut from = Vec::new();
-                        if let Some(value) = s.arguments.as_ref().and_then(|a| a.get("value")) {
-                            collect_value_refs(value, &mut from);
-                        }
-                        for p in &from {
-                            if p.first().map(String::as_str) == Some("steps")
-                                && p.get(2).map(String::as_str) == Some("output")
-                            {
-                                if let Some(target) = p.get(1) {
-                                    st.handled.insert(target.clone());
-                                }
+                        // anything about that loop: the value read is one
+                        // reference and nothing else, to the loop's `output`
+                        // or to a variable that walks it.
+                        let value = s.arguments.as_ref().and_then(|a| a.get("value")).and_then(Value::as_str);
+                        let lone = value
+                            .map(str::trim)
+                            .filter(|v| v.starts_with("${") && v.find('}') == Some(v.len() - 1))
+                            .and_then(|v| template_refs(v).ok())
+                            .and_then(|refs| refs.into_iter().next());
+                        if let Some(p) = lone {
+                            let target = if p.first().map(String::as_str) == Some("steps") {
+                                (p.get(2).map(String::as_str) == Some("output")).then(|| p.get(1).cloned()).flatten()
+                            } else {
+                                p.first().and_then(|var| st.envelope_vars.get(var).cloned())
+                            };
+                            if let Some(target) = target {
+                                st.handled.insert(target);
                             }
                         }
                     }
@@ -2961,8 +2967,14 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
             };
             let mut child_vars = var_deps.clone();
             if let Some(each) = &s.each {
-                if let Some((var, _)) = each.split_once(" in ") {
+                if let Some((var, src)) = each.split_once(" in ") {
                     let vname = var.trim().to_string();
+                    // A variable that walks a loop's `output` is one of its
+                    // item envelopes, error included; any other is not.
+                    match src.trim().strip_prefix("steps.").and_then(|r| r.strip_suffix(".output")) {
+                        Some(id) if !id.contains('.') => st.envelope_vars.insert(vname.clone(), id.to_string()),
+                        _ => st.envelope_vars.remove(&vname),
+                    };
                     if !vname.is_empty() && !step_deps.is_empty() {
                         child_vars.entry(vname).or_default().extend(step_deps.iter().cloned());
                     }
@@ -2991,6 +3003,7 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
         handled: std::collections::BTreeSet::new(),
         handled_failed: std::collections::BTreeSet::new(),
         handled_invalid: std::collections::BTreeSet::new(),
+        envelope_vars: BTreeMap::new(),
     };
     let empty_set = std::collections::BTreeSet::new();
     let empty_vars = BTreeMap::new();

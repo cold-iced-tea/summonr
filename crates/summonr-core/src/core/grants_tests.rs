@@ -4373,6 +4373,19 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
     let err = home.call("compile", json!({"definition": serde_json::to_string(&def).unwrap()})).unwrap_err().message;
     assert!(err.contains("but not `steps.scan.counts.invalid`"), "{err}");
 
+    // Nor does one that merely has the loop's items beside what it reads.
+    def["steps"][1]["arguments"]["value"] =
+        json!({"error": "${steps.scan.counts.failed}", "unrelated": "${steps.scan.output}"});
+    let err = home.call("compile", json!({"definition": serde_json::to_string(&def).unwrap()})).unwrap_err().message;
+    assert!(err.contains("but not `steps.scan.counts.invalid`"), "{err}");
+    // Reading each item's own error does, directly or through a loop over the items.
+    let mut def = bad.clone();
+    def["ritual"] = json!("every-error");
+    def["steps"].as_array_mut().unwrap().push(json!({"id": "errors", "each": "item in steps.scan.output", "steps": [
+        {"id": "reason", "operation": "data.get", "arguments": {"value": "${item}", "path": "/error"}}]}));
+    def["return"] = json!({"items": "${steps.scan.values}", "errors": "${steps.errors.values}"});
+    home.call("compile", json!({"definition": serde_json::to_string(&def).unwrap()})).unwrap();
+
     // Two loops with one id in different scopes cannot handle each other's counts.
     let inner = |id: &str, count: &str| json!({"id": id, "each": "g in inputs.rows", "steps": [
         {"id": "scan", "each": "r in inputs.rows", "on_failure": "continue", "steps": [
