@@ -1283,7 +1283,14 @@ impl Run {
         if self.def.finally.is_empty() {
             return fin;
         }
-        self.run_finally(fin, main_steps.as_deref(), &mut scope)
+        let fin = self.run_finally(fin, main_steps.as_deref(), &mut scope);
+        // Cleanup can end the run too: what it depended on is what the
+        // caller goes on because of.
+        if scope.frames[0].partial_failure_sticky || scope.frames[0].partial_failure_control {
+            self.body_partial_failure_sticky = true;
+            self.body_partial_failure = true;
+        }
+        fin
     }
 
     /// Per-item accounting from any iteration, so a partial batch can never
@@ -1881,6 +1888,11 @@ impl Run {
                     if cond_abstain {
                         self.mark_abstain_work();
                     }
+                    // Before it is read: a condition that cannot be read
+                    // fails the frame on what it depended on.
+                    if scope.expr_is_partial_failure(&s.condition) {
+                        self.mark_partial_failure_work();
+                    }
                     let truth = ritual::eval_truth(&s.condition, scope, self.core.cfg.data_bytes())
                         .map_err(Fail::Failed)?;
                     if truth == ritual::Truth::Unknown {
@@ -1992,6 +2004,9 @@ impl Run {
                         }
                         m.otherwise.iter().for_each(|st| frame_ids(st, &mut ids));
                         scope.frames.last_mut().unwrap().abstain_steps.extend(ids);
+                    }
+                    if scope.expr_is_partial_failure(&m.value) {
+                        self.mark_partial_failure_work();
                     }
                     let val = match ritual::eval_with_limit(
                         &m.value,
@@ -3477,6 +3492,7 @@ impl Run {
             || (s.literal.is_none() && scope.path_is_partial_failure(path));
         let prev_each_pf = scope.frames.last().unwrap().partial_failure_control;
         if source_pf {
+            self.mark_partial_failure_work();
             scope.frames.last_mut().unwrap().partial_failure_control = true;
             if !id.is_empty() {
                 scope
@@ -3529,6 +3545,12 @@ impl Run {
         let abstain_before_items = self.abstain_work_count();
         let partial_before_items = self.partial_failure_work_count();
         let resumed_abstain = resume_from > 0 && may_abstain(body);
+        // Items restored from checkpoints say nothing of a partial failure
+        // inside them: when the body could have had one, they did.
+        let resumed_pf = resume_from > 0 && may_have_continue_loop(body);
+        if resumed_pf {
+            self.mark_partial_failure_work();
+        }
         if resumed_abstain {
             // So a `finally` after a failure sees it, as it would have in
             // the run that was interrupted.
@@ -3571,8 +3593,9 @@ impl Run {
                 if !frame.model_tainted_steps.is_empty() || self.model_work_count() != work_before {
                     any_item_tainted = true;
                 }
-                if !frame.partial_failure_steps.is_empty() {
+                if !frame.partial_failure_steps.is_empty() || frame.partial_failure_sticky {
                     any_item_pf = true;
+                    self.mark_partial_failure_work();
                 }
                 if let Some(f) = self.record_batch_item(
                     impure_before, &id, s.keep.as_deref(), top_level, keep_going, &mut items, label, frame, ran,
@@ -3659,8 +3682,9 @@ impl Run {
                     if !frame.model_tainted_steps.is_empty() || self.model_work_count() != work_before {
                         any_item_tainted = true;
                     }
-                    if !frame.partial_failure_steps.is_empty() {
+                    if !frame.partial_failure_steps.is_empty() || frame.partial_failure_sticky {
                         any_item_pf = true;
+                        self.mark_partial_failure_work();
                     }
                     if let Some(f) = self.record_batch_item(
                         impure_before,
@@ -3723,7 +3747,7 @@ impl Run {
         // The same for a partial failure inside the items of a loop that
         // stops on failure, or in what the loop ran over.
         let loop_partial_work = self.partial_failure_work_count() != partial_before_items;
-        scope.frames.last_mut().unwrap().partial_failure_sticky |= source_pf || (!keep_going && loop_partial_work);
+        scope.frames.last_mut().unwrap().partial_failure_sticky |= source_pf || (!keep_going && (loop_partial_work || resumed_pf));
         if (source_abstain || resumed_abstain || self.abstain_work_count() != abstain_before_items) && !id.is_empty() {
             scope.frames.last_mut().unwrap().abstain_steps.insert(id.clone());
         }
