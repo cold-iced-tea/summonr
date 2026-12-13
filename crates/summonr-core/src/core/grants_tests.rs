@@ -2947,7 +2947,7 @@ fn hold_model_floor_holds_writes_fed_by_loop_counts_after_model_dependent_items(
             {"id": "parse", "operation": "data.parse_json",
              "arguments": {"text": "${steps.ask.output.category}"}},
         ]},
-        {"if": "steps.loop.counts.returned == 0 and steps.loop.counts.failed >= 0",
+        {"if": "steps.loop.counts.returned == 0 and steps.loop.counts.failed >= 0 and steps.loop.counts.invalid >= 0",
          "then": [floor_flow_write(root, "counts.txt", "literal")]},
     ]}));
     assert!(!dir.join("counts.txt").exists(), "loop counts after model-dependent item failures");
@@ -3052,7 +3052,7 @@ fn hold_model_floor_holds_after_failures_on_model_values_outside_operations() {
             {"if": "steps.j.output", "then": [
                 {"id": "m", "operation": "data.trim", "arguments": {"text": " x "}}]},
         ]},
-        {"if": "steps.loop.counts.returned == 0 and steps.loop.counts.failed >= 0",
+        {"if": "steps.loop.counts.returned == 0 and steps.loop.counts.failed >= 0 and steps.loop.counts.invalid >= 0",
          "then": [floor_flow_write(root, "if-fails.txt", "literal")]},
     ]}));
     assert!(!dir.join("if-fails.txt").exists(), "counts after a condition failed on a model value");
@@ -3075,7 +3075,7 @@ fn hold_model_floor_holds_after_failures_on_model_values_outside_operations() {
             {"id": "sub", "ritual": "wants-bool", "version": 1,
              "arguments": {"flag": "${steps.j.output}"}},
         ]},
-        {"if": "steps.loop.counts.returned == 0 and steps.loop.counts.failed >= 0",
+        {"if": "steps.loop.counts.returned == 0 and steps.loop.counts.failed >= 0 and steps.loop.counts.invalid >= 0",
          "then": [floor_flow_write(root, "input-refused.txt", "literal")]},
     ]}));
     assert!(!dir.join("input-refused.txt").exists(), "counts after a child refused a model value");
@@ -3466,7 +3466,7 @@ fn abstained_loop_items_are_stripped_and_end_abstained() {
             ]},
         ],
         "return": {"items": "${steps.loop.output}", "values": "${steps.loop.values}",
-                   "abstained": "${steps.loop.counts.abstained}", "failed": "${steps.loop.counts.failed}"}
+                   "abstained": "${steps.loop.counts.abstained}", "failed": "${steps.loop.counts.failed}", "invalid": "${steps.loop.counts.invalid}"}
     }));
     assert_eq!(ended["outcome"], "returned", "{ended}");
     assert_no_abstained_output(&ended, "loop output");
@@ -3691,7 +3691,7 @@ fn a_decided_operand_settles_a_condition_that_reads_withheld_output() {
              "then": [], "else": [{"id": "ran", "operation": "data.trim", "arguments": {"text": " else "}}],
              "unknown": []},
         ],
-        "return": {"ran": "${steps.ran.output}", "failed": "${steps.loop.counts.failed}"}
+        "return": {"ran": "${steps.ran.output}", "failed": "${steps.loop.counts.failed}", "invalid": "${steps.loop.counts.invalid}"}
     }));
     assert_eq!(ended["outcome"], "returned", "{ended}");
     assert_eq!(ended["result"]["ran"], "else", "{ended}");
@@ -3712,7 +3712,7 @@ fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
     // The loop's counts, after an item abstained.
     abstain_flow_run(&home, "counts-after-abstention", root, json!({"steps": [
         one_abstains_loop(),
-        {"assert": "steps.loop.counts.failed == 0"},
+        {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
         {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "counts.txt")]},
     ]}));
     assert!(!dir.join("counts.txt").exists());
@@ -3722,7 +3722,7 @@ fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
     // on the one that abstained.
     abstain_flow_run(&home, "values-after-abstention", root, json!({"steps": [
         one_abstains_loop(),
-        {"assert": "steps.loop.counts.failed == 0"},
+        {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
         {"id": "w1", "operation": "file.write_text",
          "arguments": {"root": root, "path": "values.txt", "text": "${steps.loop.values.0.ask.category}"}},
     ]}));
@@ -3732,7 +3732,7 @@ fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
     // A branch chosen through `if_unknown` or `is_unknown` is still marked.
     abstain_flow_run(&home, "if-unknown-collapses", root, json!({"steps": [
         one_abstains_loop(),
-        {"assert": "steps.loop.counts.failed == 0"},
+        {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
         {"if": "if_unknown(steps.loop.output.0.outputs.ask.category == 'x', false)",
          "then": [], "else": [withheld_write(root, "w1", "collapsed.txt")]},
     ]}));
@@ -3740,7 +3740,7 @@ fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
     held(&home, 2, "if_unknown");
     abstain_flow_run(&home, "is-unknown-collapses", root, json!({"steps": [
         one_abstains_loop(),
-        {"assert": "steps.loop.counts.failed == 0"},
+        {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
         {"if": "is_unknown(steps.loop.output.0.outputs.ask.category == 'x')",
          "then": [withheld_write(root, "w1", "is-unknown.txt")]},
     ]}));
@@ -3751,7 +3751,7 @@ fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
     abstain_writer(&home, "path-write-marked", root, Some("child.txt"), "never", json!({}));
     abstain_flow_run(&home, "child-of-abstention", root, json!({"steps": [
         one_abstains_loop(),
-        {"assert": "steps.loop.counts.failed == 0"},
+        {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
         {"if": "steps.loop.counts.abstained > 0", "then": [abstain_call("path-write-marked", json!({}))]},
     ]}));
     assert!(!dir.join("child.txt").exists());
@@ -3830,7 +3830,7 @@ fn abstain_mark_survives_revive() {
         "steps": [
             one_abstains_loop(),
             {"id": "pad", "model": {"prompt": "exhaust"}},
-            {"assert": "steps.loop.counts.failed == 0"},
+            {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
             {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "revived.txt")]},
         ]
     }));
@@ -3859,7 +3859,7 @@ fn abstain_mark_survives_revive_of_a_loop_only_in_cleanup() {
         "finally": [
             one_abstains_loop(),
             {"id": "pad", "model": {"prompt": "exhaust"}},
-            {"if": "steps.loop.counts.failed == 0 and steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "revived.txt")]},
+            {"if": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0 and steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "revived.txt")]},
         ]
     }));
     assert_ne!(first["outcome"], "returned", "{first}");
@@ -3884,7 +3884,7 @@ fn abstain_mark_survives_a_revive_in_the_middle_of_a_loop() {
         "mana": {"requests": 1, "time": "10s"},
         "steps": [
             one_abstains_loop(),
-            {"assert": "steps.loop.counts.failed == 0"},
+            {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
             {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "revived.txt")]},
         ]
     }));
@@ -3941,7 +3941,7 @@ fn compile_refuses_conditions_and_reads_an_abstention_can_withhold() {
         assert_eq!(refused(name, json!([withheld_ask(), branch]), json!({})), "", "{name}");
     }
     assert_eq!(refused("ok-counts", json!([one_abstains_loop(),
-        {"if": "steps.loop.counts.abstained == 0", "then": [note("a")]}]), json!({"v": "${steps.loop.values}", "failed": "${steps.loop.counts.failed}"})), "");
+        {"if": "steps.loop.counts.abstained == 0", "then": [note("a")]}]), json!({"v": "${steps.loop.values}", "failed": "${steps.loop.counts.failed}", "invalid": "${steps.loop.counts.invalid}"})), "");
     // `- assert:` is exempt: an assertion that cannot be decided does not pass.
     assert_eq!(refused("ok-assert", json!([withheld_ask(),
         {"assert": "steps.ask.output.category == 'x'"}]), json!({})), "");
@@ -4070,7 +4070,7 @@ fn a_brief_record_says_what_is_held_and_whether_the_run_abstained() {
     let root = dir.to_str().unwrap();
     let ended = abstain_flow_run(&home, "brief-held", root, json!({"steps": [
         one_abstains_loop(),
-        {"assert": "steps.loop.counts.failed == 0"},
+        {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
         {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "brief.txt")]},
     ]}));
     let brief = home.call("get", json!({"summon": ended["id"], "brief": true})).unwrap();
@@ -4092,7 +4092,7 @@ fn data_switch_kleene_ordering_lazy_eval_and_zero_mana() {
         "mana": {"tool_calls": 0, "items": 2},
         "steps": [
             one_abstains_loop(),
-            {"assert": "steps.loop.counts.failed == 0"},
+            {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
             {"id": "true_after_unk", "operation": "data.switch", "arguments": {
                 "cases": [
                     {"when": "steps.loop.output.0.outputs.ask.category == 'x'", "then": "first"},
@@ -4276,7 +4276,7 @@ fn data_switch_cannot_launder_abstention_past_never_floor() {
     abstain_flow_run(&home, "switch-launder-is-unknown", root, json!({
         "steps": [
             one_abstains_loop(),
-            {"assert": "steps.loop.counts.failed == 0"},
+            {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
             {"id": "status", "operation": "data.switch", "arguments": {
                 "cases": [
                     {"when": "is_unknown(steps.loop.output.0.outputs.ask.category == 'x')", "then": "clean"},
@@ -4297,7 +4297,7 @@ fn data_switch_cannot_launder_abstention_past_never_floor() {
     abstain_flow_run(&home, "switch-launder-fallthrough", root, json!({
         "steps": [
             one_abstains_loop(),
-            {"assert": "steps.loop.counts.failed == 0"},
+            {"assert": "steps.loop.counts.failed == 0 and steps.loop.counts.invalid == 0"},
             {"id": "status", "operation": "data.switch", "arguments": {
                 "cases": [
                     {"when": "steps.loop.output.0.outputs.ask.category == 'x'", "then": "a"},
@@ -4343,6 +4343,26 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
         err.contains("on_failure: continue") && err.contains("steps.scan.counts.failed"),
         "expected silent-clean compile refusal: {err}"
     );
+    // An invalid item is counted apart from a failed one, so a guard on
+    // one of the two counts leaves the other unhandled.
+    let compile = |ret: Value| {
+        let mut def = bad.clone();
+        def["ritual"] = json!("half-guarded");
+        def["return"] = ret;
+        home.call("compile", json!({"definition": serde_json::to_string(&def).unwrap()}))
+    };
+    let err = compile(json!({"items": "${steps.scan.values}", "failed": "${steps.scan.counts.failed}"}))
+        .unwrap_err()
+        .message;
+    assert!(err.contains("but not `steps.scan.counts.invalid`"), "{err}");
+    let err = compile(json!({"items": "${steps.scan.values}", "invalid": "${steps.scan.counts.invalid}"}))
+        .unwrap_err()
+        .message;
+    assert!(err.contains("but not `steps.scan.counts.failed`"), "{err}");
+    compile(json!({"items": "${steps.scan.values}", "failed": "${steps.scan.counts.failed}",
+                   "invalid": "${steps.scan.counts.invalid}"}))
+        .unwrap();
+    compile(json!({"items": "${steps.scan.values}", "counts": "${steps.scan.counts}"})).unwrap();
 
     // 2. Runtime safety net: when `on_failure: continue` records failed > 0, a downstream write
     //    depending on that loop under a `never` grant floor is HELD (`partial_failure`).
@@ -4365,7 +4385,7 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
                 "root": root, "path": "${inputs.out}", "text": "${steps.verdict.output}"
             }},
         ],
-        "return": {"verdict": "${steps.verdict.output}", "failed": "${steps.scan.counts.failed}"}
+        "return": {"verdict": "${steps.verdict.output}", "failed": "${steps.scan.counts.failed}", "invalid": "${steps.scan.counts.invalid}"}
     });
     home.inscribe_def(guarded, false);
     home.call(
@@ -4429,7 +4449,7 @@ fn a_fallback_reached_through_a_partial_failure_holds_its_write() {
                 ]},
                 consumer,
             ],
-            "return": {"failed": "${steps.scan.counts.failed}"}
+            "return": {"failed": "${steps.scan.counts.failed}", "invalid": "${steps.scan.counts.invalid}"}
         }), false);
         home.call("grant", json!({
             "ritual": name,
@@ -4468,7 +4488,7 @@ fn partial_failure_ritual(home: &Home, name: &str, root: &str, rest: Value, extr
         "inputs": {"rows": {"type": "list"}, "out": {"type": "string"}},
         "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
         "steps": steps,
-        "return": {"failed": "${steps.scan.counts.failed}"}
+        "return": {"failed": "${steps.scan.counts.failed}", "invalid": "${steps.scan.counts.invalid}"}
     });
     for (k, v) in extra.as_object().unwrap() {
         def[k] = v.clone();
@@ -4658,7 +4678,7 @@ fn a_childs_cleanup_on_a_partial_failure_reaches_its_caller() {
         "inputs": {"rows": {"type": "list"}},
         "steps": [inner_continue_loop("inputs.rows")],
         "finally": [{"assert": "steps.inner.counts.invalid > 0", "message": "nothing failed"}],
-        "return": {"invalid": "${steps.inner.counts.invalid}"}
+        "return": {"invalid": "${steps.inner.counts.invalid}", "failed": "${steps.inner.counts.failed}"}
     }), false);
     home.inscribe_def(json!({
         "ritual": "pf-parent",
@@ -4840,7 +4860,7 @@ fn a_childs_lone_reference_return_reaches_its_caller_unless_it_is_counts() {
     // `values.0.a.key` exists only because the first item, which has no
     // `key`, failed and dropped out.
     child_and_writing_parent(&home, root, "pf-lone", json!({
-        "return": {"key": "${steps.inner.values.0.a.key}", "failed": "${steps.inner.counts.failed}"},
+        "return": {"key": "${steps.inner.values.0.a.key}", "failed": "${steps.inner.counts.failed}", "invalid": "${steps.inner.counts.invalid}"},
     }));
     let run = home.run(json!({"target": "pf-lone", "args": {"rows": [{"b": 1}, {"a": {"key": "v"}}], "out": "lone.txt"}}));
     assert!(!dir.join("lone.txt").exists(), "the caller wrote unheld: {run}");
@@ -4904,7 +4924,7 @@ fn revive_marks_a_continue_loop_that_is_only_in_cleanup() {
         "finally": [
             inner_continue_loop("inputs.rows"),
             {"id": "pad", "model": {"prompt": "exhaust"}},
-            {"if": "steps.inner.counts.invalid > 0", "then": [
+            {"if": "steps.inner.counts.invalid > 0 and steps.inner.counts.failed >= 0", "then": [
                 {"id": "write", "operation": "file.write_text",
                  "arguments": {"root": root, "path": "cleanup.txt", "text": "literal"}}
             ]},

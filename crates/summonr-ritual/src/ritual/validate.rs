@@ -2795,21 +2795,34 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
         }
     }
 
-    fn ref_handles_failure(p: &[String]) -> Option<&str> {
+    /// Which of a loop's lost items a reference accounts for. An item is
+    /// left out of `.values` when it failed and when its step was invalid,
+    /// and the two are counted apart: a guard on one says nothing of the
+    /// other.
+    #[derive(Clone, Copy)]
+    enum Accounts {
+        Failed,
+        Invalid,
+        Both,
+    }
+
+    fn ref_handles_failure(p: &[String]) -> Option<(&str, Accounts)> {
         if p.first().map(String::as_str) != Some("steps") {
             return None;
         }
         let sid = p.get(1)?.as_str();
-        if p.get(2).map(String::as_str) == Some("counts")
-            && (p.len() == 3
-                || matches!(p.get(3).map(String::as_str), Some("failed" | "invalid")))
-        {
-            return Some(sid);
+        if p.get(2).map(String::as_str) == Some("counts") {
+            return match p.get(3).map(String::as_str) {
+                None => Some((sid, Accounts::Both)),
+                Some("failed") => Some((sid, Accounts::Failed)),
+                Some("invalid") => Some((sid, Accounts::Invalid)),
+                Some(_) => None,
+            };
         }
         if p.get(2).map(String::as_str) == Some("output")
             && matches!(p.get(4).map(String::as_str), Some("status" | "error"))
         {
-            return Some(sid);
+            return Some((sid, Accounts::Both));
         }
         None
     }
@@ -2832,6 +2845,18 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
         dep_loops: BTreeMap<String, std::collections::BTreeSet<String>>,
         consumed: std::collections::BTreeSet<String>,
         handled: std::collections::BTreeSet<String>,
+        handled_failed: std::collections::BTreeSet<String>,
+        handled_invalid: std::collections::BTreeSet<String>,
+    }
+
+    impl State<'_> {
+        fn account(&mut self, sid: &str, what: Accounts) {
+            match what {
+                Accounts::Both => self.handled.insert(sid.to_string()),
+                Accounts::Failed => self.handled_failed.insert(sid.to_string()),
+                Accounts::Invalid => self.handled_invalid.insert(sid.to_string()),
+            };
+        }
     }
 
     fn walk(
@@ -2858,8 +2883,8 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
                         step_deps.extend(loops.iter().cloned());
                     }
                 }
-                if let Some(handled_id) = ref_handles_failure(p) {
-                    st.handled.insert(handled_id.to_string());
+                if let Some((handled_id, what)) = ref_handles_failure(p) {
+                    st.account(handled_id, what);
                 }
             }
             // Filtering `steps.<loop>.output` specifically to keep failed/non-returned items
@@ -2950,6 +2975,8 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
         dep_loops: BTreeMap::new(),
         consumed: std::collections::BTreeSet::new(),
         handled: std::collections::BTreeSet::new(),
+        handled_failed: std::collections::BTreeSet::new(),
+        handled_invalid: std::collections::BTreeSet::new(),
     };
     let empty_set = std::collections::BTreeSet::new();
     let empty_vars = BTreeMap::new();
@@ -2969,16 +2996,29 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
                 }
             }
         }
-        if let Some(handled_id) = ref_handles_failure(p) {
-            st.handled.insert(handled_id.to_string());
+        if let Some((handled_id, what)) = ref_handles_failure(p) {
+            st.account(handled_id, what);
         }
     }
     for loop_id in &st.continue_loops {
-        if st.consumed.contains(loop_id) && !st.handled.contains(loop_id) {
-            errors.push(format!(
-                "step {loop_id}: loop `{loop_id}` uses `on_failure: continue`, so failed items are omitted from `.values`; handle `steps.{loop_id}.counts.failed` in a guard, `assert:`, `data.switch`, or `return:` field (or remove `on_failure: continue`) so partial failures cannot pass as clean"
-            ));
+        if !st.consumed.contains(loop_id) || st.handled.contains(loop_id) {
+            continue;
         }
+        let missing = match (st.handled_failed.contains(loop_id), st.handled_invalid.contains(loop_id)) {
+            (true, true) => continue,
+            (true, false) => format!(
+                "it handles `steps.{loop_id}.counts.failed` but not `steps.{loop_id}.counts.invalid` (an item whose step was invalid is counted there, not under `failed`); handle both, or `steps.{loop_id}.counts` whole,"
+            ),
+            (false, true) => format!(
+                "it handles `steps.{loop_id}.counts.invalid` but not `steps.{loop_id}.counts.failed`; handle both, or `steps.{loop_id}.counts` whole,"
+            ),
+            (false, false) => format!(
+                "handle `steps.{loop_id}.counts.failed` and `steps.{loop_id}.counts.invalid` (or `steps.{loop_id}.counts` whole)"
+            ),
+        };
+        errors.push(format!(
+            "step {loop_id}: loop `{loop_id}` uses `on_failure: continue`, so failed and invalid items are omitted from `.values`; {missing} in a guard, `assert:`, `data.switch`, or `return:` field (or remove `on_failure: continue`) so partial failures cannot pass as clean"
+        ));
     }
 }
 
