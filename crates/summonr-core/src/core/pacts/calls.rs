@@ -531,6 +531,7 @@ impl Core {
             .lock()
             .unwrap()
             .execute("UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1", params![pet.id, status, now_ms(), sent.to_string()])?;
+        self.pin_table.remove(&pet.id);
         Ok(json!({"id": pet.id, "status": status, "operation": pet.operation, "arguments": pet.arguments, "result": sent}))
     }
 
@@ -608,6 +609,7 @@ impl Core {
                 params![id, now, json!({"error": "the pact's deadline passed before the caller decided; nothing was done"}).to_string()],
             );
             if n == Ok(1) {
+                self.pin_table.remove(&id);
                 if let Err(e) = self.settle_if_pact(&id) {
                     eprintln!("pact: cannot settle expired petition {id}: {}", e.message);
                 }
@@ -783,10 +785,20 @@ impl Core {
         let state = e.data["state"].as_str().unwrap_or("");
         let db = self.db.lock().unwrap();
         if !state.is_empty() {
+            let settled_ids: Vec<String> = db
+                .prepare("SELECT id FROM petitions WHERE operation='pact.decide' AND status='pending' AND json_extract(arguments, '$.petition')=?1 AND json_extract(arguments, '$.pact')=?2")
+                .and_then(|mut st| {
+                    st.query_map(params![theirs, pact], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                })
+                .unwrap_or_default();
             db.execute(
                 "UPDATE petitions SET status=?3, decided=?4 WHERE operation='pact.decide' AND status='pending' AND json_extract(arguments, '$.petition')=?1 AND json_extract(arguments, '$.pact')=?2",
                 params![theirs, pact, state, now_ms()],
             )?;
+            for sid in settled_ids {
+                self.pin_table.remove(&sid);
+            }
         }
         // Settled once every held action in the delivery has a settle entry.
         let call = e.call.unwrap_or(0);
@@ -1049,6 +1061,7 @@ impl Core {
         let (status, state) = if accept { ("applied", "accepted") } else { ("denied", "rejected") };
         let db = self.db.lock().unwrap();
         db.execute("UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1", params![pet.id, status, now_ms(), sent.to_string()])?;
+        self.pin_table.remove(&pet.id);
         db.execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2", params![pact, call, state])?;
         Ok(json!({"id": pet.id, "pact": row.name, "call": call, "status": status, "state": state, "result": sent}))
     }

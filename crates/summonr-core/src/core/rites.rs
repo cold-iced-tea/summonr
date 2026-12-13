@@ -385,6 +385,9 @@ impl Core {
                         }
                         Ok(stale)
                     })?;
+                    for pid in &cancelled {
+                        self.pin_table.remove(pid);
+                    }
                     self.record_rite_event(
                         &id,
                         "stage_failed",
@@ -560,6 +563,7 @@ impl Core {
             )?;
             Ok(())
         })?;
+        self.pin_table.remove(&pet.id);
         self.record_rite_event(
             rite_id,
             if permit { "gate_accepted" } else { "gate_rejected" },
@@ -618,6 +622,7 @@ impl Core {
                             "UPDATE petitions SET status='cancelled', decided=?2, result=?3 WHERE id=?1 AND status='pending'",
                             params![pid, now, json!({"reason": reason}).to_string()],
                         )?;
+                        self.pin_table.remove(&pid);
                     }
                 }
             }
