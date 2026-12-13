@@ -12,9 +12,26 @@ use std::path::{Path, PathBuf};
 pub struct TempDir(PathBuf);
 
 /// Where each live `TempDir` is noted, beside the directories and not in
-/// them (a test may count on its directory being empty). A note outlives
-/// its directory's guard only when the run was killed.
-const NOTES: &str = ".summonr-test-tempdirs";
+/// them (a test may count on its directory being empty): one directory of
+/// notes per user. A note outlives its directory's guard only when the run
+/// was killed. Each note holds the id of the process that wrote it.
+fn notes_dir(root: &Path) -> Option<PathBuf> {
+    Some(root.join(format!(".summonr-test-tempdirs-{}", my_uid()?)))
+}
+
+fn my_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// Notes are believed, written and removed only in a real directory that
+/// this user owns and nobody else can write to. The temp dir is shared:
+/// anyone can make a directory there, or a link to one.
+fn trusted(notes: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(notes)
+        .is_ok_and(|m| m.is_dir() && Some(m.uid()) == my_uid() && m.mode() & 0o022 == 0)
+}
 
 /// A directory noted this long ago was left by a run that was killed: its
 /// guard never dropped. No test runs for an hour.
@@ -35,22 +52,24 @@ impl TempDir {
                 panic!("create temporary directory {}: {error}", path.display())
             });
         // Best effort: without its note the directory is only never swept.
-        let notes = root.join(NOTES);
-        let _ = fs::DirBuilder::new().mode(0o700).create(&notes);
-        let _ = fs::write(notes.join(&name), b"");
+        if let Some(notes) = notes_dir(&root) {
+            let _ = fs::DirBuilder::new().mode(0o700).create(&notes);
+            if trusted(&notes) {
+                let _ = fs::write(notes.join(&name), std::process::id().to_string());
+            }
+        }
         Self(path)
     }
 }
 
-/// Removes the directories under `root` that an earlier `TempDir` made and
-/// never removed: those with a note older than `stale_after`. Anything
-/// without a note is left alone, and so is anything that cannot be removed.
+/// Removes the directories under `root` that an earlier `TempDir` of this
+/// user made and never removed: those with a note older than `stale_after`
+/// whose process is gone. Anything without a note is left alone, and so is
+/// anything that cannot be removed.
 fn sweep_stale(root: &Path, stale_after: std::time::Duration) {
-    let notes = root.join(NOTES);
-    // Only a real directory of notes is believed, not a link to one.
-    if !fs::symlink_metadata(&notes).is_ok_and(|m| m.is_dir()) {
+    let Some(notes) = notes_dir(root).filter(|notes| trusted(notes)) else {
         return;
-    }
+    };
     let Ok(entries) = fs::read_dir(&notes) else {
         return;
     };
@@ -62,7 +81,13 @@ fn sweep_stale(root: &Path, stale_after: std::time::Duration) {
             .and_then(|m| m.modified().ok())
             .and_then(|at| at.elapsed().ok())
             .is_some_and(|age| age >= stale_after);
-        if !stale {
+        // A test held in a debugger, or a machine asleep, for an hour is
+        // not a killed run: its process is still there.
+        let alive = fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+            .is_some_and(|pid| Path::new("/proc").join(pid.to_string()).exists());
+        if !stale || alive {
             continue;
         }
         let left = root.join(entry.file_name());
@@ -91,12 +116,19 @@ impl AsRef<Path> for TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        if let (Some(root), Some(name)) = (self.0.parent(), self.0.file_name()) {
-            let _ = fs::remove_file(root.join(NOTES).join(name));
-        }
         if let Err(error) = fs::remove_dir_all(&self.0) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 eprintln!("remove temporary directory {}: {error}", self.display());
+            }
+        }
+        // The note goes only once the directory has: one that could not
+        // be removed is still there for a later sweep.
+        if self.0.exists() {
+            return;
+        }
+        if let (Some(root), Some(name)) = (self.0.parent(), self.0.file_name()) {
+            if let Some(notes) = notes_dir(root).filter(|notes| trusted(notes)) {
+                let _ = fs::remove_file(notes.join(name));
             }
         }
     }
@@ -223,40 +255,79 @@ pub const LOUD_FAILURE: &str = "i=0\nwhile [ $i -lt 40 ]; do echo \"   Compiling
 #[cfg(test)]
 mod tempdir_tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// No process has this id: it is above the kernel's highest.
+    const GONE: u32 = u32::MAX;
+
+    fn noted(root: &Path, name: &str, age_secs: u64, pid: u32) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("state.db"), b"left behind").unwrap();
+        let note = notes_dir(root).unwrap().join(name);
+        fs::write(&note, pid.to_string()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&note)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs))
+            .unwrap();
+        dir
+    }
+
+    fn root_with_notes() -> TempDir {
+        let root = TempDir::new("summonr-sweep-root");
+        fs::DirBuilder::new().mode(0o700).create(notes_dir(&root).unwrap()).unwrap();
+        root
+    }
 
     #[test]
     fn a_stale_noted_directory_is_swept_and_nothing_else() {
-        let root = TempDir::new("summonr-sweep-root");
-        fs::create_dir(root.join(NOTES)).unwrap();
-        let noted = |name: &str, age_secs: u64| {
-            let dir = root.join(name);
-            fs::create_dir(&dir).unwrap();
-            fs::write(dir.join("state.db"), b"left behind").unwrap();
-            let note = fs::File::create(root.join(NOTES).join(name)).unwrap();
-            note.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs))
-                .unwrap();
-            dir
-        };
-        let stale = noted("summonr-safe-killed", 2 * 60 * 60);
-        let fresh = noted("summonr-safe-running", 60);
+        let root = root_with_notes();
+        let stale = noted(&root, "summonr-safe-killed", 2 * 60 * 60, GONE);
+        let fresh = noted(&root, "summonr-safe-running", 60, GONE);
+        let paused = noted(&root, "summonr-safe-paused", 2 * 60 * 60, std::process::id());
         let unnoted = root.join("summonr-drill-someone-elses");
         fs::create_dir(&unnoted).unwrap();
 
         sweep_stale(&root, STALE_AFTER);
 
+        let notes = notes_dir(&root).unwrap();
         assert!(!stale.exists(), "a killed run's directory was left");
-        assert!(!root.join(NOTES).join("summonr-safe-killed").exists(), "its note was left");
+        assert!(!notes.join("summonr-safe-killed").exists(), "its note was left");
         assert!(fresh.exists(), "a running test's directory was removed");
+        assert!(notes.join("summonr-safe-running").exists(), "a running test's note was removed");
+        assert!(paused.exists(), "the directory of a process still alive was removed");
         assert!(unnoted.exists(), "a directory TempDir did not make was removed");
+    }
+
+    /// The temp dir is shared: notes anyone else could have written, or a
+    /// link standing where the notes should be, are not acted on.
+    #[test]
+    fn notes_others_could_have_written_are_not_believed() {
+        let root = root_with_notes();
+        let stale = noted(&root, "summonr-safe-killed", 2 * 60 * 60, GONE);
+        let notes = notes_dir(&root).unwrap();
+        fs::set_permissions(&notes, fs::Permissions::from_mode(0o777)).unwrap();
+        sweep_stale(&root, STALE_AFTER);
+        assert!(stale.exists(), "a world-writable notes directory was believed");
+
+        let real = root.join("real-notes");
+        fs::rename(&notes, &real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&real, &notes).unwrap();
+        sweep_stale(&root, STALE_AFTER);
+        assert!(stale.exists(), "a link to a notes directory was believed");
+        assert!(real.join("summonr-safe-killed").exists());
     }
 
     #[test]
     fn a_new_directory_is_empty_noted_and_forgotten_on_drop() {
         let dir = TempDir::new("summonr-noted");
         let path = dir.to_path_buf();
-        let note = std::env::temp_dir().join(NOTES).join(path.file_name().unwrap());
+        let note = notes_dir(&std::env::temp_dir()).unwrap().join(path.file_name().unwrap());
         assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
-        assert!(note.is_file());
+        assert_eq!(fs::read_to_string(&note).unwrap(), std::process::id().to_string());
         drop(dir);
         assert!(!path.exists());
         assert!(!note.exists());
