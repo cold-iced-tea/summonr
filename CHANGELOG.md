@@ -50,6 +50,7 @@ All notable changes to Summonr are documented in this file.
 - **Cantrips — Pure Zero-Grant Helpers (Schema migration 19).**
   - Added per-caller isolated `cantrips` table (`cantrip_learn`, `cantrip_list`, `cantrip_cast`, `cantrip_forget`): strictly pure deterministic (`data.*` only, zero model steps, zero I/O, zero grants, `mana.requests: 0`) helpers that familiars or owners can learn and cast instantly in sealed mode (`Gated::sealed`) without needing owner approval or spending grants.
   - Added CLI (`summonr cantrip` / `summonr helper`: `learn`, `list`, `cast`, `forget`) and MCP tools (`learn_cantrip`, `list_cantrips`, `cast_cantrip`, `forget_cantrip`).
+- **A client without `XDG_RUNTIME_DIR` says so.** When the variable is unset (MCP clients such as Codex strip the environment) the client looks for `core.sock` under the state directory and misses a core started in a login session. It used to fall back to `agent.sock`, which drops an unmapped OS user without a reply, and report only `lost the core: Connection reset by peer`. The error now names the socket that did not answer, says the agent socket was tried and whom it serves, and, when `/run/user/UID/summonr/core.sock` exists, tells you to pass `XDG_RUNTIME_DIR=/run/user/UID`. The same hint follows `the core did not answer on …`. No behaviour changes: the paths searched are the same.
 
 ### Security & Integrity
 

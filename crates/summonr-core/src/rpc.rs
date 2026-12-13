@@ -211,11 +211,11 @@ pub fn connect_cold_with_timeout(
     Err(RpcErr::new(
         "backend_unavailable",
         8,
-        format!(
+        crate::util::with_runtime_dir_hint(format!(
             "the core did not answer on {}; see {}",
             sock.display(),
             paths.state.join("core.log").display()
-        ),
+        )),
     ))
 }
 
@@ -432,7 +432,7 @@ impl Client {
                     return Ok(client);
                 }
                 if let Some(message) = log_start.and_then(|offset| startup_refusal(paths, offset)) {
-                    return Err(RpcErr::new("backend_unavailable", 8, message));
+                    return Err(RpcErr::new("backend_unavailable", 8, crate::util::with_runtime_dir_hint(message)));
                 }
                 break;
             }
@@ -444,11 +444,11 @@ impl Client {
         Err(RpcErr::new(
             "backend_unavailable",
             8,
-            format!(
+            crate::util::with_runtime_dir_hint(format!(
                 "the core did not answer on {}; see {}",
                 sock.display(),
                 paths.state.join("core.log").display()
-            ),
+            )),
         ))
     }
 
