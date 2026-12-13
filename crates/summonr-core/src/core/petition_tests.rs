@@ -1601,6 +1601,65 @@ fn stat_large_and_unhashable_premises() {
 }
 
 #[test]
+fn a_passed_assertion_keeps_what_it_read_among_the_premises() {
+    let h = Home::new("");
+    let root = h.path("assert-premise");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/policy"), "yes").unwrap();
+    std::fs::write(format!("{root}/payload"), "data").unwrap();
+    let read = |id: &str| json!({"id":id,"operation":"file.read_text","arguments":{"root":root,"path":id}});
+    h.inscribe_def(json!({"ritual":"assert-premise","steps":[
+        read("policy"),
+        {"assert":"steps.policy.output.text == 'yes'"},
+        read("payload"),
+        {"id":"write","operation":"file.write_text","hold":true,
+         "arguments":{"root":root,"path":"out","text":"${steps.payload.output.text}"}}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"assert-premise","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    assert_eq!(h.run(json!({"target":"assert-premise"}))["outcome"], "held");
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let pins = &p[0]["evidence_digests"];
+    assert!(!pins[format!("{root}/policy")].is_null(), "the asserted policy is not pinned: {pins}");
+    // The policy changes before permission: the write no longer has its premise.
+    std::fs::write(format!("{root}/policy"), "no").unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "stale", "{res}");
+    assert!(!std::path::Path::new(&format!("{root}/out")).exists());
+}
+
+#[test]
+fn a_revived_run_does_not_pass_off_lost_evidence_as_none() {
+    let h = Home::new("");
+    let root = h.path("revive-premise");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/policy"), "yes").unwrap();
+    h.inscribe_def(json!({"ritual":"revive-premise","model":"mock/keyword",
+        "mana":{"requests":1,"time":"10s"},
+        "steps":[
+        {"id":"policy","operation":"file.read_text","arguments":{"root":root,"path":"policy"}},
+        {"id":"ask","model":{"prompt":"one"}},
+        {"id":"pad","model":{"prompt":"exhaust"}},
+        {"id":"write","operation":"file.write_text","hold":true,
+         "arguments":{"root":root,"path":"out","text":"${steps.policy.output.text}"}}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"revive-premise","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    let first = h.run(json!({"target":"revive-premise"}));
+    assert_eq!(first["outcome"], "exhausted", "{first}");
+    let revived = h.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = h.wait_run(revived["summon"].as_str().unwrap());
+    assert_eq!(done["outcome"], "held", "{done}");
+    // The policy the restored step read has changed; the revived run never
+    // read it, and cannot vouch for it.
+    std::fs::write(format!("{root}/policy"), "no").unwrap();
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "stale", "{res}");
+    assert!(!std::path::Path::new(&format!("{root}/out")).exists());
+}
+
+#[test]
 fn executed_switch_and_guard_scope_premises() {
     let h = Home::new("");
     let root = h.path("guards");

@@ -59,6 +59,9 @@ All notable changes to Summonr are documented in this file.
 
 ### Security & Fixes
 
+- **A passed assertion stays a premise of what follows.** What an `assert` (or any condition) read is now among the evidence pinned for a later held write, so a change to it before permission makes the write stale.
+- **A revived run does not pass off lost evidence as none.** Checkpoints keep no file observations, so a held write from a revived run that restored file-reading steps is refused as stale; run the ritual again.
+- **A subscriber that stops reading is dropped.** Each event subscriber has a bounded queue; one that falls 1,024 events behind is disconnected and can subscribe again from where it was.
 - **Saving a ritual says when earlier grants apply again.** Grants are bound to content, so saving content that was saved before (for example `inscribe --replace` back to an older definition) brings back the grants made for it. The save now reports `reactivated_grants` and a warning that names how many, instead of saying nothing.
 - **A restricted proposer's proof sample no longer reflects runs it cannot see.** The sample of past runs is now filtered by visibility in the query itself, so other principals' runs cannot push the proposer's own out of the sample (which showed how active they had been), and no run is checked one at a time. A full proposal queue is refused before the proof is computed.
 - **A deeply nested mismatch can no longer make a proposal review unreadable.** A mismatch value nested more than 16 levels is shown as text, and a completed proof that could not be read back is refused instead of replacing a readable review.

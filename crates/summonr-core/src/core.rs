@@ -417,8 +417,12 @@ struct EventSub {
     fd: std::os::fd::RawFd,
     summon: Option<String>,
     slim: bool,
-    tx: std::sync::mpsc::Sender<Value>,
+    tx: std::sync::mpsc::SyncSender<Value>,
 }
+
+/// How many events may wait for one subscriber. A subscriber that falls
+/// this far behind is dropped; it can subscribe again from where it was.
+const EVENT_SUB_QUEUE: usize = 1024;
 
 /// Service supervisor managing this core process (detected at startup).
 #[derive(Clone, Debug, PartialEq, Eq)]

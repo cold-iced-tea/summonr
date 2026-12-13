@@ -1268,6 +1268,14 @@ impl Run {
                 // Cleanup steps are checkpointed and restored like any
                 // other, so what they could do counts as well.
                 let cleanup = plan::compile(&self.def.finally).unwrap_or_default();
+                // Nor do checkpoints keep what a restored step read from a
+                // file: a held write of this run cannot say its evidence
+                // still stands.
+                if !scope.frames[0].steps.is_empty()
+                    && (may_observe_files(&steps) || may_observe_files(&cleanup))
+                {
+                    self.read_evidence.lock().unwrap().lose();
+                }
                 if !scope.frames[0].steps.is_empty()
                     && (may_consult_model(&steps) || may_consult_model(&cleanup))
                 {
@@ -1674,7 +1682,14 @@ impl Run {
         self.steps_nesting += 1;
         let outer = self.flow.clone();
         let ran = self.run_steps_nested(steps, scope);
+        // What the block's conditions read stays a premise of whatever
+        // follows the block: a failed assertion inside it would have
+        // stopped the run.
+        let gathered = std::mem::take(&mut self.flow.deps);
         self.flow = outer;
+        if ran.is_ok() {
+            self.flow.deps.extend(gathered);
+        }
         self.steps_nesting -= 1;
         // A withheld read stops the frame, whatever error it surfaced as.
         ran.map_err(|f| {
@@ -1687,7 +1702,7 @@ impl Run {
     }
 
     fn run_steps_nested(&mut self, steps: &[Step], scope: &mut Scope) -> Result<(), Fail> {
-        let parent = self.flow.clone();
+        let mut parent = self.flow.clone();
         for (step_idx, s) in steps.iter().enumerate() {
             self.flow = parent.enter(s);
             if self.steps_nesting == 1 {
@@ -2150,10 +2165,16 @@ impl Run {
                 return Err(Fail::Withheld(m));
             }
             self.read_evidence.lock().unwrap().finish(&self.flow);
+            // The steps after a condition (an assertion is one) run because
+            // of how it came out: what it read is their premise too.
+            if matches!(s, Step::If(_) | Step::Match(_)) {
+                parent.deps.extend(self.flow.deps.iter().cloned());
+            }
             if top_level {
                 self.checkpoint_top(&scope.frames[0], s, self.impure_count() != impure_before);
             }
         }
+        self.flow = parent;
         Ok(())
     }
 
@@ -3633,6 +3654,9 @@ impl Run {
         // Items restored from checkpoints say nothing of a partial failure
         // inside them: when the body could have had one, they did.
         let resumed_pf = resume_from > 0 && may_have_continue_loop(body);
+        if resume_from > 0 && may_observe_files(body) {
+            self.read_evidence.lock().unwrap().lose();
+        }
         if resumed_pf {
             self.mark_partial_failure_work();
         }
@@ -4033,6 +4057,29 @@ fn may_consult_model(steps: &[Step]) -> bool {
 
 /// Whether any step here, at any depth, can abstain: a model step with
 /// `abstain_if`, or a child ritual (which may hold one).
+/// Whether any step here, at any depth, could read a file whose digest a
+/// held write would pin (or calls a child ritual, which may).
+fn may_observe_files(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step {
+        Step::Operation(o) => {
+            o.operation.starts_with("file.")
+                || o.arguments.contains_key("path")
+                || may_observe_files(&o.fallback)
+        }
+        Step::Ritual(_) => true,
+        Step::Model(m) => may_observe_files(&m.fallback),
+        Step::If(b) => {
+            may_observe_files(&b.then)
+                || may_observe_files(&b.otherwise)
+                || b.unknown.as_deref().is_some_and(may_observe_files)
+        }
+        Step::Match(m) => {
+            m.cases.values().any(|b| may_observe_files(b)) || may_observe_files(&m.otherwise)
+        }
+        Step::Each(e) => may_observe_files(&e.steps),
+    })
+}
+
 fn may_abstain(steps: &[Step]) -> bool {
     steps.iter().any(|step| match step {
         Step::Model(m) => m.model.abstain_if.is_some() || may_abstain(&m.fallback),

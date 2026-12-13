@@ -210,7 +210,7 @@ impl Core {
         };
         let after = params["after"].as_i64().unwrap_or(0);
         let slim = params["slim"].as_bool().unwrap_or(false);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_SUB_QUEUE);
         let registration = Subscription {
             core: self,
             fd: stream.as_raw_fd(),

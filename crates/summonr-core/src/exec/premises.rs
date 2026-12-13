@@ -99,7 +99,13 @@ impl Flow {
 pub(crate) struct Ledger {
     edges: BTreeMap<String, Names>,
     files: BTreeMap<String, History>,
+    /// Steps were restored from checkpoints, which keep no observations.
+    lost: bool,
 }
+
+/// The premise recorded when a revived run cannot say what its restored
+/// steps read. It is stale from the start: no later read makes it valid.
+pub(crate) const LOST_EVIDENCE: &str = "what this run read before it was revived (not kept; run it again)";
 
 #[derive(Default)]
 struct History {
@@ -124,6 +130,9 @@ impl Ledger {
                 .or_default()
                 .insert(flow.site.clone());
         }
+    }
+    pub fn lose(&mut self) {
+        self.lost = true;
     }
     pub fn observe(&mut self, path: String, step: &str, digest: Option<String>) {
         let h = self.files.entry(path).or_default();
@@ -171,6 +180,13 @@ impl Ledger {
                 "steps":h.reads.iter().map(|x|&x.0).collect::<Vec<_>>(),
                 "observations":h.reads,"mutations":h.mutations,"drift":h.drift,"stale":stale,
                 "unpinned":expected.is_none()}),
+            );
+        }
+        if self.lost {
+            pins.insert(
+                LOST_EVIDENCE.into(),
+                json!({"first":null,"expected":null,"steps":[],"observations":[],"mutations":[],
+                "drift":false,"stale":true,"unpinned":true,"lost":true}),
             );
         }
         pins
