@@ -445,6 +445,7 @@ impl Core {
             caller_abstained: false,
             input_abstain: HashSet::new(),
             input_partial_failure: HashSet::new(),
+            input_secret: HashSet::new(),
                     withheld_read: Default::default(),
         };
         let mut out = Vec::with_capacity(requires.len());
@@ -656,11 +657,14 @@ impl Core {
             step_work_mark: 0,
             steps_nesting: 0,
             output_model_tainted: false,
+            output_secret_tainted: false,
+            secret_control: false,
             pure_loops: Vec::new(),
             body_abstained: false,
             body_abstain_marked: false,
             input_abstain: HashSet::new(),
             input_partial_failure: HashSet::new(),
+            input_secret: HashSet::new(),
             partial_failure_control: false,
             body_partial_failure: false,
             body_partial_failure_sticky: false,

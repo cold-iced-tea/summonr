@@ -283,6 +283,30 @@ pub(crate) fn check_model_response(
     Ok(())
 }
 
+/// Constant, length-independent redaction sentinel for Secret-tainted fields in public previews.
+pub const REDACTED_SENTINEL: &str = "<REDACTED>";
+
+/// Two-level information-flow taint label (`Public < Secret`, join = `Secret`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Taint {
+    #[default]
+    Public,
+    Secret,
+}
+
+impl Taint {
+    pub fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Secret, _) | (_, Self::Secret) => Self::Secret,
+            (Self::Public, Self::Public) => Self::Public,
+        }
+    }
+
+    pub fn is_secret(self) -> bool {
+        matches!(self, Self::Secret)
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Frame {
     /// step id -> {"status", "kind", "output"}
@@ -330,6 +354,12 @@ pub struct Frame {
     /// True while executing inside a branch or loop whose condition/collection
     /// depended on a partial-failure loop.
     pub partial_failure_control: bool,
+    /// Two-level IFC: step IDs in this frame whose output is `Taint::Secret`.
+    pub secret_tainted_steps: HashSet<String>,
+    /// Two-level IFC: loop variables in this frame bound from a `Secret` collection.
+    pub secret_tainted_vars: HashSet<String>,
+    /// Two-level IFC: true while executing inside a branch or loop controlled by `Secret` data.
+    pub secret_control: bool,
 }
 
 impl Frame {
@@ -360,6 +390,8 @@ pub struct Scope {
     pub input_abstain: HashSet<String>,
     /// Input names passed from a parent ritual with partial-failure-dependent values.
     pub input_partial_failure: HashSet<String>,
+    /// Input names passed from a parent ritual with `Secret`-tainted values.
+    pub input_secret: HashSet<String>,
     /// Set when a reference resolved to output an abstention withheld.
     pub withheld_read: WithheldRead,
     /// The owner's `limits.data_bytes`: what one rendering may hold beyond
@@ -537,6 +569,83 @@ impl Scope {
         let mut refs = Vec::new();
         ritual::expr_refs(expr, &mut refs);
         refs.iter().any(|p| self.path_is_partial_failure(p))
+    }
+
+    pub(crate) fn is_secret_control(&self) -> bool {
+        self.frames.iter().any(|f| f.secret_control)
+    }
+
+    pub(crate) fn path_taint(&self, path: &[String]) -> Taint {
+        let secret = match path.first().map(String::as_str) {
+            Some("inputs") => path.get(1).is_some_and(|k| self.input_secret.contains(k)),
+            Some("steps") => path
+                .get(1)
+                .is_some_and(|id| self.frames.iter().rev().any(|f| f.secret_tainted_steps.contains(id))),
+            Some(var) => self.frames.iter().rev().any(|f| f.secret_tainted_vars.contains(var)),
+            None => false,
+        };
+        if secret { Taint::Secret } else { Taint::Public }
+    }
+
+    pub(crate) fn value_taint(&self, raw: &Value) -> Taint {
+        match raw {
+            Value::String(s) => ritual::template_refs(s)
+                .unwrap_or_default()
+                .iter()
+                .fold(Taint::Public, |acc, p| acc.join(self.path_taint(p))),
+            Value::Array(a) => a
+                .iter()
+                .fold(Taint::Public, |acc, v| acc.join(self.value_taint(v))),
+            Value::Object(m) => m
+                .values()
+                .fold(Taint::Public, |acc, v| acc.join(self.value_taint(v))),
+            _ => Taint::Public,
+        }
+    }
+
+    pub(crate) fn expr_taint(&self, expr: &ritual::Expr) -> Taint {
+        let mut refs = Vec::new();
+        ritual::expr_refs(expr, &mut refs);
+        refs.iter()
+            .fold(Taint::Public, |acc, p| acc.join(self.path_taint(p)))
+    }
+
+    /// Replace every `Secret`-tainted field in `rendered` (guided by raw templates in `raw`)
+    /// with the constant, length-independent sentinel `"<REDACTED>"`.
+    pub(crate) fn redact_value(&self, raw: &Value, rendered: &Value) -> (Value, bool) {
+        match (raw, rendered) {
+            (Value::Object(raw_map), Value::Object(ren_map)) => {
+                let mut out = Map::new();
+                let mut changed = false;
+                for (k, rv) in ren_map {
+                    if let Some(raw_v) = raw_map.get(k) {
+                        let (red, c) = self.redact_value(raw_v, rv);
+                        changed |= c;
+                        out.insert(k.clone(), red);
+                    } else {
+                        out.insert(k.clone(), rv.clone());
+                    }
+                }
+                (Value::Object(out), changed)
+            }
+            (Value::Array(raw_arr), Value::Array(ren_arr)) if raw_arr.len() == ren_arr.len() => {
+                let mut out = Vec::with_capacity(ren_arr.len());
+                let mut changed = false;
+                for (raw_v, rv) in raw_arr.iter().zip(ren_arr.iter()) {
+                    let (red, c) = self.redact_value(raw_v, rv);
+                    changed |= c;
+                    out.push(red);
+                }
+                (Value::Array(out), changed)
+            }
+            _ => {
+                if self.value_taint(raw).is_secret() {
+                    (Value::String(REDACTED_SENTINEL.into()), true)
+                } else {
+                    (rendered.clone(), false)
+                }
+            }
+        }
     }
 }
 
@@ -738,6 +847,12 @@ pub struct Run {
     pub(crate) abstain_control: bool,
     /// Input names passed from a parent ritual with partial-failure-dependent values.
     pub(crate) input_partial_failure: HashSet<String>,
+    /// Input names passed from a parent ritual with `Secret`-tainted values.
+    pub(crate) input_secret: HashSet<String>,
+    /// Runtime provenance: this child run was called from a `Secret`-controlled branch/loop.
+    pub(crate) secret_control: bool,
+    /// Set during `execute` when this run's returned result is `Secret`-tainted.
+    pub(crate) output_secret_tainted: bool,
     /// Runtime provenance: this child run was called from a partial-failure scope or argument.
     pub(crate) partial_failure_control: bool,
     /// Set during `execute` when this run recorded or depended on an `on_failure: continue` failure.
@@ -1123,6 +1238,9 @@ impl Run {
             input_abstain: self.input_abstain.clone(),
             abstain_control: self.abstain_control,
             input_partial_failure: self.input_partial_failure.clone(),
+            input_secret: self.input_secret.clone(),
+            secret_control: self.secret_control,
+            output_secret_tainted: false,
             partial_failure_control: self.partial_failure_control,
             body_partial_failure: false,
             body_partial_failure_sticky: false,
@@ -1236,10 +1354,13 @@ impl Run {
         let rows: Vec<(&String, &StepRecord)> =
             ids.iter().filter_map(|id| frame.steps.get_key_value(id)).collect();
         for (n, (id, record)) in rows.iter().enumerate() {
+            let mut val = json!(record);
+            val["secret_tainted"] =
+                json!(frame.secret_tainted_steps.contains(id.as_str()) || frame.secret_control);
             self.core.save_checkpoint_with(
                 &self.id,
                 &format!("top#{id}"),
-                &json!(record),
+                &val,
                 durable && n + 1 == rows.len(),
             );
         }
@@ -1257,12 +1378,14 @@ impl Run {
                 control_tainted: self.control_tainted,
                 abstain_control: self.abstain_control,
                 partial_failure_control: self.partial_failure_control,
+                secret_control: self.secret_control,
                 ..Default::default()
             }],
             input_tainted: self.input_tainted.clone(),
             caller_abstained: self.caller_abstained,
             input_abstain: self.input_abstain.clone(),
             input_partial_failure: self.input_partial_failure.clone(),
+            input_secret: self.input_secret.clone(),
             withheld_read: Default::default(),
         };
         for meter in &self.meters {
@@ -1273,7 +1396,8 @@ impl Run {
         if self.depth == 0 {
             match self.core.load_checkpoints(&self.id) {
                 Ok(map) => {
-                    let (steps, abstained) = checkpointed_top(&map);
+                    let (steps, abstained, secret_steps) =
+                        checkpointed_top_with_taint(&map, self.core.cfg.has_secret_roots());
                     // Fail closed on revive: restored model and child-ritual
                     // steps are conservatively marked model-tainted.
                     for (sid, rec) in &steps {
@@ -1281,6 +1405,7 @@ impl Run {
                             scope.frames[0].model_tainted_steps.insert(sid.clone());
                         }
                     }
+                    scope.frames[0].secret_tainted_steps.extend(secret_steps);
                     // An older checkpoint can say the frame abstained without
                     // a step record that does.
                     scope.frames[0].abstain_unrecorded = abstained
@@ -1395,6 +1520,13 @@ impl Run {
                     .frames
                     .iter()
                     .any(|f| !f.model_tainted_steps.is_empty()));
+        self.output_secret_tainted = scope.is_secret_control()
+            || scope.value_taint(&ret_raw).is_secret()
+            || (self.def.ret.is_empty()
+                && scope
+                    .frames
+                    .iter()
+                    .any(|f| !f.secret_tainted_steps.is_empty()));
         if self.def.finally.is_empty() {
             return fin;
         }
@@ -1413,15 +1545,29 @@ impl Run {
     /// calls are kept too: they are the costly work, and a cheap later step
     /// running out must not throw them away.
     fn partial(scope: &Scope) -> Map<String, Value> {
+        let secret_ctrl = scope.is_secret_control();
         scope.frames[0]
             .steps
             .iter()
-            .filter_map(|(k, v)| match v.kind {
-                StepKind::Each => Some((k.clone(), json!({"items": v.output, "counts": v.counts}))),
-                StepKind::Ritual | StepKind::Model => {
-                    Some((k.clone(), json!({"status": v.status, "output": v.output})))
+            .filter_map(|(k, v)| {
+                let is_secret = secret_ctrl || scope.frames[0].secret_tainted_steps.contains(k);
+                match v.kind {
+                    StepKind::Each => Some((
+                        k.clone(),
+                        json!({
+                            "items": if is_secret { Value::String(REDACTED_SENTINEL.into()) } else { v.output.clone() },
+                            "counts": v.counts
+                        }),
+                    )),
+                    StepKind::Ritual | StepKind::Model => Some((
+                        k.clone(),
+                        json!({
+                            "status": v.status,
+                            "output": if is_secret { Value::String(REDACTED_SENTINEL.into()) } else { v.output.clone() }
+                        }),
+                    )),
+                    _ => None,
                 }
-                _ => None,
             })
             .collect()
     }
@@ -1453,11 +1599,29 @@ impl Run {
                     Ok(result)
                 });
                 match rendered {
-                    Ok(result) => Finished {
-                        outcome: Outcome::Returned,
-                        result,
-                        error: None,
-                    },
+                    Ok(mut result) => {
+                        // Top-level `return` is a public surface: redact any Secret-tainted
+                        // field so plaintext secrets never leak into run records or MCP/CLI replies.
+                        if self.depth == 0 {
+                            if scope.is_secret_control() {
+                                if let Some(obj) = result.as_object_mut() {
+                                    for v in obj.values_mut() {
+                                        *v = Value::String(REDACTED_SENTINEL.into());
+                                    }
+                                } else {
+                                    result = Value::String(REDACTED_SENTINEL.into());
+                                }
+                            } else {
+                                let (redacted, _) = scope.redact_value(&ret, &result);
+                                result = redacted;
+                            }
+                        }
+                        Finished {
+                            outcome: Outcome::Returned,
+                            result,
+                            error: None,
+                        }
+                    }
                     Err(e) => {
                         if scope.take_withheld().is_some() {
                             // A withheld read: `finally` runs marked.
@@ -1658,7 +1822,7 @@ impl Run {
             self.check_live()?;
             match attempt(self, scope).map_err(|f| scope.withheld_fail(f)) {
                 Ok((output, abstained)) => {
-                    return Ok(Recovered { output, abstained, model_tainted: false, abstain_marked: false, partial_failure: false })
+                    return Ok(Recovered { output, abstained, model_tainted: false, abstain_marked: false, partial_failure: false, secret_tainted: false })
                 }
                 Err(f @ (Fail::Exhausted(_) | Fail::Cancelled | Fail::Denied(_) | Fail::Stale { .. } | Fail::Withheld(_))) => {
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
@@ -1714,6 +1878,7 @@ impl Run {
                             model_tainted: failure_tainted || !frame.model_tainted_steps.is_empty(),
                             abstain_marked: failure_abstain || frame.abstained || frame.abstain_sticky || !frame.abstain_steps.is_empty(),
                             partial_failure: failure_partial || frame.partial_failure_sticky || !frame.partial_failure_steps.is_empty(),
+                            secret_tainted: !frame.secret_tainted_steps.is_empty(),
                         });
                     }
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
@@ -1782,12 +1947,14 @@ impl Run {
                     let mut switch_tainted = scope.is_control_tainted();
                     let mut switch_abstain = scope.is_abstain_control();
                     let mut switch_partial_failure = scope.is_partial_failure_control();
+                    let mut switch_secret = if scope.is_secret_control() { Taint::Secret } else { Taint::Public };
                     let Recovered {
                         output: out,
                         abstained,
                         model_tainted: fallback_tainted,
                         abstain_marked: fallback_abstain,
                         partial_failure: fallback_pf,
+                        secret_tainted: fallback_secret,
                     } = self.run_with_recovery(
                         s.id.as_deref().unwrap_or(&s.operation),
                         s.retry,
@@ -1806,6 +1973,7 @@ impl Run {
                                 &mut switch_tainted,
                                 &mut switch_abstain,
                                 &mut switch_partial_failure,
+                                &mut switch_secret,
                             );
                             // Known only once the cases have been read.
                             if switch_partial_failure {
@@ -1831,6 +1999,9 @@ impl Run {
                     }
                     if (switch_partial_failure || fallback_pf) && !id.is_empty() {
                         frame.partial_failure_steps.insert(id.clone());
+                    }
+                    if (switch_secret.is_secret() || fallback_secret) && !id.is_empty() {
+                        frame.secret_tainted_steps.insert(id.clone());
                     }
                     frame.abstain_sticky |= switch_abstain || fallback_abstain;
                     frame.partial_failure_sticky |= switch_partial_failure || fallback_pf;
@@ -1872,8 +2043,32 @@ impl Run {
                                 .chain(v.expect.values())
                                 .any(|raw| scope.value_is_partial_failure(raw))
                         });
+                    let step_secret = {
+                        let base = if scope.is_secret_control() {
+                            Taint::Secret
+                        } else {
+                            scope.value_taint(&raw_args)
+                        };
+                        let hold_taint = s
+                            .hold
+                            .as_ref()
+                            .map(|raw| scope.value_taint(raw))
+                            .unwrap_or(Taint::Public);
+                        let verify_taint = s
+                            .verify
+                            .as_ref()
+                            .map(|v| {
+                                v.arguments
+                                    .values()
+                                    .chain(v.expect.values())
+                                    .fold(Taint::Public, |acc, raw| acc.join(scope.value_taint(raw)))
+                            })
+                            .unwrap_or(Taint::Public);
+                        base.join(hold_taint).join(verify_taint)
+                    };
+                    let mut produced_secret = step_secret;
                     let partial_before = self.partial_failure_work_count();
-                    let Recovered { output: out, abstained, model_tainted: fallback_tainted, abstain_marked: fallback_abstain, partial_failure: fallback_pf } = self.run_with_recovery(
+                    let Recovered { output: out, abstained, model_tainted: fallback_tainted, abstain_marked: fallback_abstain, partial_failure: fallback_pf, secret_tainted: fallback_secret } = self.run_with_recovery(
                         s.id.as_deref().unwrap_or(&s.operation),
                         s.retry,
                         &s.fallback,
@@ -1888,7 +2083,8 @@ impl Run {
                             if step_partial_failure {
                                 this.mark_partial_failure_work();
                             }
-                            let v = this.operation(s, step_idx, sc, step_tainted, step_abstain, step_partial_failure)?;
+                            let (v, op_secret) = this.operation(s, step_idx, sc, step_tainted, step_abstain, step_partial_failure, step_secret)?;
+                            produced_secret = produced_secret.join(op_secret);
                             direct = true;
                             Ok((v, false))
                         },
@@ -1918,6 +2114,9 @@ impl Run {
                     if (step_partial_failure || fallback_pf || learnt_pf) && !id.is_empty() {
                         frame.partial_failure_steps.insert(id.clone());
                     }
+                    if (produced_secret.is_secret() || fallback_secret) && !id.is_empty() {
+                        frame.secret_tainted_steps.insert(id.clone());
+                    }
                     frame.abstain_sticky |= step_abstain || fallback_abstain;
                     frame.partial_failure_sticky |= step_partial_failure || fallback_pf || learnt_pf;
                     let mut rec = if abstained {
@@ -1939,7 +2138,14 @@ impl Run {
                     let step_partial_failure = scope.is_partial_failure_control()
                         || scope.value_is_partial_failure(&model_val)
                         || s.model.abstain_if.as_deref().and_then(|c| ritual::parse_expr(c).ok()).is_some_and(|c| scope.expr_is_partial_failure(&c));
-                    let Recovered { output: out, abstained, abstain_marked: fallback_abstain, partial_failure: fallback_pf, .. } = self.run_with_recovery(
+                    let step_secret = scope.is_secret_control()
+                        || scope.value_taint(&model_val).is_secret()
+                        || s.model
+                            .abstain_if
+                            .as_deref()
+                            .and_then(|c| ritual::parse_expr(c).ok())
+                            .is_some_and(|c| scope.expr_taint(&c).is_secret());
+                    let Recovered { output: out, abstained, abstain_marked: fallback_abstain, partial_failure: fallback_pf, secret_tainted: fallback_secret, .. } = self.run_with_recovery(
                         s.id.as_deref().unwrap_or("model"),
                         s.retry,
                         &s.fallback,
@@ -1951,7 +2157,7 @@ impl Run {
                             if step_partial_failure {
                                 this.mark_partial_failure_work();
                             }
-                            this.model(s, sc)
+                            this.model(s, sc, step_secret)
                         },
                     )?;
                     if abstained {
@@ -1968,6 +2174,9 @@ impl Run {
                         }
                         if step_partial_failure || fallback_pf {
                             frame.partial_failure_steps.insert(id.clone());
+                        }
+                        if step_secret || fallback_secret {
+                            frame.secret_tainted_steps.insert(id.clone());
                         }
                     }
                     frame.abstain_sticky |= step_abstain || fallback_abstain;
@@ -1988,17 +2197,21 @@ impl Run {
                     scope.frames.last_mut().unwrap().abstain_sticky |= marked_call;
                     scope.frames.last_mut().unwrap().partial_failure_sticky |=
                         s.arguments.values().any(|raw| scope.value_is_partial_failure(raw));
-                    let (out, abstained, child_tainted) = called?;
+                    let (out, abstained, child_tainted, child_secret) = called?;
                     // A child that consulted a model depends on it in its
                     // status too (it may have abstained), whatever it returned.
                     let child_tainted = child_tainted || self.model_work_count() != work_before;
                     let ctrl_tainted = scope.is_control_tainted();
+                    let ctrl_secret = scope.is_secret_control();
                     let frame = scope.frames.last_mut().unwrap();
                     if abstained {
                         frame.note_step_abstained(&id);
                     }
                     if (child_tainted || ctrl_tainted) && !id.is_empty() {
                         frame.model_tainted_steps.insert(id.clone());
+                    }
+                    if (child_secret || ctrl_secret) && !id.is_empty() {
+                        frame.secret_tainted_steps.insert(id.clone());
                     }
                     frame.steps.insert(id, abstainable_record(abstained, StepKind::Ritual, out));
                 }
@@ -2080,6 +2293,12 @@ impl Run {
                         })
                     };
                     let cond_partial_failure = scope.expr_is_partial_failure(&s.condition);
+                    let cond_secret = scope.expr_taint(&s.condition).is_secret();
+                    if cond_secret {
+                        let mut ids = Vec::new();
+                        s.then.iter().chain(&s.otherwise).chain(s.unknown.iter().flatten()).for_each(|st| frame_ids(st, &mut ids));
+                        scope.frames.last_mut().unwrap().secret_tainted_steps.extend(ids);
+                    }
                     if cond_partial_failure {
                         self.mark_partial_failure_work();
                         let mut ids = Vec::new();
@@ -2087,21 +2306,24 @@ impl Run {
                         scope.frames.last_mut().unwrap().partial_failure_steps.extend(ids);
                     }
                     let frame = scope.frames.last_mut().unwrap();
-                    let (prev_taint, prev_abstain, prev_unknown, prev_pf) = (
+                    let (prev_taint, prev_abstain, prev_unknown, prev_pf, prev_secret) = (
                         frame.control_tainted,
                         frame.abstain_control,
                         frame.unknown_branch,
                         frame.partial_failure_control,
+                        frame.secret_control,
                     );
                     frame.control_tainted |= cond_tainted;
                     frame.abstain_control |= cond_abstain;
                     frame.unknown_branch |= reads_every_abstention;
                     frame.partial_failure_control |= cond_partial_failure;
+                    frame.secret_control |= cond_secret;
                     let branch_res = self.run_steps(run, scope);
                     let frame = scope.frames.last_mut().unwrap();
                     frame.control_tainted = prev_taint;
                     frame.abstain_control = prev_abstain;
                     frame.partial_failure_control = prev_pf;
+                    frame.secret_control = prev_secret;
                     // Whether anything after this `if` runs depends on the
                     // condition too: a branch can fail or stop the frame.
                     frame.abstain_sticky |= cond_abstain;
@@ -2173,12 +2395,26 @@ impl Run {
                     } else {
                         &m.otherwise
                     };
+                    let val_secret = scope.expr_taint(&m.value).is_secret();
+                    let logged_case = if val_secret {
+                        Some(REDACTED_SENTINEL)
+                    } else {
+                        matched_key
+                    };
                     self.emit_light(
                         "branch.match",
                         "matched arm",
-                        json!({"step":m.id.as_ref().unwrap_or(&m.value_source),"case":matched_key}),
+                        json!({"step":m.id.as_ref().unwrap_or(&m.value_source),"case":logged_case}),
                     );
                     let val_partial_failure = scope.expr_is_partial_failure(&m.value);
+                    if val_secret {
+                        let mut ids = Vec::new();
+                        for b in m.cases.values() {
+                            b.iter().for_each(|st| frame_ids(st, &mut ids));
+                        }
+                        m.otherwise.iter().for_each(|st| frame_ids(st, &mut ids));
+                        scope.frames.last_mut().unwrap().secret_tainted_steps.extend(ids);
+                    }
                     if val_partial_failure {
                         self.mark_partial_failure_work();
                         let mut ids = Vec::new();
@@ -2189,19 +2425,22 @@ impl Run {
                         scope.frames.last_mut().unwrap().partial_failure_steps.extend(ids);
                     }
                     let frame = scope.frames.last_mut().unwrap();
-                    let (prev_taint, prev_abstain, prev_pf) = (
+                    let (prev_taint, prev_abstain, prev_pf, prev_secret) = (
                         frame.control_tainted,
                         frame.abstain_control,
                         frame.partial_failure_control,
+                        frame.secret_control,
                     );
                     frame.control_tainted |= val_tainted;
                     frame.abstain_control |= val_abstain;
                     frame.partial_failure_control |= val_partial_failure;
+                    frame.secret_control |= val_secret;
                     let branch_res = self.run_steps(run_branch, scope);
                     let frame = scope.frames.last_mut().unwrap();
                     frame.control_tainted = prev_taint;
                     frame.abstain_control = prev_abstain;
                     frame.partial_failure_control = prev_pf;
+                    frame.secret_control = prev_secret;
                     frame.abstain_sticky |= val_abstain;
                     frame.partial_failure_sticky |= val_partial_failure;
                     branch_res?;
@@ -2273,6 +2512,7 @@ impl Run {
         tainted: &mut bool,
         abstain: &mut bool,
         partial_failure: &mut bool,
+        secret: &mut Taint,
     ) -> Result<Value, Fail> {
         let sid = s.id.as_deref().unwrap_or("data.switch");
         let _grants = self.guard_reagent_rbac(sid, "data.switch", "pure")?;
@@ -2305,6 +2545,7 @@ impl Run {
             if scope.expr_is_partial_failure(&expr) {
                 *partial_failure = true;
             }
+            *secret = secret.join(scope.expr_taint(&expr));
             let truth = ritual::eval_truth(&expr, scope, limit)
                 .map_err(|e| Fail::Failed(format!("step {sid}: data.switch cases[{idx}].when `{when_src}`: {e}")))?;
             match truth {
@@ -2351,6 +2592,7 @@ impl Run {
         if scope.value_is_partial_failure(chosen_raw) {
             *partial_failure = true;
         }
+        *secret = secret.join(scope.value_taint(chosen_raw));
         let out = ritual::render_value(chosen_raw, scope)
             .map_err(|e| Fail::Failed(format!("data.switch: {e}")))?;
         if let Some(msg) = scope.take_withheld() {
@@ -2364,13 +2606,18 @@ impl Run {
                 limit,
             )));
         }
+        let (logged_arm, shown) = if secret.is_secret() {
+            (REDACTED_SENTINEL, REDACTED_SENTINEL.to_string())
+        } else {
+            (arm_label, brief(&out))
+        };
         self.emit_light(
             "op",
-            format!("data.switch ({arm_label}) → {}", brief(&out)),
+            format!("data.switch ({logged_arm}) → {shown}"),
             json!({
                 "step": sid,
                 "operation": "data.switch",
-                "arguments": {"selected": arm_label},
+                "arguments": {"selected": logged_arm},
                 "effect": "pure",
                 "state": "applied",
                 "evidence": {"class": "pure"},
@@ -2379,6 +2626,7 @@ impl Run {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn operation(
         &mut self,
         s: &plan::Operation,
@@ -2387,7 +2635,8 @@ impl Run {
         step_tainted: bool,
         step_abstain: bool,
         step_partial_failure: bool,
-    ) -> Result<Value, Fail> {
+        step_secret: Taint,
+    ) -> Result<(Value, Taint), Fail> {
         let op = s.operation.as_str();
         let sid = s.id.as_deref().unwrap_or(op);
         let fence_step = self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:{op}"));
@@ -2398,7 +2647,8 @@ impl Run {
         let render = |v: Value, scope: &Scope| {
             ritual::render_value(&v, scope).map_err(|e| Fail::Failed(format!("{op}: {e}")))
         };
-        let mut raw_args = object(&s.arguments);
+        let raw_args_full = object(&s.arguments);
+        let mut raw_args = raw_args_full.clone();
         // A collection's body (map/fold arguments, filter predicate) is
         // evaluated per item, never rendered as text from the outer scope.
         let body_key = match op {
@@ -2424,13 +2674,33 @@ impl Run {
                 "an abstained result cannot authorize a write in this scope".into(),
             ));
         }
-        let check = match &s.verify {
-            Some(v) => Some(reagent::Check {
-                observe: v.observe.clone(),
-                arguments: render(object(&v.arguments), scope)?,
-                expect: render(object(&v.expect), scope)?,
-            }),
-            None => None,
+        let (check, mut preview_check, mut verify_redacted) = match &s.verify {
+            Some(v) => {
+                let raw_v_args = object(&v.arguments);
+                let raw_v_exp = object(&v.expect);
+                let ren_v_args = render(raw_v_args.clone(), scope)?;
+                let ren_v_exp = render(raw_v_exp.clone(), scope)?;
+                let (mut p_args, mut red_a) = scope.redact_value(&raw_v_args, &ren_v_args);
+                let (mut p_exp, mut red_e) = scope.redact_value(&raw_v_exp, &ren_v_exp);
+                if scope.is_secret_control() {
+                    p_args = Value::String(REDACTED_SENTINEL.into());
+                    p_exp = Value::String(REDACTED_SENTINEL.into());
+                    red_a = true;
+                    red_e = true;
+                }
+                let real = reagent::Check {
+                    observe: v.observe.clone(),
+                    arguments: ren_v_args,
+                    expect: ren_v_exp,
+                };
+                let preview = reagent::Check {
+                    observe: v.observe.clone(),
+                    arguments: p_args,
+                    expect: p_exp,
+                };
+                (Some(real), Some(preview), red_a || red_e)
+            }
+            None => (None, None, false),
         };
         let step_hold = Self::eval_bool_flag(s.hold.as_ref(), scope, op, sid, "`hold`")?;
 
@@ -2460,6 +2730,78 @@ impl Run {
             "the pact's caller hold",
         )?;
         let is_write = !matches!(effect, "read" | "pure");
+        // Two-level IFC (H1 + R1): classify against the resolved `(root, path)` target,
+        // including ancestor-of-secret-root for directory-wide ops (`list`/`walk`),
+        // and classify `verify.observe` reads identically so secret observe targets taint the step.
+        let observe_secret = check.as_ref().is_some_and(|c| {
+            c.observe.starts_with("file.")
+                && c.arguments["root"].as_str().is_some_and(|r| {
+                    let dir_op = matches!(c.observe.as_str(), "file.list" | "file.walk");
+                    self.core
+                        .cfg
+                        .file_path_classification(r, c.arguments["path"].as_str(), dir_op)
+                        == summonr_proto::config::Classification::Secret
+                })
+        });
+        if observe_secret {
+            verify_redacted = true;
+            if let Some(ref mut pc) = preview_check {
+                pc.arguments = Value::String(REDACTED_SENTINEL.into());
+                pc.expect = Value::String(REDACTED_SENTINEL.into());
+            }
+        }
+        let op_secret = {
+            let read_secret = if effect == "read" && reagent == "file" {
+                let dir_op = matches!(tool, "list" | "walk");
+                let target_class = args["root"]
+                    .as_str()
+                    .map(|r| {
+                        self.core
+                            .cfg
+                            .file_path_classification(r, args["path"].as_str(), dir_op)
+                    })
+                    .unwrap_or(summonr_proto::config::Classification::Public);
+                if target_class == summonr_proto::config::Classification::Secret {
+                    Taint::Secret
+                } else {
+                    Taint::Public
+                }
+            } else {
+                Taint::Public
+            };
+            let obs_taint = if observe_secret { Taint::Secret } else { Taint::Public };
+            step_secret.join(read_secret).join(obs_taint)
+        };
+        // Flow rule: a `Secret`-tainted value flowing into a `Public`-classified write target
+        // fails closed (`Fail::Denied`, exit 4) unless explicit `declassify` is granted.
+        if is_write && step_secret.is_secret() {
+            let allowed = if reagent == "file" {
+                args["root"].as_str().is_some_and(|root| {
+                    let rel = args["path"].as_str();
+                    self.core.cfg.file_path_classification(root, rel, false)
+                        == summonr_proto::config::Classification::Secret
+                        || self.core.cfg.file_path_allows_declassify(root, rel)
+                })
+            } else {
+                false
+            };
+            if !allowed {
+                return Err(Fail::Denied(format!(
+                    "IFC violation: secret-tainted data cannot flow into public write target `{op}` without explicit declassification"
+                )));
+            }
+        }
+        let (mut preview_args, mut any_redacted) = scope.redact_value(&raw_args_full, &args);
+        if scope.is_secret_control() {
+            if let Some(obj) = preview_args.as_object_mut() {
+                for (k, v) in obj.iter_mut() {
+                    if !matches!(k.as_str(), "root" | "path") {
+                        *v = Value::String(REDACTED_SENTINEL.into());
+                        any_redacted = true;
+                    }
+                }
+            }
+        }
         let simulated_io = self.io.simulates(op, Some(&self.core.cfg));
         let (floor_seen, floor_denied_in_sim) = if is_write {
             let probe_auth = self.authority(&grants);
@@ -2542,12 +2884,24 @@ impl Run {
         // authorized and recorded as simulated, with `would_hold`.
         let would_hold = hold && simulated_io;
         if hold && !would_hold {
-            return self.hold_operation(
-                s, sid, op, effect, &args, check.as_ref(), &grants,
-                tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
-                &held_by,
-                scope,
-            );
+            return self
+                .hold_operation(
+                    s,
+                    sid,
+                    op,
+                    effect,
+                    &args,
+                    &preview_args,
+                    any_redacted,
+                    check.as_ref(),
+                    preview_check.as_ref(),
+                    verify_redacted,
+                    &grants,
+                    tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
+                    &held_by,
+                    scope,
+                )
+                .map(|v| (v, op_secret));
         }
 
         // Mana prices inference and contact with the world: a pure
@@ -2596,10 +2950,15 @@ impl Run {
                 .map_err(|e| Fail::Failed(e.message))?
             {
                 crate::core::FenceAcquire::Cached { output, evidence } => {
+                    let safe_evidence = if op_secret.is_secret() {
+                        redact_evidence(evidence)
+                    } else {
+                        evidence
+                    };
                     self.emit(
                         "op.fenced",
                         format!("{op} {sid} → cached (already applied)"),
-                        json!({"step": sid, "operation": op, "state": "cached", "evidence": evidence}),
+                        json!({"step": sid, "operation": op, "state": "cached", "evidence": safe_evidence}),
                     );
                     scope
                         .frames
@@ -2609,9 +2968,9 @@ impl Run {
                         .push(EffectRecord::Applied {
                             step: sid.into(),
                             operation: op.into(),
-                            evidence,
+                            evidence: safe_evidence,
                         });
-                    return Ok(output);
+                    return Ok((output, op_secret));
                 }
                 crate::core::FenceAcquire::Blocked { reason } => {
                     self.emit(
@@ -2637,7 +2996,7 @@ impl Run {
             self.emit(
                 "op.intent",
                 format!("{sid}: dispatch {op}"),
-                json!({"step":sid,"operation":op,"arguments":args,"effect":effect,"fence_key":fence_key}),
+                json!({"step":sid,"operation":op,"arguments":preview_args,"effect":effect,"fence_key":fence_key}),
             );
         }
         match reagent::perform(
@@ -2648,13 +3007,24 @@ impl Run {
             &auth,
             &self.io.as_ref(),
         ) {
-            Ok((out, evidence)) => self.record_operation_ok(
-                sid, op, tool, effect, &args, check.as_ref(), would_hold,
-                fence_key.as_deref(), out, evidence, scope,
-            ),
-            Err(f) => self.record_operation_err(
-                sid, op, effect, &args, fence_key.as_deref(), f, scope,
-            ),
+            Ok((out, evidence)) => self
+                .record_operation_ok(
+                    sid, op, tool, effect, &args, &preview_args, op_secret, check.as_ref(), would_hold,
+                    fence_key.as_deref(), out, evidence, scope,
+                )
+                .map(|v| (v, op_secret)),
+            Err(f) => {
+                let safe_f = match f {
+                    Fail::Unverified(_) if op_secret.is_secret() => {
+                        Fail::Unverified(format!("step {sid} verification failed ({REDACTED_SENTINEL})"))
+                    }
+                    other => other,
+                };
+                self.record_operation_err(
+                    sid, op, effect, &preview_args, fence_key.as_deref(), safe_f, scope,
+                )
+                .map(|v| (v, op_secret))
+            }
         }
     }
 
@@ -2666,7 +3036,11 @@ impl Run {
         op: &str,
         effect: &str,
         args: &Value,
+        preview_args: &Value,
+        any_redacted: bool,
         check: Option<&reagent::Check>,
+        preview_check: Option<&reagent::Check>,
+        verify_redacted: bool,
         grants: &[Grant],
         tag: Option<(&crate::core::pacts::PactTag, bool, bool)>,
         held_by: &[&str],
@@ -2704,51 +3078,97 @@ impl Run {
             )));
         }
         self.check_live()?;
+        let secret_ctrl = scope.is_secret_control();
         let frame = scope.frames.last().unwrap();
         let because: Map<String, Value> = frame
             .steps
             .iter()
             .filter(|(_, v)| v.kind.produces_result())
-            .map(|(k, v)| (k.clone(), v.output.clone()))
+            .map(|(k, v)| {
+                let val = if secret_ctrl || frame.secret_tainted_steps.contains(k) {
+                    Value::String(REDACTED_SENTINEL.into())
+                } else {
+                    v.output.clone()
+                };
+                (k.clone(), val)
+            })
             .collect();
         let selection: Vec<String> = self.selected.lock().unwrap().iter().cloned().collect();
-        let evidence_pins = self.read_evidence.lock().unwrap().snapshot(
+        let (evidence_pins, pin_fds) = self.read_evidence.lock().unwrap().snapshot_with_fds(
             &self.flow,
             held_by
                 .iter()
                 .any(|cause| matches!(*cause, "unknown" | "partial_failure")),
         );
-        let encoded =
+        let encoded_sealed =
             serde_json::to_string(&evidence_pins).map_err(|e| Fail::Failed(e.to_string()))?;
+        let mut any_secret_evidence = false;
+        let mut public_evidence_pins = BTreeMap::new();
+        for (ev_path, pin) in &evidence_pins {
+            if self.core.cfg.path_is_secret(ev_path) {
+                any_secret_evidence = true;
+                public_evidence_pins.insert(
+                    ev_path.clone(),
+                    json!({
+                        "redacted": true,
+                        "sha256": REDACTED_SENTINEL,
+                        "expected": REDACTED_SENTINEL,
+                        "first": REDACTED_SENTINEL,
+                        "stale": pin["stale"],
+                        "unpinned": pin["unpinned"],
+                    }),
+                );
+            } else {
+                public_evidence_pins.insert(ev_path.clone(), pin.clone());
+            }
+        }
+        let encoded_public = serde_json::to_string(&public_evidence_pins)
+            .map_err(|e| Fail::Failed(e.to_string()))?;
+        let target_is_secret = op.starts_with("file.")
+            && args["root"].as_str().is_some_and(|r| {
+                self.core
+                    .cfg
+                    .file_path_classification(r, args["path"].as_str(), false)
+                    == summonr_proto::config::Classification::Secret
+            });
+        let (public_digest, sealed_digest) = match digest.as_deref() {
+            Some(d) if target_is_secret && d != "missing" => (Some(REDACTED_SENTINEL), Some(d)),
+            other => (other, None),
+        };
         let pid = self
             .core
-            .propose_with_evidence(
+            .propose_with_evidence_and_sealed(
                 &self.id,
                 &self.root_ritual,
                 sid,
                 op,
                 effect,
-                args,
-                check,
+                preview_args,
+                any_redacted.then_some(args),
+                if verify_redacted { preview_check } else { check },
+                if verify_redacted { check } else { None },
                 &selection,
                 &Value::Object(because),
                 grants,
-                digest.as_deref(),
+                public_digest,
+                sealed_digest,
                 s.unbound,
                 tag,
                 s.petition_ttl,
                 held_by,
-                Some(&encoded),
+                Some(&encoded_public),
+                any_secret_evidence.then_some(encoded_sealed.as_str()),
             )
             .map_err(|e| Fail::Failed(e.message))?;
+        self.core.pin_table.insert(&pid, pin_fds);
 
-        let mut held_data = json!({"step": sid, "petition": pid, "operation": op, "arguments": args, "state": "held", "unbound": unbound, "held_by": held_by});
+        let mut held_data = json!({"step": sid, "petition": pid, "operation": op, "arguments": preview_args, "state": "held", "unbound": unbound, "held_by": held_by});
         if !evidence_pins.is_empty() {
             held_data["evidence_pins"] = json!(evidence_pins.len());
         }
         self.emit(
             "held",
-            format!("{op} {} held as petition {pid}", brief(args)),
+            format!("{op} {} held as petition {pid}", brief(preview_args)),
             held_data,
         );
         scope
@@ -2901,6 +3321,8 @@ impl Run {
         tool: &str,
         effect: &str,
         args: &Value,
+        preview_args: &Value,
+        op_secret: Taint,
         check: Option<&reagent::Check>,
         would_hold: bool,
         fence_key: Option<&str>,
@@ -2908,26 +3330,35 @@ impl Run {
         evidence: Evidence,
         scope: &mut Scope,
     ) -> Result<Value, Fail> {
+        let simulated = matches!(evidence, Evidence::Simulated { .. });
+        let safe_evidence = if op_secret.is_secret() {
+            redact_evidence(evidence)
+        } else {
+            evidence
+        };
         if let Some(fk) = fence_key {
-            if !matches!(evidence, Evidence::Simulated { .. }) {
-                self.core.fence_complete(fk, &out, &evidence);
+            if !simulated {
+                self.core.fence_complete(fk, &out, &safe_evidence);
             }
         }
         let is_cmd = op.starts_with("cmd.") && tool != "list";
-        let shown = match (&out, tool) {
-            (Value::Array(a), _) => format!("{} items", a.len()),
-            _ if is_cmd => format!(
-                "exit {}, {} chars",
-                out["code"],
-                out["stdout"].as_str().map(|t| t.chars().count()).unwrap_or(0)
-            ),
-            (_, "read") => format!(
-                "{} chars",
-                out["text"].as_str().map(|t| t.chars().count()).unwrap_or(0)
-            ),
-            _ => brief(&out),
+        let shown = if op_secret.is_secret() {
+            REDACTED_SENTINEL.to_string()
+        } else {
+            match (&out, tool) {
+                (Value::Array(a), _) => format!("{} items", a.len()),
+                _ if is_cmd => format!(
+                    "exit {}, {} chars",
+                    out["code"],
+                    out["stdout"].as_str().map(|t| t.chars().count()).unwrap_or(0)
+                ),
+                (_, "read") => format!(
+                    "{} chars",
+                    out["text"].as_str().map(|t| t.chars().count()).unwrap_or(0)
+                ),
+                _ => brief(&out),
+            }
         };
-        let simulated = matches!(evidence, Evidence::Simulated { .. });
         let mut observation = None;
         if !simulated && effect != "pure" && (args["path"].is_string() || op.starts_with("file.")) {
             let path = std::path::Path::new(args["root"].as_str().unwrap_or(""))
@@ -2941,30 +3372,45 @@ impl Run {
             if effect == "read" {
                 let digest = crate::cassette::read_digest(op, &out);
                 observation = Some((path.clone(), digest.clone()));
-                ledger.observe(path, sid, digest);
+                let require_identity = op.starts_with("file.") && digest.is_some();
+                let pin = if require_identity {
+                    crate::file_reagent::open_path_pin(&path)
+                } else {
+                    None
+                };
+                ledger.observe_with_pin(path, sid, digest, pin, require_identity);
             } else if op.starts_with("file.") {
                 ledger.mutate(&path, sid, op, &out);
             }
         }
         let state = if simulated { "simulated" } else { "applied" };
-        let text = format!("{op} {} → {shown}", brief(args));
+        let text = format!("{op} {} → {shown}", brief(preview_args));
         if effect == "pure" {
-            let mut ev = serde_json::to_value(&evidence).expect("evidence serializes");
+            let mut ev = serde_json::to_value(&safe_evidence).expect("evidence serializes");
             if let Some(o) = ev.get_mut("observed") {
-                *o = digest_large(o);
+                *o = if op_secret.is_secret() {
+                    Value::String(REDACTED_SENTINEL.into())
+                } else {
+                    digest_large(o)
+                };
             }
-            let mut data = json!({"step": sid, "operation": op, "arguments": digest_large(args), "effect": effect, "state": state, "evidence": ev});
-            if op == "data.arg_grounded" {
+            let mut data = json!({"step": sid, "operation": op, "arguments": digest_large(preview_args), "effect": effect, "state": state, "evidence": ev});
+            if op == "data.arg_grounded" && !op_secret.is_secret() {
                 data["arguments"] = args.clone();
                 data["output"] = out.clone();
             }
             self.emit_light("op", text, data);
             return Ok(out);
         }
-        let mut data = json!({"step": sid, "operation": op, "arguments": args, "effect": effect, "state": state, "evidence": evidence});
+        let logged_evidence = serde_json::to_value(&safe_evidence).expect("evidence serializes");
+        let mut data = json!({"step": sid, "operation": op, "arguments": preview_args, "effect": effect, "state": state, "evidence": logged_evidence});
         if let Some((path, digest)) = observation {
             data["read_path"] = json!(path);
-            data["read_digest"] = json!(digest.as_deref().unwrap_or("unpinned"));
+            data["read_digest"] = if op_secret.is_secret() {
+                json!(REDACTED_SENTINEL)
+            } else {
+                json!(digest.as_deref().unwrap_or("unpinned"))
+            };
         }
         if would_hold {
             data["would_hold"] = json!(true);
@@ -2988,31 +3434,32 @@ impl Run {
                     );
                 }
             } else if check.is_some() {
-                self.emit(
-                    "check",
+                let check_text = if op_secret.is_secret() {
+                    format!("{sid} verified: {REDACTED_SENTINEL}")
+                } else {
                     format!(
                         "{sid} verified: {} observed {}",
-                        evidence.observation().map(|(by, _)| by).unwrap_or(""),
-                        evidence
+                        safe_evidence.observation().map(|(by, _)| by).unwrap_or(""),
+                        safe_evidence
                             .observation()
                             .map(|(_, v)| brief(v))
                             .unwrap_or_default()
-                    ),
-                    serde_json::to_value(&evidence).expect("evidence serializes"),
-                );
+                    )
+                };
+                self.emit("check", check_text, logged_evidence);
             }
             let record = if simulated {
                 EffectRecord::Simulated {
                     step: sid.into(),
                     operation: op.into(),
-                    evidence,
+                    evidence: safe_evidence,
                     would_hold,
                 }
             } else {
                 EffectRecord::Applied {
                     step: sid.into(),
                     operation: op.into(),
-                    evidence,
+                    evidence: safe_evidence,
                 }
             };
             scope.frames.last_mut().unwrap().effects.push(record);
@@ -3168,7 +3615,7 @@ impl Run {
         Ok(parts)
     }
 
-    fn model(&mut self, s: &plan::Model, scope: &Scope) -> Result<(Value, bool), Fail> {
+    fn model(&mut self, s: &plan::Model, scope: &Scope, step_secret: bool) -> Result<(Value, bool), Fail> {
         self.mark_impure();
         self.mark_model_work();
         let m = &s.model;
@@ -3346,7 +3793,12 @@ impl Run {
         }
         let problems: Vec<_> = seed_warning.into_iter().collect();
         let site = self.scoped_site(Some(sid), "");
-        let mut attempt_data = json!({"step":sid,"site":site,"model":model,"payload":payload,"schema":m.schema,"usage":"unknown until response",
+        let logged_attempt_payload = if step_secret {
+            Value::String(REDACTED_SENTINEL.into())
+        } else {
+            payload
+        };
+        let mut attempt_data = json!({"step":sid,"site":site,"model":model,"payload":logged_attempt_payload,"schema":m.schema,"usage":"unknown until response",
             "mana_enforcement": enforcement, "attunement": attunement, "problems": problems});
         if let Some(order) = &m.schema_order {
             attempt_data["schema_order"] = json!(order);
@@ -3379,9 +3831,19 @@ impl Run {
         } else {
             "checked afterward only"
         };
+        let logged_model_payload = if step_secret {
+            Value::String(REDACTED_SENTINEL.into())
+        } else {
+            resp.payload.clone()
+        };
+        let logged_response = if step_secret {
+            REDACTED_SENTINEL
+        } else {
+            resp.content.as_str()
+        };
         let mut model_data = json!({
             "step": sid, "site": site, "model": model, "context": "fresh", "manifest": manifest,
-            "payload": resp.payload, "schema": m.schema, "response": resp.content,
+            "payload": logged_model_payload, "schema": m.schema, "response": logged_response,
             "model_fingerprint": resp.fingerprint,
             "done_reason": resp.done_reason,
             "usage": {
@@ -3412,12 +3874,12 @@ impl Run {
             Some(schema) => {
                 let parsed: Value = serde_json::from_str(resp.content.trim()).map_err(|e| {
                     let f = Fail::Invalid(format!("step {sid}: output is not JSON: {e}"));
-                    self.emit("invalid", f.message(), json!({"response": resp.content}));
+                    self.emit("invalid", f.message(), json!({"response": logged_response}));
                     f
                 })?;
                 ritual::check_schema(schema, &parsed, "").map_err(|e| {
                     let f = Fail::Invalid(format!("step {sid}: {e}"));
-                    self.emit("invalid", f.message(), json!({"response": resp.content}));
+                    self.emit("invalid", f.message(), json!({"response": logged_response}));
                     f
                 })?;
                 parsed
@@ -3436,10 +3898,15 @@ impl Run {
                 .map_err(|e| Fail::Failed(format!("step {sid} abstain_if: {e}")))?
                 != ritual::Truth::False;
             if abstained {
+                let logged_abstain_output = if step_secret {
+                    Value::String(REDACTED_SENTINEL.into())
+                } else {
+                    output.clone()
+                };
                 self.emit(
                     "abstain",
                     format!("{sid} abstained"),
-                    json!({"step": sid, "site": site, "output": output}),
+                    json!({"step": sid, "site": site, "output": logged_abstain_output}),
                 );
             }
         }
@@ -3454,7 +3921,7 @@ impl Run {
         s: &plan::Ritual,
         step_idx: usize,
         scope: &mut Scope,
-    ) -> Result<(Value, bool, bool), Fail> {
+    ) -> Result<(Value, bool, bool, bool), Fail> {
         let name = s.ritual.as_str();
         let sid = s.id.as_deref().unwrap_or(name);
         if scope.is_control_tainted() || s.arguments.values().any(|raw| scope.value_is_model_tainted(raw)) {
@@ -3497,6 +3964,27 @@ impl Run {
         let impure_before = self.impure_count();
         let principal_str = self.principal.to_string();
         let on_behalf_str = self.on_behalf.as_ref().map(ToString::to_string);
+        let mut child_input_secret = HashSet::new();
+        for (k, raw_v) in &s.arguments {
+            if scope.is_secret_control() || scope.value_taint(raw_v).is_secret() {
+                child_input_secret.insert(k.clone());
+            }
+        }
+        let stored_inputs = if child_input_secret.is_empty() && !scope.is_secret_control() {
+            inputs.clone()
+        } else if let Some(obj) = inputs.as_object() {
+            let mut m = Map::new();
+            for (k, v) in obj {
+                if scope.is_secret_control() || child_input_secret.contains(k) {
+                    m.insert(k.clone(), Value::String(REDACTED_SENTINEL.into()));
+                } else {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(m)
+        } else {
+            Value::String(REDACTED_SENTINEL.into())
+        };
         self.core.insert_summon_with(
             &child_id,
             Some(&self.id),
@@ -3504,7 +3992,7 @@ impl Run {
             version,
             &hash,
             model.as_deref(),
-            &inputs,
+            &stored_inputs,
             &def.mana,
             None,
             Some(&principal_str),
@@ -3537,6 +4025,9 @@ impl Run {
             grants: Arc::new(child_grants),
             depth: self.depth + 1,
             input_tainted: child_input_tainted,
+            input_secret: child_input_secret,
+            secret_control: scope.is_secret_control(),
+            output_secret_tainted: false,
             // The parent's root frame carries the parent's own mark, so this
             // passes down through any depth of calls.
             control_tainted: scope.is_control_tainted(),
@@ -3577,10 +4068,32 @@ impl Run {
             Some(report) => json!({"models": "held by the calling summon", "finally": report}),
             None => json!("held by the calling summon"),
         };
-        self.core.finish_summon(&child_id, &fin, cleanup);
+        let stored_fin = if run.output_secret_tainted {
+            let mut red = fin.result.clone();
+            if let Some(obj) = red.as_object_mut() {
+                for v in obj.values_mut() {
+                    *v = Value::String(REDACTED_SENTINEL.into());
+                }
+            } else {
+                red = Value::String(REDACTED_SENTINEL.into());
+            }
+            Finished {
+                outcome: fin.outcome,
+                result: red,
+                error: fin.error.clone(),
+            }
+        } else {
+            Finished {
+                outcome: fin.outcome,
+                result: fin.result.clone(),
+                error: fin.error.clone(),
+            }
+        };
+        self.core.finish_summon(&child_id, &stored_fin, cleanup);
         // Usage only changes with model calls, which are impure.
         self.persist_usage(self.impure_count() != impure_before);
         let child_tainted = run.output_model_tainted;
+        let child_secret = run.output_secret_tainted;
         // Recorded where it happens: a child that abstains and then fails
         // still abstained.
         // A child that got through on something that depended on an
@@ -3601,8 +4114,8 @@ impl Run {
             parent.abstain_unrecorded |= fin.outcome != Outcome::Abstained;
         }
         match fin.outcome {
-            Outcome::Returned => Ok((fin.result, false, child_tainted)),
-            Outcome::Abstained => Ok((Value::Null, true, child_tainted)),
+            Outcome::Returned => Ok((fin.result, false, child_tainted, child_secret)),
+            Outcome::Abstained => Ok((Value::Null, true, child_tainted, child_secret)),
             Outcome::Exhausted => Err(Fail::Exhausted(format!(
                 "in {name} ({child_id}): {}",
                 fin.error.unwrap_or_default()
@@ -3740,6 +4253,7 @@ impl Run {
         }
         let var_abstain = scope.is_abstain_control();
         let var_pf = scope.is_partial_failure_control();
+        let var_secret = scope.is_secret_control();
         scope.frames.push(Frame {
             vars: BTreeMap::from([(var.to_string(), item)]),
             model_tainted_vars,
@@ -3748,6 +4262,8 @@ impl Run {
             abstain_control: var_abstain,
             partial_failure_vars: var_pf.then(|| var.to_string()).into_iter().collect(),
             partial_failure_control: var_pf,
+            secret_tainted_vars: var_secret.then(|| var.to_string()).into_iter().collect(),
+            secret_control: var_secret,
             ..Default::default()
         });
         let next_prefix = format!("{}{each_site}[{i}]/", self.fence_prefix);
@@ -3819,6 +4335,20 @@ impl Run {
                     .insert(id.clone());
             }
         }
+        let source_secret = scope.is_secret_control()
+            || (s.literal.is_none() && scope.path_taint(path).is_secret());
+        let prev_each_secret = scope.frames.last().unwrap().secret_control;
+        if source_secret {
+            scope.frames.last_mut().unwrap().secret_control = true;
+            if !id.is_empty() {
+                scope
+                    .frames
+                    .last_mut()
+                    .unwrap()
+                    .secret_tainted_steps
+                    .insert(id.clone());
+            }
+        }
         let list = if let Some(items) = &s.literal {
             items.clone()
         } else {
@@ -3856,6 +4386,10 @@ impl Run {
         let mut any_item_tainted = source_tainted
             || (resume_from > 0 && (may_consult_model(body) || self.model_work_count() > 0));
         let mut any_item_pf = source_pf || (resume_from > 0 && may_have_continue_loop(body));
+        let mut any_item_secret = source_secret
+            || (resume_from > 0
+                && self.core.cfg.has_secret_roots()
+                && may_observe_files(&self.core.cfg, body));
         // The same for the abstain mark: the set of items that decided
         // depends on any item that abstained.
         let abstain_before_items = self.abstain_work_count();
@@ -3932,6 +4466,9 @@ impl Run {
                 if !frame.partial_failure_steps.is_empty() || frame.partial_failure_sticky {
                     any_item_pf = true;
                     self.mark_partial_failure_work();
+                }
+                if !frame.secret_tainted_steps.is_empty() || frame.secret_control {
+                    any_item_secret = true;
                 }
                 if !keep_going && frame.partial_failure_sticky {
                     scope.frames.last_mut().unwrap().partial_failure_control = true;
@@ -4055,6 +4592,9 @@ impl Run {
                         any_item_pf = true;
                         self.mark_partial_failure_work();
                     }
+                    if !frame.secret_tainted_steps.is_empty() || frame.secret_control {
+                        any_item_secret = true;
+                    }
                     if let Some(f) = self.record_batch_item(
                         impure_before,
                         &id,
@@ -4124,6 +4664,7 @@ impl Run {
         scope.frames.last_mut().unwrap().control_tainted = prev_each_taint;
         scope.frames.last_mut().unwrap().abstain_control = prev_each_abstain;
         scope.frames.last_mut().unwrap().partial_failure_control = prev_each_pf;
+        scope.frames.last_mut().unwrap().secret_control = prev_each_secret;
         // A loop that stops on a failed item ended here only because of how
         // its items ended, and an abstention is one of the ways: whatever
         // follows depends on it. One that keeps going past failures does not.
@@ -4150,6 +4691,14 @@ impl Run {
                 .last_mut()
                 .unwrap()
                 .partial_failure_steps
+                .insert(id.clone());
+        }
+        if any_item_secret && !id.is_empty() {
+            scope
+                .frames
+                .last_mut()
+                .unwrap()
+                .secret_tainted_steps
                 .insert(id.clone());
         }
         marked.counts = Some(counts);
@@ -4291,6 +4840,8 @@ struct Recovered {
     abstain_marked: bool,
     /// Likewise for partial-failure propagation.
     partial_failure: bool,
+    /// Likewise for two-level IFC secret taint propagation.
+    secret_tainted: bool,
 }
 
 /// Whether rendering `raw` can fail on a value that depends on a partial
@@ -4448,21 +4999,68 @@ fn frame_ids(step: &Step, out: &mut Vec<String>) {
     }
 }
 
+/// Redact secret-bearing fields (`observed`, `expected`, `would`) from an `Evidence`
+/// value before emitting it to public events, `frame.effects`, or petition results.
+pub(crate) fn redact_evidence(evidence: Evidence) -> Evidence {
+    let red = || Value::String(REDACTED_SENTINEL.into());
+    match evidence {
+        Evidence::Computed { observed } => Evidence::Computed {
+            observed: if observed.is_null() { Value::Null } else { red() },
+        },
+        Evidence::Reported { observed } => Evidence::Reported {
+            observed: if observed.is_null() { Value::Null } else { red() },
+        },
+        Evidence::Observed { by, .. } => Evidence::Observed {
+            by,
+            observed: red(),
+            expected: red(),
+        },
+        Evidence::Simulated { .. } => Evidence::Simulated { would: red() },
+    }
+}
+
 /// The completed top-level steps of a run: the whole frame under `top` as
 /// older cores wrote it, then one row per step (`top#ID`). The frame is
 /// abstained when any of them is.
+#[allow(dead_code)]
 pub(crate) fn checkpointed_top(map: &BTreeMap<String, Value>) -> (BTreeMap<String, StepRecord>, bool) {
+    let (steps, abstained, _) = checkpointed_top_with_taint(map, false);
+    (steps, abstained)
+}
+
+/// Like [`checkpointed_top`], also restoring per-step `Taint::Secret` marks.
+/// Legacy checkpoints without a `secret_tainted` label fail closed whenever any
+/// `secret`-classified root is configured.
+pub(crate) fn checkpointed_top_with_taint(
+    map: &BTreeMap<String, Value>,
+    has_secret_roots: bool,
+) -> (BTreeMap<String, StepRecord>, bool, HashSet<String>) {
     let mut abstained = false;
+    let mut secret_steps = HashSet::new();
     let mut steps: BTreeMap<String, StepRecord> = match map.get("top") {
         Some(top) => {
             abstained = top["abstained"].as_bool().unwrap_or(false);
-            serde_json::from_value(top["steps"].clone()).unwrap_or_default()
+            let loaded: BTreeMap<String, StepRecord> =
+                serde_json::from_value(top["steps"].clone()).unwrap_or_default();
+            if has_secret_roots {
+                secret_steps.extend(loaded.keys().cloned());
+            }
+            loaded
         }
         None => BTreeMap::new(),
     };
     for (path, v) in map.range("top#".to_string()..) {
         let Some(id) = path.strip_prefix("top#") else { break };
-        if let Ok(record) = serde_json::from_value::<StepRecord>(v.clone()) {
+        let mut clean = v.clone();
+        let flag = clean
+            .as_object_mut()
+            .and_then(|m| m.remove("secret_tainted"))
+            .and_then(|b| b.as_bool());
+        if let Ok(record) = serde_json::from_value::<StepRecord>(clean) {
+            let is_secret = flag.unwrap_or(has_secret_roots);
+            if is_secret {
+                secret_steps.insert(id.to_string());
+            }
             steps.insert(id.to_string(), record);
         }
     }
@@ -4477,7 +5075,7 @@ pub(crate) fn checkpointed_top(map: &BTreeMap<String, Value>) -> (BTreeMap<Strin
             strip_abstained_items(&mut record.output);
         }
     }
-    (steps, abstained)
+    (steps, abstained, secret_steps)
 }
 
 /// The items of a top-level `each` already recorded: one checkpoint row per

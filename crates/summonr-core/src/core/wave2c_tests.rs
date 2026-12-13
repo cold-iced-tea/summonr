@@ -651,7 +651,7 @@ fn track_d1_threat_2_scrub_audit_zero_mana_and_fail_closed() {
     assert_eq!(clean["outcome"], "returned", "{clean}");
     assert_eq!(clean["result"]["scrub_status"], "CLEAN");
     assert_eq!(clean["result"]["zero_mana"], true);
-    assert!(clean["models_used"].as_array().is_none_or(|a| a.is_empty()));
+    assert!(clean["models_used"].as_array().is_none_or(Vec::is_empty));
 
     // Negative test 1: synthetic private home path in diff_text -> DIRTY.
     let dirty_home = h.run(json!({

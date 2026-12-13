@@ -201,6 +201,36 @@ impl Core {
         held_by: &[&str],
         evidence: Option<&str>,
     ) -> Result<String, RpcErr> {
+        self.propose_with_evidence_and_sealed(
+            summon, ritual, step, operation, effect, args, None, check, None, selection, because,
+            authority, digest, None, unbound, pact, step_ttl, held_by, evidence, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose_with_evidence_and_sealed(
+        &self,
+        summon: &str,
+        ritual: &str,
+        step: &str,
+        operation: &str,
+        effect: &str,
+        args: &Value,
+        sealed_args: Option<&Value>,
+        check: Option<&reagent::Check>,
+        sealed_check: Option<&reagent::Check>,
+        selection: &[String],
+        because: &Value,
+        authority: &[Grant],
+        digest: Option<&str>,
+        sealed_digest: Option<&str>,
+        unbound: bool,
+        pact: Option<(&super::pacts::PactTag, bool, bool)>,
+        step_ttl: Option<u64>,
+        held_by: &[&str],
+        evidence: Option<&str>,
+        sealed_evidence: Option<&str>,
+    ) -> Result<String, RpcErr> {
         let id = new_id("p");
         let (tag, needs_callee, needs_caller) = match pact {
             Some((t, callee, caller)) => (Some(t), callee, caller),
@@ -231,11 +261,12 @@ impl Core {
         };
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, verify, selection, because, status, created, authority, digest,
-               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by, principal_id, on_behalf, evidence_digests)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by, principal_id, on_behalf, evidence_digests, sealed_arguments, sealed_evidence_digests, sealed_verify, sealed_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             params![id, summon, ritual, step, operation, effect, args.to_string(), check.map(|c| serde_json::to_string(c).unwrap_or_default()),
                 serde_json::to_string(selection).unwrap_or_default(), because.to_string(), now, serde_json::to_string(authority).unwrap(), digest,
-                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json, principal_id, on_behalf,evidence],
+                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json, principal_id, on_behalf, evidence,
+                sealed_args.map(Value::to_string), sealed_evidence, sealed_check.map(|c| serde_json::to_string(c).unwrap_or_default()), sealed_digest],
         ));
         self.storage_health()?;
         Ok(id)
@@ -245,10 +276,24 @@ impl Core {
         let who = principal::require_principal()?;
         let now = now_ms();
         self.expire_due(now);
-        self.persisted(self.db.lock().unwrap().execute(
-            "UPDATE petitions SET status='expired', decided=?1, result=?2 WHERE pact IS NULL AND status='pending' AND expires IS NOT NULL AND expires <= ?1",
-            params![now, json!({"error": "petition TTL expired before owner decided; nothing was done"}).to_string()],
-        ));
+        let expired_ids: Vec<String> = {
+            let db = self.db.lock().unwrap();
+            let ids: Vec<String> = db
+                .prepare("SELECT id FROM petitions WHERE pact IS NULL AND status='pending' AND expires IS NOT NULL AND expires <= ?1")
+                .and_then(|mut st| {
+                    st.query_map(params![now], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                })
+                .unwrap_or_default();
+            self.persisted(db.execute(
+                "UPDATE petitions SET status='expired', decided=?1, result=?2 WHERE pact IS NULL AND status='pending' AND expires IS NOT NULL AND expires <= ?1",
+                params![now, json!({"error": "petition TTL expired before owner decided; nothing was done"}).to_string()],
+            ));
+            ids
+        };
+        for eid in expired_ids {
+            self.pin_table.remove(&eid);
+        }
         let status = p.status.as_str();
         let resolved_summon = match p.summon.as_deref() {
             Some(raw) => self.resolve_summon_filter_visible(raw, &who, true)?,
@@ -587,7 +632,7 @@ impl Core {
                         c
                     });
                     let n = tx.execute(
-                        "UPDATE petitions SET status=?2, decided=?3, result=?4, decided_by=?5, correction=?6 WHERE id=?1 AND status='pending'",
+                        "UPDATE petitions SET status=?2, decided=?3, result=?4, decided_by=?5, correction=?6, sealed_arguments=NULL, sealed_evidence_digests=NULL, sealed_verify=NULL, sealed_digest=NULL WHERE id=?1 AND status='pending'",
                         params![id, status.as_str(), decided_ms, result.to_string(), decided_by.as_str(),
                             correction.as_ref().map(Value::to_string)],
                     )?;
@@ -655,6 +700,11 @@ impl Core {
             Ok(denied_in_tx)
         })?;
         decided.extend(denied_in_tx);
+        for d in &decided {
+            if let Some(id) = d["id"].as_str() {
+                self.pin_table.remove(id);
+            }
+        }
         let chosen = ready;
         for pet in relayed {
             decided.push(if pet.operation == "pact.accept" {
@@ -695,9 +745,13 @@ impl Core {
                     })),
                 }
             } else if pet.operation == "cantrip.cutover" {
-                self.apply_cantrip_cutover(&pet)
+                let outcome = self.apply_cantrip_cutover(&pet);
+                self.pin_table.remove(&id);
+                outcome
             } else {
-                self.apply_held_write(&pet, deadline)
+                let outcome = self.apply_held_write(&pet, deadline);
+                self.pin_table.remove(&id);
+                outcome
             };
             let decided_ms = now_ms();
             let correction = corrections.remove(&id).map(|mut c| {
@@ -709,7 +763,7 @@ impl Core {
                 let mut db = self.db.lock().unwrap();
                 let tx = db.transaction()?;
                 let n = tx.execute(
-                    "UPDATE petitions SET status=?2, decided=?3, result=?4, decided_by=?5, correction=?6 WHERE id=?1 AND status='executing'",
+                    "UPDATE petitions SET status=?2, decided=?3, result=?4, decided_by=?5, correction=?6, sealed_arguments=NULL, sealed_evidence_digests=NULL, sealed_verify=NULL, sealed_digest=NULL WHERE id=?1 AND status='executing'",
                     params![id, status.as_str(), decided_ms, result.to_string(), decided_by.as_str(),
                         correction.as_ref().map(Value::to_string)],
                 )?;
@@ -890,22 +944,71 @@ impl Core {
 
     fn apply_held_write(&self, pet: &Petition, deadline: Instant) -> (PetitionState, Value) {
         use reagent::Fail;
+        let mut sealed_dispatch = false;
         let applied = (|| {
             let current = self.held_grants(pet).map_err(|e| Fail::Failed(e.message))?;
             let snapshot = pet.authority.as_ref().ok_or_else(|| {
                 Fail::Denied("petition has no authority snapshot. Reconcile or deny it.".into())
             })?;
             let grants = ritual::intersect_grants(&current, snapshot);
-            let (principal_raw, on_behalf_raw): (Option<String>, Option<String>) = self
+            type SealedRow = (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            );
+            let (
+                principal_raw,
+                on_behalf_raw,
+                sealed_args_raw,
+                sealed_ev_raw,
+                sealed_verify_raw,
+                sealed_digest_raw,
+            ): SealedRow = self
                 .db
                 .lock()
                 .unwrap()
                 .query_row(
-                    "SELECT principal_id, on_behalf FROM petitions WHERE id=?1",
+                    "SELECT principal_id, on_behalf, sealed_arguments, sealed_evidence_digests, sealed_verify, sealed_digest FROM petitions WHERE id=?1",
                     params![pet.id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
                 )
                 .map_err(|e| Fail::Failed(e.to_string()))?;
+            sealed_dispatch = sealed_args_raw.is_some()
+                || sealed_ev_raw.is_some()
+                || sealed_verify_raw.is_some()
+                || sealed_digest_raw.is_some();
+            let dispatch_args: Value = match sealed_args_raw {
+                Some(raw) => serde_json::from_str(&raw)
+                    .map_err(|e| Fail::Failed(format!("corrupt sealed arguments: {e}")))?,
+                None => pet.arguments.clone(),
+            };
+            let dispatch_verify: Option<reagent::Check> = match sealed_verify_raw {
+                Some(raw) => Some(
+                    serde_json::from_str(&raw)
+                        .map_err(|e| Fail::Failed(format!("corrupt sealed verify: {e}")))?,
+                ),
+                None => pet.verify.clone(),
+            };
+            if dispatch_verify.as_ref().is_some_and(|c| {
+                c.observe.starts_with("file.")
+                    && c.arguments["root"].as_str().is_some_and(|r| {
+                        let dir_op = matches!(c.observe.as_str(), "file.list" | "file.walk");
+                        self.cfg
+                            .file_path_classification(r, c.arguments["path"].as_str(), dir_op)
+                            == summonr_proto::config::Classification::Secret
+                    })
+            }) {
+                sealed_dispatch = true;
+            }
+            let dispatch_digest: Option<String> = sealed_digest_raw.or_else(|| pet.digest.clone());
+            let dispatch_evidence: BTreeMap<String, Value> = match sealed_ev_raw {
+                Some(raw) => crate::store::petition_evidence(Some(raw))
+                    .map_err(|e| Fail::Failed(format!("corrupt sealed evidence: {e}")))?,
+                None => pet.evidence_digests.clone(),
+            };
             let Some(principal) = principal_raw
                 .as_deref()
                 .and_then(principal::PrincipalId::parse)
@@ -967,10 +1070,10 @@ impl Core {
             let selected = Mutex::new(pet.selection.clone());
             let auth = reagent::Authority {
                 deadline: Some(deadline), on_item: None, grants: &grants, selected: &selected,
-                expected_digest: pet.digest.as_deref(), config: Some(&self.cfg), summon_id: None, floor: None };
+                expected_digest: dispatch_digest.as_deref(), config: Some(&self.cfg), summon_id: None, floor: None };
             let root = self.cfg.mail_root.as_deref();
-            reagent::authorize(root, &pet.operation, &pet.arguments, &auth)?;
-            if pet.digest.is_some() && !reagent::can_bind(Some(&self.cfg), &pet.operation, &pet.arguments) {
+            reagent::authorize(root, &pet.operation, &dispatch_args, &auth)?;
+            if dispatch_digest.is_some() && !reagent::can_bind(Some(&self.cfg), &pet.operation, &dispatch_args) {
                 return Err(Fail::Stale {
                     current: None, message: "the operation no longer has its recorded binding".into(),
                 });
@@ -1016,7 +1119,7 @@ impl Core {
             // owner-configured claims. Explicit owner config is NEVER weakened.
             let mut claim_sets: Vec<std::collections::BTreeMap<String, String>> = Vec::new();
             let auto_inferred = if self.cfg.petitions.auto_infer_leyline_claims {
-                match infer_leyline_claims_from_payload(&pet.operation, &pet.arguments) {
+                match infer_leyline_claims_from_payload(&pet.operation, &dispatch_args) {
                     Ok(map) => Some(map),
                     Err(reason) => {
                         return Err(Fail::Stale {
@@ -1078,32 +1181,110 @@ impl Core {
                     return Err(stale());
                 }
             }
-            // Check recorded premises just before dispatch. An external writer
-            // can still race the gap between this observation and the effect.
-            for (ev_path, pin) in &pet.evidence_digests {
-                // Legacy stores use bare hex. A stale or unpinned observation
-                // is never made valid by a later read or by --unbound.
-                let expected = pin.as_str().or_else(|| pin["expected"].as_str());
-                let current = expected
-                    .filter(|_| pin["stale"] != true)
-                    .and_then(|_| crate::file_reagent::premise_digest(ev_path, auth.deadline));
-                if pin["stale"] == true || expected.is_none() || current.as_deref() != expected {
+            // Check recorded premises just before dispatch.
+            for (ev_path, pin) in &dispatch_evidence {
+                // Legacy stores (pin_version < 2) use bare hex or object without inode metadata.
+                // Version 2+ pins MUST carry `(dev, ino, ctime_sec, ctime_nsec)` — never silently
+                // downgrade to SHA-only. A stale or unpinned observation is never made valid by
+                // a later read or by --unbound.
+                let pin_version = pin.get("pin_version").and_then(Value::as_u64).unwrap_or(0);
+                let expected_sha = pin
+                    .as_str()
+                    .or_else(|| pin["expected"].as_str())
+                    .or_else(|| pin["sha256"].as_str());
+                let expected_id = (|| -> Option<crate::file_reagent::FileIdentity> {
+                    Some(crate::file_reagent::FileIdentity {
+                        dev: pin.get("dev")?.as_u64()?,
+                        ino: pin.get("ino")?.as_u64()?,
+                        ctime_sec: pin.get("ctime_sec")?.as_i64()?,
+                        ctime_nsec: pin.get("ctime_nsec")?.as_i64()?,
+                    })
+                })();
+                if pin["stale"] == true || expected_sha.is_none() {
                     return Err(Fail::Stale {
-                        current,
+                        current: None,
+                        message: format!("stale evidence for {ev_path}"),
+                    });
+                }
+                if pin_version >= 2 && expected_id.is_none() {
+                    return Err(Fail::Stale {
+                        current: None,
+                        message: format!(
+                            "stale evidence for {ev_path} (missing inode identity on v{pin_version} pin)"
+                        ),
+                    });
+                }
+                if let Some(ref exp_id) = expected_id {
+                    if let Some(false) = self.pin_table.verify_opath(&pet.id, ev_path, exp_id) {
+                        return Err(Fail::Stale {
+                            current: None,
+                            message: format!(
+                                "stale evidence for {ev_path} (pinned inode unlinked or changed)"
+                            ),
+                        });
+                    }
+                }
+                let snap = crate::file_reagent::premise_snapshot(ev_path, auth.deadline);
+                let current_sha = snap.as_ref().map(|s| s.sha256.clone());
+                let sha_ok = current_sha.as_deref() == expected_sha;
+                let id_ok = match (&expected_id, &snap) {
+                    (Some(exp_id), Some(s)) => s.identity() == *exp_id,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if !sha_ok || !id_ok {
+                    return Err(Fail::Stale {
+                        current: current_sha,
                         message: format!("stale evidence for {ev_path}"),
                     });
                 }
             }
             // The adapter checks the recorded digest exactly once, immediately
             // before its write. Failures carry the observed digest back here.
-            reagent::perform(root, &pet.operation, &pet.arguments, pet.verify.as_ref(), &auth, &crate::io::Live)
+            reagent::perform(root, &pet.operation, &dispatch_args, dispatch_verify.as_ref(), &auth, &crate::io::Live)
         })();
         match applied {
-            Ok((output, evidence)) => (PetitionState::Applied, json!({"output":output,"evidence":evidence})),
-            Err(Fail::Stale { current, message }) => (PetitionState::Stale,
-                json!({"recorded":pet.digest,"now":current,"error":message})),
-            Err(f @ Fail::Unverified(_)) => (PetitionState::Unverified, json!({"error":f.message()})),
-            Err(f) => (PetitionState::Failed, json!({"error":f.message()})),
+            Ok((mut output, evidence)) => {
+                let evidence = if sealed_dispatch {
+                    if let Some(obj) = output.as_object_mut() {
+                        for key in ["sha256", "record_sha256", "text", "value"] {
+                            if obj.get(key).is_some_and(|v| !v.is_null()) {
+                                obj.insert(
+                                    key.into(),
+                                    Value::String(crate::exec::REDACTED_SENTINEL.into()),
+                                );
+                            }
+                        }
+                    }
+                    crate::exec::redact_evidence(evidence)
+                } else {
+                    evidence
+                };
+                (
+                    PetitionState::Applied,
+                    json!({"output": output, "evidence": evidence}),
+                )
+            }
+            Err(Fail::Stale { current, message }) => {
+                let safe_now = if sealed_dispatch {
+                    current.map(|_| crate::exec::REDACTED_SENTINEL.to_string())
+                } else {
+                    current
+                };
+                (
+                    PetitionState::Stale,
+                    json!({"recorded": pet.digest, "now": safe_now, "error": message}),
+                )
+            }
+            Err(f @ Fail::Unverified(_)) => {
+                let msg = if sealed_dispatch {
+                    format!("verification failed ({})", crate::exec::REDACTED_SENTINEL)
+                } else {
+                    f.message()
+                };
+                (PetitionState::Unverified, json!({"error": msg}))
+            }
+            Err(f) => (PetitionState::Failed, json!({"error": f.message()})),
         }
     }
 
