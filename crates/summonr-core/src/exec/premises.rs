@@ -107,12 +107,20 @@ pub(crate) struct Ledger {
 /// steps read. It is stale from the start: no later read makes it valid.
 pub(crate) const LOST_EVIDENCE: &str = "what this run read before it was revived (not kept; run it again)";
 
+struct Observation {
+    step: String,
+    digest: Option<String>,
+    identity: Option<crate::file_reagent::FileIdentity>,
+    opath_fd: Option<Arc<std::fs::File>>,
+}
+
 #[derive(Default)]
 struct History {
-    reads: Vec<(String, Option<String>)>,
+    reads: Vec<Observation>,
     mutations: Vec<Value>,
     drift: bool,
     last: Option<String>,
+    last_identity: Option<crate::file_reagent::FileIdentity>,
 }
 
 impl Ledger {
@@ -134,20 +142,53 @@ impl Ledger {
     pub fn lose(&mut self) {
         self.lost = true;
     }
+    #[allow(dead_code)]
     pub fn observe(&mut self, path: String, step: &str, digest: Option<String>) {
+        self.observe_with_pin(path, step, digest, None);
+    }
+    pub fn observe_with_pin(
+        &mut self,
+        path: String,
+        step: &str,
+        digest: Option<String>,
+        pin: Option<(std::fs::File, crate::file_reagent::FileIdentity)>,
+    ) {
+        let (opath_fd, identity) = match pin {
+            Some((f, id)) => (Some(Arc::new(f)), Some(id)),
+            None => (None, None),
+        };
         let h = self.files.entry(path).or_default();
-        h.drift |= !h.reads.is_empty() && h.last != digest;
+        let identity_drifted =
+            h.last_identity.is_some() && identity.is_some() && h.last_identity != identity;
+        h.drift |= !h.reads.is_empty() && (h.last != digest || identity_drifted);
         h.last = digest.clone();
-        h.reads.push((step.into(), digest));
+        if identity.is_some() {
+            h.last_identity = identity.clone();
+        }
+        h.reads.push(Observation {
+            step: step.into(),
+            digest,
+            identity,
+            opath_fd,
+        });
     }
     pub fn mutate(&mut self, path: &str, step: &str, op: &str, out: &Value) {
         if let Some(h) = self.files.get_mut(path) {
             h.last = out["sha256"].as_str().map(str::to_owned);
+            h.last_identity = None;
             h.mutations
                 .push(json!({"step":step,"operation":op,"digest":h.last}));
         }
     }
+    #[allow(dead_code)]
     pub fn snapshot(&self, flow: &Flow, forced: bool) -> BTreeMap<String, Value> {
+        self.snapshot_with_fds(flow, forced).0
+    }
+    pub fn snapshot_with_fds(
+        &self,
+        flow: &Flow,
+        forced: bool,
+    ) -> (BTreeMap<String, Value>, std::collections::HashMap<String, std::fs::File>) {
         let mut needed = Names::new();
         let mut todo: Vec<_> = flow.deps.iter().collect();
         while let Some(step) = todo.pop() {
@@ -163,24 +204,51 @@ impl Ledger {
             || needed.contains("*")
             || needed.iter().any(|s| !self.edges.contains_key(s));
         let mut pins = BTreeMap::new();
+        let mut fds = std::collections::HashMap::new();
         for (path, h) in &self.files {
             let relevant: Vec<_> = h
                 .reads
                 .iter()
-                .filter(|(step, _)| all || needed.contains(step))
+                .filter(|obs| all || needed.contains(&obs.step))
                 .collect();
-            let Some((_, expected)) = relevant.first().copied() else {
+            let Some(first_rel) = relevant.first().copied() else {
                 continue;
             };
-            let stale =
-                h.drift || expected.is_none() || relevant.iter().any(|(_, d)| d != expected);
-            pins.insert(
-                path.clone(),
-                json!({"first":h.reads[0].1,"expected":expected,
-                "steps":h.reads.iter().map(|x|&x.0).collect::<Vec<_>>(),
-                "observations":h.reads,"mutations":h.mutations,"drift":h.drift,"stale":stale,
-                "unpinned":expected.is_none()}),
-            );
+            let expected = &first_rel.digest;
+            let expected_id = &first_rel.identity;
+            let stale = h.drift
+                || expected.is_none()
+                || relevant.iter().any(|obs| {
+                    &obs.digest != expected
+                        || (expected_id.is_some()
+                            && obs.identity.is_some()
+                            && &obs.identity != expected_id)
+                });
+            let obs_pairs: Vec<(&str, &Option<String>)> =
+                h.reads.iter().map(|o| (o.step.as_str(), &o.digest)).collect();
+            let mut pin_val = json!({
+                "first": h.reads[0].digest,
+                "expected": expected,
+                "steps": h.reads.iter().map(|o| &o.step).collect::<Vec<_>>(),
+                "observations": obs_pairs,
+                "mutations": h.mutations,
+                "drift": h.drift,
+                "stale": stale,
+                "unpinned": expected.is_none(),
+            });
+            if let Some(sha) = expected.as_deref() {
+                pin_val["sha256"] = json!(sha);
+            }
+            if let Some(id) = expected_id {
+                pin_val["dev"] = json!(id.dev);
+                pin_val["ino"] = json!(id.ino);
+                pin_val["ctime_sec"] = json!(id.ctime_sec);
+                pin_val["ctime_nsec"] = json!(id.ctime_nsec);
+            }
+            if let Some(fd) = first_rel.opath_fd.as_ref().and_then(|f| f.try_clone().ok()) {
+                fds.insert(path.clone(), fd);
+            }
+            pins.insert(path.clone(), pin_val);
         }
         if self.lost {
             pins.insert(
@@ -189,7 +257,7 @@ impl Ledger {
                 "drift":false,"stale":true,"unpinned":true,"lost":true}),
             );
         }
-        pins
+        (pins, fds)
     }
 }
 

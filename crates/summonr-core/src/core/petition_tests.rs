@@ -1915,3 +1915,280 @@ for line in sys.stdin:
         assert_eq!(h.root.join("dest/result").exists(), expected == "applied");
     }
 }
+
+#[test]
+fn s3_aba_unlink_recreate_fails_closed_live_and_across_restart() {
+    let h = Home::new("");
+    let dir = h.root.join("s3-aba");
+    std::fs::create_dir_all(&dir).unwrap();
+    let evidence_path = dir.join("policy.toml");
+    let target_path = dir.join("output.txt");
+    let original_bytes = "allow_rotate = true\n";
+    std::fs::write(&evidence_path, original_bytes).unwrap();
+    std::fs::write(&target_path, "initial\n").unwrap();
+    let root = dir.to_str().unwrap().to_string();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "s3-aba-ritual",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": root}}
+            ],
+            "steps": [
+                {"id": "read_policy", "operation": "file.read_text", "arguments": {"root": root, "path": "policy.toml"}},
+                {"id": "write_out", "operation": "file.write_text", "hold": true, "arguments": {"root": root, "path": "output.txt", "text": "applied-value"}}
+            ],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "s3-aba-ritual", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": root}}),
+    )
+    .unwrap();
+
+    // Case 1: Live daemon ABA unlink + tamper + recreate identical bytes -> MUST fail closed (`stale`).
+    assert_eq!(h.run(json!({"target": "s3-aba-ritual"}))["outcome"], "held");
+    assert_eq!(h.core.pin_table.len(), 1, "O_PATH pin should be retained for pending petition");
+    let pending = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid_live = pending[0]["id"].as_str().unwrap().to_string();
+    let pin = &pending[0]["evidence_digests"][evidence_path.to_str().unwrap()];
+    assert!(pin["dev"].is_u64() && pin["ino"].is_u64() && pin["ctime_sec"].is_i64() && pin["ctime_nsec"].is_i64(),
+        "pin must record inode metadata: {pin}");
+    assert_eq!(pin["sha256"], sha256_hex(original_bytes.as_bytes()));
+
+    // Perform ABA unlink + tamper + recreate identical bytes on a new inode.
+    std::fs::remove_file(&evidence_path).unwrap();
+    std::fs::write(&evidence_path, "tampered = true\n").unwrap();
+    std::fs::remove_file(&evidence_path).unwrap();
+    std::fs::write(&evidence_path, original_bytes).unwrap();
+
+    let res_live = permit(&h, &pid_live);
+    assert_eq!(res_live["decided"][0]["status"], "stale", "live ABA must fail closed as stale: {res_live}");
+    assert_eq!(h.core.pin_table.len(), 0, "pin_table must be cleaned up on decide");
+    assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "initial\n");
+
+    // Case 2: Across daemon restart ABA unlink + recreate identical bytes -> MUST STILL fail closed (`stale`).
+    assert_eq!(h.run(json!({"target": "s3-aba-ritual"}))["outcome"], "held");
+    let pending2 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid_restart = pending2[0]["id"].as_str().unwrap().to_string();
+    let h = h.restart();
+    assert_eq!(h.core.pin_table.len(), 0, "in-memory pin_table is empty after restart");
+
+    std::fs::remove_file(&evidence_path).unwrap();
+    std::fs::write(&evidence_path, original_bytes).unwrap();
+
+    let res_restart = permit(&h, &pid_restart);
+    assert_eq!(res_restart["decided"][0]["status"], "stale", "post-restart ABA must fail closed as stale: {res_restart}");
+    assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "initial\n");
+
+    // Case 3: Untouched negative control -> MUST succeed (`applied`).
+    assert_eq!(h.run(json!({"target": "s3-aba-ritual"}))["outcome"], "held");
+    let pending3 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid_ok = pending3[0]["id"].as_str().unwrap().to_string();
+    let res_ok = permit(&h, &pid_ok);
+    assert_eq!(res_ok["decided"][0]["status"], "applied", "untouched evidence must apply: {res_ok}");
+    assert_eq!(h.core.pin_table.len(), 0, "pin_table must be cleaned up on apply");
+    assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "applied-value");
+}
+
+#[test]
+fn s7_secret_to_public_write_denied_without_declassify() {
+    let temp = crate::store::test_support::TempDir::new("summonr-s7-flow");
+    let secret_dir = temp.join("secret");
+    let public_dir = temp.join("public");
+    let declass_dir = temp.join("declassified");
+    for d in [&secret_dir, &public_dir, &declass_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(secret_dir.join("cred.txt"), "TOP_SECRET_TOKEN_12345").unwrap();
+    let secret_root = secret_dir.to_str().unwrap().to_string();
+    let public_root = public_dir.to_str().unwrap().to_string();
+    let declass_root = declass_dir.to_str().unwrap().to_string();
+
+    let cfg = json!({
+        "file_roots": {
+            &secret_root: {"classification": "secret"},
+            &public_root: {"classification": "public"},
+            &declass_root: {"classification": "public", "declassify": true}
+        }
+    })
+    .to_string();
+    let h = Home::new_in(temp, &cfg);
+
+    // 1. Direct interpolation from secret root -> public root without declassify => Denied (exit 4).
+    h.inscribe_def(
+        json!({
+            "ritual": "s7-leak-direct",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": public_root}}
+            ],
+            "steps": [
+                {"id": "read_sec", "operation": "file.read_text", "arguments": {"root": secret_root, "path": "cred.txt"}},
+                {"id": "leak", "operation": "file.write_text", "hold": true, "arguments": {"root": public_root, "path": "out.txt", "text": "${steps.read_sec.output.text}"}}
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "s7-leak-direct", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"root": secret_root}})).unwrap();
+    h.call("grant", json!({"ritual": "s7-leak-direct", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": public_root}})).unwrap();
+    let r1 = h.run(json!({"target": "s7-leak-direct"}));
+    assert_eq!(r1["outcome"], "failed", "secret->public direct write must fail closed: {r1}");
+    assert!(
+        r1["error"].as_str().unwrap_or("").starts_with("not authorized: IFC violation:"),
+        "expected Fail::Denied IFC error: {r1}"
+    );
+    assert!(!public_dir.join("out.txt").exists());
+
+    // 2. Through a pure `data.*` transform -> public root without declassify => Denied (Fail::Denied).
+    h.inscribe_def(
+        json!({
+            "ritual": "s7-leak-data",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}, "data": {"select": ["join"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": public_root}}
+            ],
+            "steps": [
+                {"id": "read_sec", "operation": "file.read_text", "arguments": {"root": secret_root, "path": "cred.txt"}},
+                {"id": "xform", "operation": "data.join", "arguments": {"values": ["prefix", "${steps.read_sec.output.text}"], "separator": ":"}},
+                {"id": "leak", "operation": "file.write_text", "hold": true, "arguments": {"root": public_root, "path": "out2.txt", "text": "${steps.xform.output}"}}
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "s7-leak-data", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"root": secret_root}})).unwrap();
+    h.call("grant", json!({"ritual": "s7-leak-data", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": public_root}})).unwrap();
+    let r2 = h.run(json!({"target": "s7-leak-data"}));
+    assert_eq!(r2["outcome"], "failed", "secret->data->public write must fail closed: {r2}");
+    assert!(
+        r2["error"].as_str().unwrap_or("").starts_with("not authorized: IFC violation:"),
+        "expected Fail::Denied IFC error: {r2}"
+    );
+    assert!(!public_dir.join("out2.txt").exists());
+
+    // 3. Explicit `declassify: true` on target root allows holding (with redacted preview) and applying unsealed payload.
+    h.inscribe_def(
+        json!({
+            "ritual": "s7-declassify",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": declass_root}}
+            ],
+            "steps": [
+                {"id": "read_sec", "operation": "file.read_text", "arguments": {"root": secret_root, "path": "cred.txt"}},
+                {"id": "write_dec", "operation": "file.write_text", "hold": true, "arguments": {"root": declass_root, "path": "out.txt", "text": "val=${steps.read_sec.output.text}"}}
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "s7-declassify", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"root": secret_root}})).unwrap();
+    h.call("grant", json!({"ritual": "s7-declassify", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": declass_root}})).unwrap();
+    let r3 = h.run(json!({"target": "s7-declassify"}));
+    assert_eq!(r3["outcome"], "held", "declassify root should allow hold: {r3}");
+    let pending = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pending[0]["arguments"]["text"], "<REDACTED>");
+    assert!(!pending[0].to_string().contains("TOP_SECRET_TOKEN_12345"));
+    let pid = pending[0]["id"].as_str().unwrap();
+    let decided = permit(&h, pid);
+    assert_eq!(decided["decided"][0]["status"], "applied", "{decided}");
+    assert_eq!(
+        std::fs::read_to_string(declass_dir.join("out.txt")).unwrap(),
+        "val=TOP_SECRET_TOKEN_12345"
+    );
+}
+
+#[test]
+fn s7_paired_held_previews_are_bit_for_bit_identical_and_redacted() {
+    let temp = crate::store::test_support::TempDir::new("summonr-s7-pair");
+    let secret_dir = temp.join("vault");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    let secret_root = secret_dir.to_str().unwrap().to_string();
+    let cfg = json!({
+        "file_roots": {
+            &secret_root: {"classification": "secret"}
+        }
+    })
+    .to_string();
+    let h = Home::new_in(temp, &cfg);
+    h.inscribe_def(
+        json!({
+            "ritual": "s7-pair",
+            "model": "mock/keyword",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}, "data": {"select": ["join"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": secret_root}}
+            ],
+            "steps": [
+                {"id": "read_sec", "operation": "file.read_text", "arguments": {"root": secret_root, "path": "secret.txt"}},
+                {"id": "judge", "model": {"prompt": "classify ${steps.read_sec.output.text}"}},
+                {"id": "fmt", "operation": "data.join", "arguments": {"values": ["wrapped", "${steps.read_sec.output.text}"], "separator": ":"}},
+                {"id": "write_sec", "operation": "file.write_text", "hold": true, "arguments": {"root": secret_root, "path": "out.txt", "text": "${steps.fmt.output}"}}
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "s7-pair", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": secret_root}})).unwrap();
+
+    let run_pair = |secret_value: &str| -> (Value, Value, Value, String) {
+        std::fs::write(secret_dir.join("secret.txt"), secret_value).unwrap();
+        let r = h.run(json!({"target": "s7-pair"}));
+        assert_eq!(r["outcome"], "held", "{r}");
+
+        let pending = h.call("petitions", json!({"status": "pending"})).unwrap();
+        let pet = pending[0].clone();
+        let pid = pet["id"].as_str().unwrap().to_string();
+        let events = h.call("events", json!({"summon": r["id"], "slim": false})).unwrap();
+
+        // Assert zero secret leakage in petition list and all events.
+        let pet_str = pet.to_string();
+        let events_str = events.to_string();
+        assert!(!pet_str.contains(secret_value), "secret leaked into petition list: {pet_str}");
+        assert!(!events_str.contains(secret_value), "secret leaked into events: {events_str}");
+
+        let held_ev = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "held")
+            .expect("held event")
+            .clone();
+
+        let norm_held_text = held_ev["text"]
+            .as_str()
+            .unwrap()
+            .replace(&pid, "<PID>");
+
+        // Verify permit still dispatches the real sealed value.
+        let decided = permit(&h, &pid);
+        assert_eq!(decided["decided"][0]["status"], "applied", "{decided}");
+        assert_eq!(
+            std::fs::read_to_string(secret_dir.join("out.txt")).unwrap(),
+            format!("wrapped:{secret_value}")
+        );
+
+        (
+            pet["arguments"].clone(),
+            pet["because"].clone(),
+            held_ev["data"]["arguments"].clone(),
+            norm_held_text,
+        )
+    };
+
+    let (args_a, because_a, held_args_a, held_text_a) = run_pair("TOP_SECRET_ALPHA");
+    let (args_b, because_b, held_args_b, held_text_b) = run_pair("TOP_SECRET_BETA");
+
+    assert_eq!(args_a["text"], "<REDACTED>");
+    assert_eq!(because_a["judge"], "<REDACTED>");
+    assert_eq!(args_a, args_b, "paired petition arguments must be bit-for-bit identical");
+    assert_eq!(because_a, because_b, "paired petition because must be bit-for-bit identical");
+    assert_eq!(held_args_a, held_args_b, "paired held event arguments must be bit-for-bit identical");
+    assert_eq!(held_text_a, held_text_b, "paired held event text must be bit-for-bit identical");
+}

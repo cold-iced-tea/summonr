@@ -54,6 +54,33 @@ impl Core {
         held_by: &[&str],
         evidence: Option<&str>,
     ) -> Result<String, RpcErr> {
+        self.propose_with_evidence_and_sealed(
+            summon, ritual, step, operation, effect, args, None, check, selection, because,
+            authority, digest, unbound, pact, step_ttl, held_by, evidence,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose_with_evidence_and_sealed(
+        &self,
+        summon: &str,
+        ritual: &str,
+        step: &str,
+        operation: &str,
+        effect: &str,
+        args: &Value,
+        sealed_args: Option<&Value>,
+        check: Option<&reagent::Check>,
+        selection: &[String],
+        because: &Value,
+        authority: &[Grant],
+        digest: Option<&str>,
+        unbound: bool,
+        pact: Option<(&super::pacts::PactTag, bool, bool)>,
+        step_ttl: Option<u64>,
+        held_by: &[&str],
+        evidence: Option<&str>,
+    ) -> Result<String, RpcErr> {
         let id = new_id("p");
         let (tag, needs_callee, needs_caller) = match pact {
             Some((t, callee, caller)) => (Some(t), callee, caller),
@@ -84,11 +111,12 @@ impl Core {
         };
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, verify, selection, because, status, created, authority, digest,
-               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by, principal_id, on_behalf, evidence_digests)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by, principal_id, on_behalf, evidence_digests, sealed_arguments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![id, summon, ritual, step, operation, effect, args.to_string(), check.map(|c| serde_json::to_string(c).unwrap_or_default()),
                 serde_json::to_string(selection).unwrap_or_default(), because.to_string(), now, serde_json::to_string(authority).unwrap(), digest,
-                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json, principal_id, on_behalf,evidence],
+                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json, principal_id, on_behalf, evidence,
+                sealed_args.map(Value::to_string)],
         ));
         self.storage_health()?;
         Ok(id)
@@ -98,10 +126,24 @@ impl Core {
         let who = principal::require_principal()?;
         let now = now_ms();
         self.expire_due(now);
-        self.persisted(self.db.lock().unwrap().execute(
-            "UPDATE petitions SET status='expired', decided=?1, result=?2 WHERE pact IS NULL AND status='pending' AND expires IS NOT NULL AND expires <= ?1",
-            params![now, json!({"error": "petition TTL expired before owner decided; nothing was done"}).to_string()],
-        ));
+        let expired_ids: Vec<String> = {
+            let db = self.db.lock().unwrap();
+            let ids: Vec<String> = db
+                .prepare("SELECT id FROM petitions WHERE pact IS NULL AND status='pending' AND expires IS NOT NULL AND expires <= ?1")
+                .and_then(|mut st| {
+                    st.query_map(params![now], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                })
+                .unwrap_or_default();
+            self.persisted(db.execute(
+                "UPDATE petitions SET status='expired', decided=?1, result=?2 WHERE pact IS NULL AND status='pending' AND expires IS NOT NULL AND expires <= ?1",
+                params![now, json!({"error": "petition TTL expired before owner decided; nothing was done"}).to_string()],
+            ));
+            ids
+        };
+        for eid in expired_ids {
+            self.pin_table.remove(&eid);
+        }
         let status = p.status.as_str();
         let resolved_summon = match p.summon.as_deref() {
             Some(raw) => self.resolve_summon_filter_visible(raw, &who, true)?,
@@ -478,6 +520,11 @@ impl Core {
             Ok(denied_in_tx)
         })?;
         decided.extend(denied_in_tx);
+        for d in &decided {
+            if let Some(id) = d["id"].as_str() {
+                self.pin_table.remove(id);
+            }
+        }
         let chosen = ready;
         for pet in relayed {
             decided.push(if pet.operation == "pact.accept" {
@@ -518,7 +565,9 @@ impl Core {
                     })),
                 }
             } else {
-                self.apply_held_write(&pet, deadline)
+                let outcome = self.apply_held_write(&pet, deadline);
+                self.pin_table.remove(&id);
+                outcome
             };
             let decided_ms = now_ms();
             let correction = corrections.remove(&id).map(|mut c| {
@@ -717,16 +766,21 @@ impl Core {
                 Fail::Denied("petition has no authority snapshot. Reconcile or deny it.".into())
             })?;
             let grants = ritual::intersect_grants(&current, snapshot);
-            let (principal_raw, on_behalf_raw): (Option<String>, Option<String>) = self
+            let (principal_raw, on_behalf_raw, sealed_args_raw): (Option<String>, Option<String>, Option<String>) = self
                 .db
                 .lock()
                 .unwrap()
                 .query_row(
-                    "SELECT principal_id, on_behalf FROM petitions WHERE id=?1",
+                    "SELECT principal_id, on_behalf, sealed_arguments FROM petitions WHERE id=?1",
                     params![pet.id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .map_err(|e| Fail::Failed(e.to_string()))?;
+            let dispatch_args: Value = match sealed_args_raw {
+                Some(raw) => serde_json::from_str(&raw)
+                    .map_err(|e| Fail::Failed(format!("corrupt sealed arguments: {e}")))?,
+                None => pet.arguments.clone(),
+            };
             let Some(principal) = principal_raw
                 .as_deref()
                 .and_then(principal::PrincipalId::parse)
@@ -790,8 +844,8 @@ impl Core {
                 deadline: Some(deadline), on_item: None, grants: &grants, selected: &selected,
                 expected_digest: pet.digest.as_deref(), config: Some(&self.cfg), summon_id: None, floor: None };
             let root = self.cfg.mail_root.as_deref();
-            reagent::authorize(root, &pet.operation, &pet.arguments, &auth)?;
-            if pet.digest.is_some() && !reagent::can_bind(Some(&self.cfg), &pet.operation, &pet.arguments) {
+            reagent::authorize(root, &pet.operation, &dispatch_args, &auth)?;
+            if pet.digest.is_some() && !reagent::can_bind(Some(&self.cfg), &pet.operation, &dispatch_args) {
                 return Err(Fail::Stale {
                     current: None, message: "the operation no longer has its recorded binding".into(),
                 });
@@ -865,25 +919,56 @@ impl Core {
                     return Err(stale());
                 }
             }
-            // Check recorded premises just before dispatch. An external writer
-            // can still race the gap between this observation and the effect.
+            // Check recorded premises just before dispatch.
             for (ev_path, pin) in &pet.evidence_digests {
-                // Legacy stores use bare hex. A stale or unpinned observation
-                // is never made valid by a later read or by --unbound.
-                let expected = pin.as_str().or_else(|| pin["expected"].as_str());
-                let current = expected
-                    .filter(|_| pin["stale"] != true)
-                    .and_then(|_| crate::file_reagent::premise_digest(ev_path, auth.deadline));
-                if pin["stale"] == true || expected.is_none() || current.as_deref() != expected {
+                // Legacy stores use bare hex or object without inode metadata. A stale or unpinned
+                // observation is never made valid by a later read or by --unbound.
+                let expected_sha = pin
+                    .as_str()
+                    .or_else(|| pin["expected"].as_str())
+                    .or_else(|| pin["sha256"].as_str());
+                let expected_id = (|| -> Option<crate::file_reagent::FileIdentity> {
+                    Some(crate::file_reagent::FileIdentity {
+                        dev: pin.get("dev")?.as_u64()?,
+                        ino: pin.get("ino")?.as_u64()?,
+                        ctime_sec: pin.get("ctime_sec")?.as_i64()?,
+                        ctime_nsec: pin.get("ctime_nsec")?.as_i64()?,
+                    })
+                })();
+                if pin["stale"] == true || expected_sha.is_none() {
                     return Err(Fail::Stale {
-                        current,
+                        current: None,
+                        message: format!("stale evidence for {ev_path}"),
+                    });
+                }
+                if let Some(ref exp_id) = expected_id {
+                    if let Some(false) = self.pin_table.verify_opath(&pet.id, ev_path, exp_id) {
+                        return Err(Fail::Stale {
+                            current: None,
+                            message: format!(
+                                "stale evidence for {ev_path} (pinned inode unlinked or changed)"
+                            ),
+                        });
+                    }
+                }
+                let snap = crate::file_reagent::premise_snapshot(ev_path, auth.deadline);
+                let current_sha = snap.as_ref().map(|s| s.sha256.clone());
+                let sha_ok = current_sha.as_deref() == expected_sha;
+                let id_ok = match (&expected_id, &snap) {
+                    (Some(exp_id), Some(s)) => s.identity() == *exp_id,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if !sha_ok || !id_ok {
+                    return Err(Fail::Stale {
+                        current: current_sha,
                         message: format!("stale evidence for {ev_path}"),
                     });
                 }
             }
             // The adapter checks the recorded digest exactly once, immediately
             // before its write. Failures carry the observed digest back here.
-            reagent::perform(root, &pet.operation, &pet.arguments, pet.verify.as_ref(), &auth, &crate::io::Live)
+            reagent::perform(root, &pet.operation, &dispatch_args, pet.verify.as_ref(), &auth, &crate::io::Live)
         })();
         match applied {
             Ok((output, evidence)) => (PetitionState::Applied, json!({"output":output,"evidence":evidence})),

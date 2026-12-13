@@ -1006,6 +1006,7 @@ impl Core {
                     caller_abstained: false,
                     input_abstain: HashSet::new(),
                     input_partial_failure: HashSet::new(),
+                    input_secret: HashSet::new(),
                     withheld_read: Default::default(),
                 };
                 let raw = Value::Object(step.arguments.clone().unwrap_or_default().into_iter().collect());

@@ -257,19 +257,251 @@ fn stat_leaf(parent: &File, leaf: &str) -> Result<Option<(String, u64)>, Fail> {
     };
     Ok(Some((kind.to_string(), st.st_size as u64)))
 }
-/// Premise rechecks are descriptor-relative, bounded even if the file grows.
-pub const PREMISE_LIMIT: u64 = 256 * 1024 * 1024;
-pub fn premise_digest(path: &str, deadline: Option<Instant>) -> Option<String> {
-    let path = Path::new(path);
-    let (parent, leaf) =
-        open_parent_and_leaf(path.parent()?.to_str()?, path.file_name()?.to_str()?).ok()?;
-    let f = open_at(&parent, leaf, false).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() || meta.len() > PREMISE_LIMIT {
+/// Inode/metadata identity of a pinned regular file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+/// Full read-evidence pin combining SHA-256 content digest and file identity.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PremisePin {
+    pub sha256: String,
+    pub dev: u64,
+    pub ino: u64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+impl PremisePin {
+    pub fn identity(&self) -> FileIdentity {
+        FileIdentity {
+            dev: self.dev,
+            ino: self.ino,
+            ctime_sec: self.ctime_sec,
+            ctime_nsec: self.ctime_nsec,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+#[cfg(target_os = "linux")]
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+#[cfg(target_os = "linux")]
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+#[cfg(target_os = "linux")]
+const RESOLVE_BENEATH: u64 = 0x08;
+
+/// Attempt Linux `openat2` beneath `dir` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`.
+/// Returns `Err(())` only when `openat2` is unavailable (`ENOSYS` or non-Linux) so callers can fall back cleanly.
+fn openat2_beneath(dir: &File, rel: &str, flags: u64) -> Result<Result<File, std::io::Error>, ()> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(crel) = CString::new(rel) else {
+            return Ok(Err(std::io::Error::from_raw_os_error(libc::EINVAL)));
+        };
+        let how = OpenHow {
+            flags,
+            mode: 0,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir.as_raw_fd(),
+                crel.as_ptr(),
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd >= 0 {
+            return Ok(Ok(unsafe { File::from_raw_fd(fd as i32) }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOSYS) {
+            return Err(());
+        }
+        Ok(Err(err))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, rel, flags);
+        Err(())
+    }
+}
+
+fn open_abs_no_symlinks(path: &str, flags: libc::c_int) -> Result<File, Fail> {
+    if path.contains('\0') || !Path::new(path).is_absolute() {
+        return Err(Fail::Denied("path must be absolute with no NUL bytes".into()));
+    }
+    let rel = path.trim_start_matches('/');
+    if rel.is_empty() || rel.split('/').any(|s| s == "." || s == "..") {
+        return Err(Fail::Denied("path must not contain dot components".into()));
+    }
+    let slash = File::open("/").map_err(|e| Fail::Failed(e.to_string()))?;
+    match openat2_beneath(&slash, rel, flags as u64) {
+        Ok(Ok(f)) => return Ok(f),
+        Ok(Err(err)) => {
+            if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::EXDEV)) {
+                return Err(Fail::Denied(format!(
+                    "cannot open `{path}`: symlinks and magiclinks are forbidden ({err})"
+                )));
+            }
+            return Err(Fail::Failed(format!("cannot open `{path}`: {err}")));
+        }
+        Err(()) => {}
+    }
+    // Fallback when openat2 returns ENOSYS (or non-Linux): walk component-by-component with O_NOFOLLOW.
+    let p = Path::new(path);
+    let parent_str = p
+        .parent()
+        .and_then(|x| x.to_str())
+        .ok_or_else(|| Fail::Invalid("invalid parent path".into()))?;
+    let leaf = p
+        .file_name()
+        .and_then(|x| x.to_str())
+        .ok_or_else(|| Fail::Invalid("invalid file name".into()))?;
+    let (parent, leaf) = open_parent_and_leaf(parent_str, leaf)?;
+    let cname = CString::new(leaf).map_err(|_| Fail::Invalid("NUL in path".into()))?;
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), cname.as_ptr(), flags) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(Fail::Denied(format!(
+                "`{leaf}` is a symlink, and symlinks are never followed"
+            )));
+        }
+        return Err(Fail::Failed(format!("cannot open `{path}`: {err}")));
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn identity_from_stat(st: &libc::stat) -> FileIdentity {
+    FileIdentity {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        ctime_sec: st.st_ctime as i64,
+        ctime_nsec: st.st_ctime_nsec as i64,
+    }
+}
+
+/// Open an `O_PATH | O_CLOEXEC | O_NOFOLLOW` descriptor to pin a regular evidence file on Linux.
+/// Returns the open fd and its `(dev, ino, ctime_sec, ctime_nsec)` identity.
+pub fn open_path_pin(path: &str) -> Option<(File, FileIdentity)> {
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let f = open_abs_no_symlinks(path, flags).ok()?;
+    let st = fstat_fd(&f, path).ok()?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_nlink == 0 {
         return None;
     }
-    let (digest, size) = sha256_stream(&mut f.take(PREMISE_LIMIT + 1), deadline, "premise").ok()?;
-    (size == meta.len()).then_some(digest)
+    Some((f, identity_from_stat(&st)))
+}
+
+/// Verify an in-memory `O_PATH` pin still refers to a live (linked) regular file with unchanged identity.
+pub fn verify_opath_pin(fd: &File, expected: &FileIdentity) -> bool {
+    let Ok(st) = fstat_fd(fd, "pin") else {
+        return false;
+    };
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && st.st_nlink > 0
+        && identity_from_stat(&st) == *expected
+}
+
+/// Premise rechecks are descriptor-relative, bounded even if the file grows.
+pub const PREMISE_LIMIT: u64 = 256 * 1024 * 1024;
+pub fn premise_snapshot(path: &str, deadline: Option<Instant>) -> Option<PremisePin> {
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let f = open_abs_no_symlinks(path, flags).ok()?;
+    let st_before = fstat_fd(&f, path).ok()?;
+    if (st_before.st_mode & libc::S_IFMT) != libc::S_IFREG || st_before.st_nlink == 0 {
+        return None;
+    }
+    let expected_len = st_before.st_size as u64;
+    if expected_len > PREMISE_LIMIT {
+        return None;
+    }
+    let id = identity_from_stat(&st_before);
+    let (digest, size) = sha256_stream(&mut (&f).take(PREMISE_LIMIT + 1), deadline, "premise").ok()?;
+    let st_after = fstat_fd(&f, path).ok()?;
+    if size != expected_len || st_after.st_nlink == 0 || identity_from_stat(&st_after) != id {
+        return None;
+    }
+    Some(PremisePin {
+        sha256: digest,
+        dev: id.dev,
+        ino: id.ino,
+        ctime_sec: id.ctime_sec,
+        ctime_nsec: id.ctime_nsec,
+    })
+}
+
+pub fn premise_digest(path: &str, deadline: Option<Instant>) -> Option<String> {
+    premise_snapshot(path, deadline).map(|p| p.sha256)
+}
+
+struct FlockGuard {
+    fd: std::os::fd::RawFd,
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        unsafe { libc::flock(self.fd, libc::LOCK_UN) };
+    }
+}
+
+/// Acquire an exclusive `flock` on the open parent directory descriptor with a bounded wait
+/// so concurrent non-overlapping writes serialize without deadlocking or hanging indefinitely.
+fn lock_dir_exclusive(parent: &File, deadline: Option<Instant>, leaf: &str) -> Result<FlockGuard, Fail> {
+    const DEFAULT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let max_wait = Instant::now() + DEFAULT_LOCK_TIMEOUT;
+    let limit = match deadline {
+        Some(d) if d < max_wait => d,
+        _ => max_wait,
+    };
+    let fd = parent.as_raw_fd();
+    let mut backoff_ms = 1u64;
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(FlockGuard { fd });
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EWOULDBLOCK) => {
+                let now = Instant::now();
+                if now >= limit {
+                    if deadline.is_some_and(|d| now >= d) {
+                        return Err(Fail::Exhausted(format!("file lock deadline for `{leaf}`")));
+                    }
+                    return Err(Fail::Failed(format!(
+                        "timed out acquiring directory lock for `{leaf}`"
+                    )));
+                }
+                let sleep = std::time::Duration::from_millis(backoff_ms).min(limit - now);
+                std::thread::sleep(sleep);
+                backoff_ms = (backoff_ms * 2).min(20);
+            }
+            _ => {
+                return Err(Fail::Failed(format!(
+                    "failed locking parent directory for `{leaf}`: {err}"
+                )));
+            }
+        }
+    }
 }
 
 /// Digest of the target file before a held write (`"missing"` if absent, or `"sha256:<hex>"`).
@@ -691,6 +923,7 @@ impl Reagent for Files {
                     return Err(Fail::Invalid("write_text exceeds 1 MiB".into()));
                 }
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
+                let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
                 verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
                 write_text_atomic(&parent, leaf, text.as_bytes())?;
                 let hash = crate::util::sha256_hex(text.as_bytes());
@@ -710,12 +943,14 @@ impl Reagent for Files {
                 }
                 let rec_hash = crate::util::sha256_hex(line.trim_end_matches('\n').as_bytes());
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
+                let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
                 verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
                 let mut f = open_write_leaf(&parent, leaf, true)?;
                 f.write_all(line.as_bytes())
                     .and_then(|_| f.sync_all())
                     .map_err(|e| Fail::Failed(format!("failed appending to `{path}`: {e}")))?;
                 drop(f);
+                drop(_dir_lock);
                 let mut rf = open_at(&parent, leaf, false)?;
                 ensure_regular(&rf)?;
                 // Streamed: the append already happened, so the post-write
@@ -733,6 +968,7 @@ impl Reagent for Files {
             }
             "delete" => {
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
+                let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
                 verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
                 match stat_leaf(&parent, leaf)? {
                     None => {
@@ -1038,5 +1274,78 @@ mod tests {
             .unwrap();
         let all = std::fs::read(root.join("log.jsonl")).unwrap();
         assert_eq!(out["sha256"], crate::util::sha256_hex(&all));
+    }
+
+    #[test]
+    fn opath_pin_and_premise_snapshot_detect_aba_and_symlink() {
+        let root = summonr_test_support::TempDir::new("summonr-aba-unit");
+        let file_path = root.join("evidence.txt");
+        std::fs::write(&file_path, "allow = true\n").unwrap();
+        let path_str = file_path.to_str().unwrap();
+
+        let (pin_fd, pin_id) = open_path_pin(path_str).expect("open_path_pin");
+        let snap1 = premise_snapshot(path_str, None).expect("premise_snapshot");
+        assert_eq!(snap1.identity(), pin_id);
+        assert!(verify_opath_pin(&pin_fd, &pin_id));
+
+        // ABA unlink + recreate with identical bytes on a new inode.
+        std::fs::remove_file(&file_path).unwrap();
+        std::fs::write(&file_path, "allow = true\n").unwrap();
+        // O_PATH pin now has st_nlink == 0 -> must fail verification.
+        assert!(!verify_opath_pin(&pin_fd, &pin_id));
+        // Re-resolved snapshot has same sha256 but different inode/ctime identity.
+        let snap2 = premise_snapshot(path_str, None).expect("premise_snapshot after recreate");
+        assert_eq!(snap2.sha256, snap1.sha256);
+        assert_ne!(snap2.identity(), pin_id);
+
+        // Symlink swap at path must be refused by openat2 / O_NOFOLLOW.
+        let outside = root.join("other.txt");
+        std::fs::write(&outside, "allow = true\n").unwrap();
+        std::fs::remove_file(&file_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &file_path).unwrap();
+        assert!(premise_snapshot(path_str, None).is_none());
+        assert!(open_path_pin(path_str).is_none());
+    }
+
+    #[test]
+    fn concurrent_non_overlapping_writes_succeed_with_dir_flock() {
+        let root = summonr_test_support::TempDir::new("summonr-flock-concurrent");
+        let path = root.to_str().unwrap().to_string();
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let grants = vec![reagent::need("file", "write_text", &[("root", &path)], &[])];
+                    let selected = Mutex::new(HashSet::new());
+                    let auth = Authority {
+                        grants: &grants,
+                        selected: &selected,
+                        deadline: None,
+                        on_item: None,
+                        expected_digest: Some("missing"),
+                        config: None,
+                        summon_id: None,
+                        floor: None,
+                    };
+                    reagent::call(
+                        None,
+                        "file",
+                        "write_text",
+                        &json!({"root": path, "path": format!("file-{i}.txt"), "text": format!("payload-{i}")}),
+                        &auth,
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        for i in 0..4 {
+            assert_eq!(
+                std::fs::read_to_string(root.join(format!("file-{i}.txt"))).unwrap(),
+                format!("payload-{i}")
+            );
+        }
     }
 }

@@ -566,6 +566,49 @@ fn detect_supervisor() -> Option<Supervisor> {
     )
 }
 
+/// In-memory table of `O_PATH` file descriptors pinning read-evidence files
+/// for pending petitions (cleaned up on decide, expire, or shutdown).
+#[derive(Default)]
+pub(crate) struct PinTable {
+    pins: Mutex<HashMap<String, HashMap<String, std::fs::File>>>,
+}
+
+impl PinTable {
+    pub(crate) fn insert(&self, petition_id: &str, fds: HashMap<String, std::fs::File>) {
+        if fds.is_empty() {
+            return;
+        }
+        self.pins
+            .lock()
+            .unwrap()
+            .insert(petition_id.to_string(), fds);
+    }
+
+    pub(crate) fn verify_opath(
+        &self,
+        petition_id: &str,
+        path: &str,
+        expected: &crate::file_reagent::FileIdentity,
+    ) -> Option<bool> {
+        let guard = self.pins.lock().unwrap();
+        let fd = guard.get(petition_id)?.get(path)?;
+        Some(crate::file_reagent::verify_opath_pin(fd, expected))
+    }
+
+    pub(crate) fn remove(&self, petition_id: &str) {
+        self.pins.lock().unwrap().remove(petition_id);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.pins.lock().unwrap().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.pins.lock().unwrap().len()
+    }
+}
+
 pub struct Core {
     /// This core's identity. It signs replies now and, later, receipts.
     pub(crate) key: crate::keys::Keypair,
@@ -593,6 +636,7 @@ pub struct Core {
     presence_challenges: Mutex<HashMap<String, presence::PendingChallenge>>,
     supervisor: Mutex<Option<Supervisor>>,
     principal_cache: Mutex<principal::PrincipalCache>,
+    pub(crate) pin_table: PinTable,
 }
 
 pub use requests::Invoke as Spec;
@@ -892,6 +936,7 @@ impl Core {
             presence_challenges: Mutex::new(HashMap::new()),
             supervisor: Mutex::new(detect_supervisor()),
             principal_cache: Mutex::new(principal::PrincipalCache::default()),
+            pin_table: PinTable::default(),
         });
         for id in lost {
             // The end event, the ended row and the epitaph commit together, so
@@ -2094,6 +2139,7 @@ impl Core {
                     )));
                 }
                 self.stop.store(true, Ordering::SeqCst);
+                self.pin_table.clear();
                 let mut out = json!({"stopping": true});
                 if let Some(w) = warning {
                     out["warning"] = json!(w);
@@ -2273,7 +2319,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 21;
 
 fn migrate_schema(
     db: &mut Connection,
@@ -2310,6 +2356,10 @@ fn migrate_schema(
         // Some schema-19 stores predate the bootstrap-only evidence column.
         (20, |tx, _, _| {
             add_column(tx, "petitions", "evidence_digests", "TEXT")
+        }),
+        // Migration 21: sealed arguments for IFC-redacted held petitions.
+        (21, |tx, _, _| {
+            add_column(tx, "petitions", "sealed_arguments", "TEXT")
         }),
     ];
     for &(version, migrate) in steps {
@@ -3529,6 +3579,7 @@ fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "pact_outbox", "actor", "TEXT")?;
     add_column(tx, "petitions", "decided_by", "TEXT")?;
     add_column(tx, "petitions", "evidence_digests", "TEXT")?;
+    add_column(tx, "petitions", "sealed_arguments", "TEXT")?;
     add_column(tx, "operators", "parent", "TEXT")?;
     add_column(tx, "familiars", "owner", "TEXT")?;
     Ok(())

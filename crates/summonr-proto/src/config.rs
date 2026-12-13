@@ -146,6 +146,31 @@ pub struct Config {
     pub limits: LimitsConfig,
     /// Linux `SO_PEERCRED`-authenticated agent socket (`agent.sock`) mapping OS users to familiars.
     pub agents: Option<AgentsConfig>,
+    /// Optional two-level IFC classification (`public` | `secret`) and declassification policy
+    /// for file roots, keyed by absolute directory path.
+    #[serde(default)]
+    pub file_roots: BTreeMap<String, FileRootConfig>,
+}
+
+/// Two-level IFC classification for file roots (`public` default, or `secret`).
+#[derive(Deserialize, Serialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Classification {
+    #[default]
+    Public,
+    Secret,
+}
+
+/// IFC policy for a configured file root directory under `file_roots:`.
+#[derive(Deserialize, Serialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FileRootConfig {
+    /// Classification of data read from or written to this root (`public` default, or `secret`).
+    #[serde(default)]
+    pub classification: Classification,
+    /// When true, allows `Secret`-tainted values to flow into this `Public`-classified root.
+    #[serde(default)]
+    pub declassify: bool,
 }
 
 /// Owner-configured runtime limits (`limits:` in `config.yaml`).
@@ -1097,5 +1122,50 @@ impl Config {
             }
         }
         None
+    }
+
+    fn matching_file_root(&self, root: &str) -> Option<&FileRootConfig> {
+        let norm = normalize_root_key(root);
+        let mut best: Option<(usize, &FileRootConfig)> = None;
+        for (k, cfg) in &self.file_roots {
+            let kn = normalize_root_key(k);
+            let matches = norm == kn
+                || (kn == "/" && norm.starts_with('/'))
+                || norm
+                    .strip_prefix(&kn)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if matches && best.is_none_or(|(len, _)| kn.len() > len) {
+                best = Some((kn.len(), cfg));
+            }
+        }
+        best.map(|(_, cfg)| cfg)
+    }
+
+    /// IFC classification for a file root (`Public` by default).
+    pub fn file_root_classification(&self, root: &str) -> Classification {
+        self.matching_file_root(root)
+            .map(|c| c.classification)
+            .unwrap_or(Classification::Public)
+    }
+
+    /// Whether a file root explicitly permits declassifying `Secret`-tainted writes.
+    pub fn file_root_allows_declassify(&self, root: &str) -> bool {
+        self.matching_file_root(root)
+            .is_some_and(|c| c.declassify)
+    }
+}
+
+fn normalize_root_key(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        if path.starts_with('/') {
+            "/".into()
+        } else {
+            String::new()
+        }
+    } else if path.starts_with('/') {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
     }
 }

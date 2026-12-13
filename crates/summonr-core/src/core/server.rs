@@ -398,6 +398,7 @@ impl Core {
                 if socket_id(&sock) != bound {
                     eprintln!("summonr core: {} was removed or replaced; stopping", sock.display());
                     self.stop.store(true, Ordering::SeqCst);
+                    self.pin_table.clear();
                     if let Some((_, ref apath, _)) = agent_listener {
                         let _ = std::fs::remove_file(apath);
                     }
@@ -415,6 +416,7 @@ impl Core {
             self.drain_active_on_signal(&STOP_SIGNALS, sig_base);
         }
         self.stop.store(true, Ordering::SeqCst);
+        self.pin_table.clear();
         Ok(())
     }
 
