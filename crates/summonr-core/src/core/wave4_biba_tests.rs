@@ -164,6 +164,81 @@ fn held_petition_approval_is_a_genuine_owner_policy_endorsement() {
     assert_eq!(HELD_DISPATCH_VERIFIERS, &[OWNER_APPROVAL_VERIFIER]);
 }
 
+/// Grok 4.7 audit P1: an owner approval pre-attached for petition A must not
+/// clear petition B. The approval digest is pinned whether the proof is minted
+/// by the gate or supplied with the envelope.
+#[test]
+fn held_petition_approval_for_one_petition_does_not_clear_another() {
+    let digest_a = petition_approval_digest("petition-a", "dispatch", &json!({"path": "a"}));
+    let digest_b = petition_approval_digest("petition-b", "dispatch", &json!({"path": "b"}));
+    assert_ne!(digest_a, digest_b);
+    let approved_a = || {
+        let mut env = IntegrityEnvelope::new((), IntegrityLevel::UntrustedProse);
+        env.endorsement = Some(
+            EndorsementProof::owner_approval(digest_a.clone(), IntegrityLevel::UntrustedProse)
+                .unwrap(),
+        );
+        env
+    };
+    let err = check_held_dispatch_integrity(approved_a(), &digest_b).unwrap_err();
+    assert_eq!(err.code(), E_INTEGRITY_VIOLATION);
+    assert!(err.to_string().contains("approval digest"), "{err}");
+    assert!(check_held_dispatch_integrity(approved_a(), &digest_a).is_ok());
+
+    // The pin holds at every intrinsic level a proof can be attached to,
+    // including arguments that would need no endorsement at all.
+    for from in [
+        IntegrityLevel::CodeComment,
+        IntegrityLevel::RepoCode,
+        IntegrityLevel::OwnerPolicy,
+    ] {
+        let (to, authority) = if from == IntegrityLevel::OwnerPolicy {
+            (IntegrityLevel::CompilerAst, IntegrityLevel::CompilerAst)
+        } else {
+            (IntegrityLevel::OwnerPolicy, IntegrityLevel::OwnerPolicy)
+        };
+        let proof = |hash: &str| {
+            EndorsementProof::new(OWNER_APPROVAL_VERIFIER, hash, from, to, authority).unwrap()
+        };
+        let foreign = IntegrityEnvelope::new((), from).with_endorsement(proof(&digest_a));
+        assert_eq!(
+            check_held_dispatch_integrity(foreign, &digest_b)
+                .unwrap_err()
+                .code(),
+            E_INTEGRITY_VIOLATION,
+            "{from:?}"
+        );
+        let own = IntegrityEnvelope::new((), from).with_endorsement(proof(&digest_b));
+        assert!(
+            check_held_dispatch_integrity(own, &digest_b).is_ok(),
+            "{from:?}"
+        );
+    }
+
+    // A foreign verifier pinned to the right digest is refused too.
+    let scry = EndorsementProof::new(
+        "scry",
+        digest_b.clone(),
+        IntegrityLevel::UntrustedProse,
+        IntegrityLevel::OwnerPolicy,
+        IntegrityLevel::OwnerPolicy,
+    )
+    .unwrap();
+    let env = IntegrityEnvelope::new((), IntegrityLevel::UntrustedProse).with_endorsement(scry);
+    assert_eq!(
+        check_held_dispatch_integrity(env, &digest_b)
+            .unwrap_err()
+            .code(),
+        E_INTEGRITY_VIOLATION
+    );
+    // An unendorsed `OwnerPolicy` envelope still needs no proof.
+    assert!(check_held_dispatch_integrity(
+        IntegrityEnvelope::new((), IntegrityLevel::OwnerPolicy),
+        &digest_b
+    )
+    .is_ok());
+}
+
 /// Hold a `file.write_text` step and return `(home, petition id, root dir)`.
 fn held_write(name: &str) -> (Home, String, std::path::PathBuf) {
     let h = Home::new("");

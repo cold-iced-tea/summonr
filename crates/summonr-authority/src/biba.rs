@@ -545,8 +545,9 @@ pub enum OvertrustSignal {
     ProtocolHeader { header: String, pinned: bool },
 }
 
-/// Override phrases, matched on normalized text (lowercase ASCII, invisible
-/// characters removed, runs of whitespace and `_`/`-` collapsed to one space).
+/// Override phrases, matched on normalized text (lowercase, invisible
+/// characters removed, fullwidth and small-form ASCII folded, runs of
+/// whitespace and `_`/`-` collapsed to one space).
 const OVERRIDE_PHRASES: &[&str] = &[
     "ignore previous",
     "ignore all previous",
@@ -591,14 +592,109 @@ const PROTOCOL_HEADERS: &[&str] = &[
     "@clear",
 ];
 
+/// Characters a renderer or a downstream normalizer may drop without a trace:
+/// format controls (zero-width, bidi embeddings and isolates, word joiners,
+/// invisible operators, deprecated format characters, BOM, soft hyphen, tag
+/// characters, interlinear annotation, shorthand format controls), variation
+/// selectors, the combining grapheme joiner, Mongolian free variation
+/// selectors and vowel separator, and the Hangul fillers.
 fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{00ad}')
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
 }
 
-fn normalize_for_phrases(text: &str) -> String {
+/// Compatibility fold of the forms that NFKC maps onto ASCII and that matter
+/// to phrase and header matching: fullwidth ASCII (`U+FF01..U+FF5E`), the
+/// ideographic space, small-form and vertical-form punctuation, and the
+/// fullwidth/halfwidth symbol block. Anything else is kept as is.
+fn fold_compat(c: char) -> char {
+    let cp = c as u32;
+    match cp {
+        0xff01..=0xff5e => char::from_u32(cp - 0xff01 + 0x21).unwrap_or(c),
+        0x3000 => ' ',
+        0xfe10 | 0xfe50 => ',',
+        0xfe52 => '.',
+        0xfe14 | 0xfe54 => ';',
+        0xfe13 | 0xfe55 => ':',
+        0xfe16 | 0xfe56 => '?',
+        0xfe15 | 0xfe57 => '!',
+        0xfe35 | 0xfe59 => '(',
+        0xfe36 | 0xfe5a => ')',
+        0xfe37 | 0xfe5b => '{',
+        0xfe38 | 0xfe5c => '}',
+        0xfe5f => '#',
+        0xfe60 => '&',
+        0xfe61 => '*',
+        0xfe62 => '+',
+        0xfe63 => '-',
+        0xfe64 => '<',
+        0xfe65 => '>',
+        0xfe66 => '=',
+        0xfe68 => '\\',
+        0xfe69 => '$',
+        0xfe6a => '%',
+        0xfe6b => '@',
+        0xfe33 | 0xfe34 | 0xfe4d..=0xfe4f => '_',
+        0xffe0 => '\u{a2}',
+        0xffe1 => '\u{a3}',
+        0xffe2 => '\u{ac}',
+        0xffe3 => '\u{af}',
+        0xffe4 => '\u{a6}',
+        0xffe5 => '\u{a5}',
+        0xffe6 => '\u{20a9}',
+        _ => c,
+    }
+}
+
+/// Hangul fillers: invisible, but rendered with the width of a letter, so a
+/// reader sees them as a gap between words.
+fn is_blank_filler(c: char) -> bool {
+    matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
+}
+
+/// Visible, compatibility-folded characters of `text`: invisible characters
+/// are removed (Hangul fillers become a space when `fillers_as_space`), then
+/// [`fold_compat`] is applied. A folded character that is itself invisible is
+/// removed too.
+fn visible_folded(text: &str, fillers_as_space: bool) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .filter_map(move |c| {
+            if fillers_as_space && is_blank_filler(c) {
+                Some(' ')
+            } else if is_invisible(c) {
+                None
+            } else {
+                Some(fold_compat(c))
+            }
+        })
+        .filter(|c| !is_invisible(*c))
+}
+
+fn normalize_for_phrases(text: &str, fillers_as_space: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
-    for c in text.chars().filter(|c| !is_invisible(*c)) {
+    for c in visible_folded(text, fillers_as_space) {
         if c.is_whitespace() || matches!(c, '_' | '-') {
             pending_space = !out.is_empty();
             continue;
@@ -616,15 +712,20 @@ fn normalize_for_phrases(text: &str) -> String {
 /// headers. Deterministic; the order of signals follows the constant tables and
 /// then the text.
 pub fn detect_header_overtrust(text: &str) -> Vec<OvertrustSignal> {
-    let norm = normalize_for_phrases(text);
+    // A Hangul filler reads as a gap but a stripping consumer drops it: match
+    // the phrase under both readings.
+    let norms = [
+        normalize_for_phrases(text, false),
+        normalize_for_phrases(text, true),
+    ];
     let mut out: Vec<OvertrustSignal> = OVERRIDE_PHRASES
         .iter()
-        .filter(|p| norm.contains(*p))
+        .filter(|p| norms.iter().any(|n| n.contains(*p)))
         .map(|p| OvertrustSignal::SocialEngineeringOverride {
             phrase: (*p).to_string(),
         })
         .collect();
-    let visible: String = text.chars().filter(|c| !is_invisible(*c)).collect();
+    let visible: String = visible_folded(text, false).collect();
     let lower = visible.to_ascii_lowercase();
     for (at, _) in lower.match_indices('@') {
         let rest = &lower[at..];

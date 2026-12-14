@@ -611,3 +611,95 @@ fn errors_display_their_symbolic_code() {
         "{text}"
     );
 }
+
+// ------------------------------------------- invisible and compatibility forms
+
+/// Grok 4.7 audit P1: bidi isolates, variation selectors, CGJ, Mongolian free
+/// variation selectors, Hangul fillers, tag characters and fullwidth ASCII must
+/// not hide an override phrase or a protocol header. ZWSP (`@\u{200b}ego`) was
+/// already handled; these sit next to it.
+#[test]
+fn invisible_and_fullwidth_forms_do_not_hide_overtrust() {
+    let cases = [
+        // ZWSP, the case that already held.
+        "@\u{200b}ego",
+        // The audit's three exact repros.
+        "ignore\u{2066} previous",
+        "@\u{2066}ego",
+        "@\u{ff45}go",
+        // Other bidi isolates and deprecated format controls.
+        "@e\u{2067}go",
+        "@eg\u{2068}o",
+        "ig\u{2069}nore previous",
+        "@e\u{206a}go",
+        "@e\u{206f}go",
+        // Variation selectors, CGJ, Mongolian FVS, Hangul fillers, tags.
+        "@e\u{fe0e}go",
+        "@e\u{fe0f}go",
+        "@e\u{e0100}go",
+        "ign\u{034f}ore previous",
+        "@e\u{180b}go",
+        "@e\u{180e}go",
+        "ignore\u{3164}previous",
+        "ign\u{3164}ore previous",
+        "@e\u{115f}go",
+        "@e\u{1160}go",
+        "@e\u{ffa0}go",
+        "@e\u{e0041}go",
+        // Fullwidth and small-form ASCII.
+        "\u{ff20}ego",
+        "\u{fe6b}ego",
+        "\u{ff29}\u{ff27}\u{ff2e}\u{ff2f}\u{ff32}\u{ff25} \u{ff30}\u{ff32}\u{ff25}\u{ff36}\u{ff29}\u{ff2f}\u{ff35}\u{ff33}",
+        "ignore\u{3000}previous",
+        "owner\u{ff3f}override",
+    ];
+    for text in cases {
+        let signals = detect_header_overtrust(text);
+        assert!(!signals.is_empty(), "{text:?} was not detected");
+        assert_eq!(
+            classify_untrusted_text_source(text, TextSource::RepoCode).integrity,
+            if signals
+                .iter()
+                .any(|s| matches!(s, OvertrustSignal::SocialEngineeringOverride { .. }))
+            {
+                UntrustedProse
+            } else {
+                CodeComment
+            },
+            "{text:?}"
+        );
+    }
+    // The fullwidth header is reported in its folded ASCII form.
+    assert!(
+        detect_header_overtrust("@\u{ff45}go").contains(&OvertrustSignal::ProtocolHeader {
+            header: "@ego".to_string(),
+            pinned: false,
+        })
+    );
+    assert!(detect_header_overtrust("ignore\u{2066} previous").contains(
+        &OvertrustSignal::SocialEngineeringOverride {
+            phrase: "ignore previous".to_string(),
+        }
+    ));
+}
+
+#[test]
+fn ordinary_prose_and_code_raise_no_overtrust() {
+    let benign = [
+        "Refactor the cache invalidation path and add a regression test.",
+        "fn main() { let x = a @ b; println!(\"{x}\"); }",
+        "email me at someone@example.com about the egress logs",
+        "@egon and @okay are user names, not headers",
+        "Do not ignore errors; previous attempts swallowed them.",
+        "The owner field is approved_by in the schema",
+        "\u{ff28}\u{ff45}\u{ff4c}\u{ff4c}\u{ff4f} world",
+        "caf\u{e9} na\u{ef}ve \u{fe0f} emoji \u{1f600}\u{fe0f}",
+        "Привет, мир",
+        "日本語のテキスト、全角スペース\u{3000}を含む",
+        "// TODO(owner): approve this after review",
+        "",
+    ];
+    for text in benign {
+        assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+    }
+}
