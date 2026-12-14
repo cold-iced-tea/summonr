@@ -1237,3 +1237,37 @@ impl Core {
     }
 
 }
+
+/// The `summonr allow` command that grants one missing atom.
+/// Group grants that share `(reagent, on, into)` into a single `summonr allow ... --select a,b,c`
+/// command, preserving first-seen order and deduplicating actions.
+pub(super) fn group_allow_commands(ritual: &str, grants: &[Grant]) -> Vec<String> {
+    type Key<'a> = (&'a str, &'a BTreeMap<String, String>, &'a BTreeMap<String, String>);
+    let mut order: Vec<Key<'_>> = Vec::new();
+    let mut actions: Vec<Vec<&str>> = Vec::new();
+    for g in grants {
+        let key: Key<'_> = (g.reagent.as_str(), &g.on, &g.into);
+        if let Some(idx) = order.iter().position(|k| k == &key) {
+            if !actions[idx].contains(&g.action.as_str()) {
+                actions[idx].push(g.action.as_str());
+            }
+        } else {
+            order.push(key);
+            actions.push(vec![g.action.as_str()]);
+        }
+    }
+    order
+        .into_iter()
+        .zip(actions)
+        .map(|((reagent, on, into), acts)| {
+            let mut c = format!("summonr allow {ritual} --from {reagent} --select {}", acts.join(","));
+            for (k, v) in on {
+                c.push_str(&format!(" --on {k}={v}"));
+            }
+            for (k, v) in into {
+                c.push_str(&format!(" --into {k}={v}"));
+            }
+            c
+        })
+        .collect()
+}

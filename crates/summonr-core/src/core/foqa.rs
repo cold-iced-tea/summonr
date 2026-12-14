@@ -54,18 +54,6 @@ impl requests::Validate for BraceFaultReq {
     }
 }
 
-fn require_owner_for(method: &str) -> Result<(), RpcErr> {
-    let who = principal::require_principal()?;
-    if !matches!(who, principal::PrincipalId::Owner) {
-        return Err(RpcErr::new(
-            "not_authorized",
-            4,
-            format!("`{method}` requires the owner principal; non-owner `{who}` is denied"),
-        ));
-    }
-    Ok(())
-}
-
 impl Core {
     /// 0-mana deterministic FOQA precursor detector on passing run records.
     pub(super) fn tremor_detect(&self, params: Value) -> Result<Value, RpcErr> {

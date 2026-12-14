@@ -59,18 +59,6 @@ impl requests::Validate for ActuarialSnapshotReq {
     }
 }
 
-fn require_owner_for(method: &str) -> Result<(), RpcErr> {
-    let who = principal::require_principal()?;
-    if !matches!(who, principal::PrincipalId::Owner) {
-        return Err(RpcErr::new(
-            "not_authorized",
-            4,
-            format!("`{method}` requires the owner principal; non-owner `{who}` is denied"),
-        ));
-    }
-    Ok(())
-}
-
 impl Core {
     /// Cryptographically verify that `epitaph_run` exists in `epitaphs`, has a
     /// valid Ed25519 signature by this core's key (`epitaph::check_link`),

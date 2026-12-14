@@ -506,7 +506,7 @@ impl Core {
                 .filter(|g| !r.paused_grants.iter().any(|p| p.covers(g)))
                 .cloned()
                 .collect();
-            commands.extend(group_allow_commands(&r.def.ritual, &unpaused));
+            commands.extend(super::grants::group_allow_commands(&r.def.ritual, &unpaused));
             return Err(RpcErr::new(
                 "not_authorized",
                 4,
@@ -518,7 +518,7 @@ impl Core {
             )
             .with(json!({"missing": r.missing, "paused": true, "grant_commands": commands})));
         }
-        let commands = group_allow_commands(&r.def.ritual, &r.missing);
+        let commands = super::grants::group_allow_commands(&r.def.ritual, &r.missing);
         Err(RpcErr::new(
             "not_authorized",
             4,

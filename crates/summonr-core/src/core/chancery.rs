@@ -120,18 +120,6 @@ impl requests::Validate for HearsayCheckReq {
     }
 }
 
-fn require_owner_for(method: &str) -> Result<(), RpcErr> {
-    let who = principal::require_principal()?;
-    if !matches!(who, principal::PrincipalId::Owner) {
-        return Err(RpcErr::new(
-            "not_authorized",
-            4,
-            format!("`{method}` requires the owner principal; non-owner `{who}` is denied"),
-        ));
-    }
-    Ok(())
-}
-
 impl Core {
     /// Automatically record an S7-redacted `Writ` precedent when the owner
     /// permits, denies, or emends a petition. Propagates storage errors.

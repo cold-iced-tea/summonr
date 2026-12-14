@@ -220,7 +220,7 @@ impl Ledger {
     pub fn lose(&mut self) {
         self.lost = true;
     }
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn observe(&mut self, path: String, step: &str, digest: Option<String>) {
         self.observe_with_pin(path, step, digest, None, false);
     }
@@ -297,7 +297,7 @@ impl Ledger {
                 .push(json!({"step":step,"operation":op,"digest":digest}));
         }
     }
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn snapshot(&self, flow: &Flow, forced: bool) -> BTreeMap<String, Value> {
         self.snapshot_with_fds(flow, forced).0
     }

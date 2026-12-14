@@ -120,18 +120,6 @@ impl requests::Validate for CantripMatchReq {
     }
 }
 
-fn require_owner_for(method: &str) -> Result<(), RpcErr> {
-    let who = principal::require_principal()?;
-    if !matches!(who, principal::PrincipalId::Owner) {
-        return Err(RpcErr::new(
-            "not_authorized",
-            4,
-            format!("`{method}` requires the owner principal; non-owner `{who}` is denied"),
-        ));
-    }
-    Ok(())
-}
-
 impl Core {
     /// Verify that `(source_kind, provenance_ref, provenance_hash)` points to
     /// an actual failure, blot, owner emend, or owner deny record in SQLite
