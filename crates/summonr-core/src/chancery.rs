@@ -128,8 +128,7 @@ fn collect_tally_ids_from_tally_obj(val: &Value, out: &mut HashSet<String>) {
 
 /// Validate syntactic well-formedness of a cryptographic hex digest.
 pub fn is_valid_hex_digest(digest: &str) -> bool {
-    let t = digest.trim();
-    t.len() >= 16 && t.len() <= 128 && t.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::biba::is_hex_digest(digest.trim(), 16, 128)
 }
 
 /// Verify a [`Tally`] against `known_receipts` (`[kind:]tally_id -> expected_digest[|expected_subject]`).

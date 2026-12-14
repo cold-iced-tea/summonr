@@ -19,7 +19,7 @@ const MAX_MERKLE_PROOF_DEPTH: usize = 64;
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
 fn is_hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::biba::is_hex_digest(s, 64, 64)
 }
 
 pub fn new_salt() -> [u8; 16] {

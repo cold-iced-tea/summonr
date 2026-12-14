@@ -674,7 +674,7 @@ impl Core {
             };
         }
         let hex = raw.strip_prefix("s-").unwrap_or(raw);
-        if !(8..=32).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !crate::biba::is_hex_digest(hex, 8, 32) {
             return Err(not_found());
         }
         let prefix = format!("s-{}", hex.to_ascii_lowercase());

@@ -463,7 +463,7 @@ impl FoilMutant {
     /// Deterministic cryptographic digest pinned to this foil mutant.
     pub fn effective_digest(&self) -> String {
         let trimmed = self.foil_digest.trim();
-        if trimmed.len() >= 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if crate::biba::is_hex_digest(trimmed, 16, usize::MAX) {
             return trimmed.to_ascii_lowercase();
         }
         let payload = json!({

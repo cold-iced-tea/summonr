@@ -1,5 +1,6 @@
 //! petitions service.
 use super::*;
+use summonr_authority::biba;
 
 /// Output fields that carry the model's reasoning. A correction says what
 /// the answer is, never why, so these are never corrected.
@@ -7,6 +8,33 @@ const REASONING_FIELDS: &[&str] = &["because", "reason", "basis"];
 
 /// How long an approved write (and its digest re-check) may take.
 const APPROVED_WRITE_TIME: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Verifiers a held-petition dispatch accepts an endorsement from.
+pub const HELD_DISPATCH_VERIFIERS: &[&str] = &[biba::OWNER_APPROVAL_VERIFIER];
+
+/// Digest an approval of a held petition endorses: the petition, its operation,
+/// and the exact arguments that will be dispatched (the sealed copy when sealed).
+pub fn petition_approval_digest(petition_id: &str, operation: &str, dispatch_args: &Value) -> String {
+    sha256_hex(json!([petition_id, operation, dispatch_args]).to_string().as_bytes())
+}
+
+/// Check dispatch arguments of `integrity` against an approved held petition.
+///
+/// A permit is a genuine `OwnerPolicy` endorsement pinned to `approval_digest`
+/// (see [`petition_approval_digest`]): the owner's own permit, or the pact the
+/// owner allowed when the caller decides alone. Arguments already at
+/// `OwnerPolicy` or above need no endorsement. A quarantined or otherwise
+/// unendorsable envelope fails closed with `E_INTEGRITY_VIOLATION`.
+pub fn check_held_dispatch_integrity<T>(
+    mut envelope: biba::IntegrityEnvelope<T>,
+    approval_digest: &str,
+) -> Result<(), biba::BibaError> {
+    if envelope.endorsement.is_none() && envelope.integrity < biba::IntegrityLevel::OwnerPolicy {
+        envelope.endorsement =
+            Some(biba::EndorsementProof::owner_approval(approval_digest, envelope.integrity)?);
+    }
+    envelope.check_flow_verified(biba::IntegritySink::ToolDispatchArgs, HELD_DISPATCH_VERIFIERS)
+}
 
 /// Normalize and confine a relative target path from a held write payload.
 /// Rejects empty paths, NUL bytes, leading `/`, backslash traversal, and `..`.
@@ -1053,6 +1081,14 @@ impl Core {
                     )));
                 }
             }
+            // Biba gate: model-authored dispatch arguments reach the
+            // `tool_dispatch_args` sink only on the approval's endorsement.
+            let approval = petition_approval_digest(&pet.id, &pet.operation, &dispatch_args);
+            check_held_dispatch_integrity(
+                biba::IntegrityEnvelope::new(&dispatch_args, biba::IntegrityLevel::UntrustedProse),
+                &approval,
+            )
+            .map_err(|e| Fail::Denied(e.to_string()))?;
             let dispatch_verify: Option<reagent::Check> = match sealed_verify_raw {
                 Some(raw) => Some(
                     serde_json::from_str(&raw)

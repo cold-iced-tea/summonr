@@ -18,6 +18,7 @@ mod sandbox;
 mod experiments;
 mod job_service;
 mod petitions;
+pub use petitions::{check_held_dispatch_integrity, petition_approval_digest, HELD_DISPATCH_VERIFIERS};
 pub mod petition_brief;
 pub mod arbitration;
 pub mod finish_gate;
@@ -4064,6 +4065,8 @@ mod sight_tests;
 mod witness_tests;
 #[cfg(test)]
 mod wave3_tests;
+#[cfg(test)]
+mod wave4_biba_tests;
 #[cfg(test)]
 mod pact_tests;
 #[cfg(test)]
