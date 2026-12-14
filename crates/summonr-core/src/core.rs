@@ -18,7 +18,6 @@ mod sandbox;
 mod experiments;
 mod job_service;
 mod petitions;
-pub use petitions::{check_held_dispatch_integrity, petition_approval_digest, HELD_DISPATCH_VERIFIERS};
 pub mod petition_brief;
 pub mod arbitration;
 pub mod finish_gate;

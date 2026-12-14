@@ -23,6 +23,7 @@ pub mod envelope;
 pub mod epitaph;
 pub mod exec;
 pub mod foqa;
+pub mod held_integrity;
 pub mod immunity;
 pub mod inoculation;
 pub mod jobs;

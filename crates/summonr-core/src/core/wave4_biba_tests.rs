@@ -9,6 +9,9 @@ use crate::biba::{
     TextSource, E_INTEGRITY_VIOLATION, OWNER_APPROVAL_VERIFIER,
 };
 use crate::core::principal::{PrincipalGuard, PrincipalId};
+use crate::held_integrity::{
+    check_held_dispatch_integrity, petition_approval_digest, HELD_DISPATCH_VERIFIERS,
+};
 
 const PIN: &str = "0123456789abcdef0123456789abcdef";
 
