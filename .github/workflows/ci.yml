@@ -52,7 +52,9 @@ jobs:
           export PATH="$TOOLS_DIR/bin:$PATH"
           echo "$TOOLS_DIR/bin" >> "$GITHUB_PATH"
 
-          if ! command -v scry >/dev/null 2>&1 && [[ -n "${SCRY_REPO:-}" && -n "${SCRY_REV:-}" ]]; then
+          # scry links these system libraries at run time too, so install them
+          # even when the binary comes from the tools cache.
+          if [[ -n "${SCRY_REPO:-}" && -n "${SCRY_REV:-}" ]]; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends \
               pkg-config \
@@ -64,6 +66,8 @@ jobs:
               libxcb-xfixes0-dev \
               libvulkan-dev \
               libfontconfig1-dev
+          fi
+          if ! command -v scry >/dev/null 2>&1 && [[ -n "${SCRY_REPO:-}" && -n "${SCRY_REV:-}" ]]; then
             cargo install --git "$SCRY_REPO" --rev "$SCRY_REV" --locked --root "$TOOLS_DIR" scry
           fi
           if ! command -v leyline >/dev/null 2>&1 && [[ -n "${LEYLINE_REPO:-}" && -n "${LEYLINE_REV:-}" ]]; then

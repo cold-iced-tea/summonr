@@ -1,5 +1,7 @@
 //! petitions service.
 use super::*;
+use crate::held_integrity::{check_held_dispatch_integrity, petition_approval_digest};
+use summonr_authority::biba;
 
 /// Output fields that carry the model's reasoning. A correction says what
 /// the answer is, never why, so these are never corrected.
@@ -1053,6 +1055,14 @@ impl Core {
                     )));
                 }
             }
+            // Biba gate: model-authored dispatch arguments reach the
+            // `tool_dispatch_args` sink only on the approval's endorsement.
+            let approval = petition_approval_digest(&pet.id, &pet.operation, &dispatch_args);
+            check_held_dispatch_integrity(
+                biba::IntegrityEnvelope::new(&dispatch_args, biba::IntegrityLevel::UntrustedProse),
+                &approval,
+            )
+            .map_err(|e| Fail::Denied(e.to_string()))?;
             let dispatch_verify: Option<reagent::Check> = match sealed_verify_raw {
                 Some(raw) => Some(
                     serde_json::from_str(&raw)

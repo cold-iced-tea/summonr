@@ -195,11 +195,7 @@ impl Bane {
 /// Validate that a `provenance_hash` is syntactically non-empty hex (at least
 /// 16 hex chars, no whitespace). Existence in SQLite is verified by `Core`.
 pub fn validate_provenance_hash_syntax(hash: &str) -> Result<(), RpcErr> {
-    let trimmed = hash.trim();
-    if trimmed.len() < 16
-        || trimmed.len() > 128
-        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if !crate::biba::is_hex_digest(hash.trim(), 16, 128) {
         return Err(RpcErr::invalid(
             "bane provenance_hash must be a non-empty hex digest (16..=128 hex chars)",
         ));

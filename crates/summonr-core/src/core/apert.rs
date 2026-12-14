@@ -18,6 +18,7 @@ use crate::apert::{
     BatchedOffering, ScryVowCli, VowVerifier, DEFAULT_APERT_DURATION_MS, MAX_APERT_DURATION_MS,
 };
 use crate::sidecar::validate_record_id;
+use summonr_authority::biba::{IntegrityEnvelope, IntegritySink};
 use std::path::PathBuf;
 
 #[derive(Deserialize)]
@@ -361,13 +362,7 @@ impl Core {
             }
         };
 
-        // Resolve `.scry-wards.toml` ONLY from configured `self.cfg.repos` roots
-        // (NEVER from untrusted caller `args["root"]`).
-        let repo_root: Option<PathBuf> = args
-            .get("repo")
-            .and_then(Value::as_str)
-            .and_then(|name| self.cfg.repos.get(name))
-            .map(|r| PathBuf::from(&r.path));
+        let repo_root = self.cloister_policy_repo_root(args);
 
         // Fail closed: if a configured repo's `.scry-wards.toml` is symlinked,
         // oversized, or malformed, escalate immediately to a `cloister_apert` hold.
@@ -401,6 +396,44 @@ impl Core {
             None
         } else {
             Some((uncovered, target_paths))
+        }
+    }
+
+    /// Resolve `.scry-wards.toml` ONLY from configured `self.cfg.repos` roots
+    /// (NEVER from untrusted caller `args["root"]`).
+    fn cloister_policy_repo_root(&self, args: &Value) -> Option<PathBuf> {
+        args.get("repo")
+            .and_then(Value::as_str)
+            .and_then(|name| self.cfg.repos.get(name))
+            .map(|r| PathBuf::from(&r.path))
+    }
+
+    /// [`Core::check_cloister_apert_hold`] plus a Biba gate on the cloister
+    /// boundary: a write into a protected cloister whose `apert` window IS open
+    /// is still held unless `envelope` reaches the `orth_boundary` sink, with
+    /// any endorsement issued by one of `allowed_verifiers`.
+    ///
+    /// Returns the same `(cloisters, target_paths)` shape; an integrity hold
+    /// names the sentinel cloister `cloister-integrity-violation`.
+    pub fn check_cloister_apert_integrity_hold<T>(
+        &self,
+        op: &str,
+        args: &Value,
+        envelope: &IntegrityEnvelope<T>,
+        allowed_verifiers: &[&str],
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        if let Some(hold) = self.check_cloister_apert_hold(op, args) {
+            return Some(hold);
+        }
+        // The plain check already held on unreadable args or policy.
+        let target_paths = extract_write_target_paths_checked(op, args).ok()?;
+        let policy = load_cloister_policy_checked(self.cloister_policy_repo_root(args).as_deref()).ok()?;
+        if target_paths.is_empty() || policy.matched_inward_cloisters(&target_paths).is_empty() {
+            return None;
+        }
+        match envelope.check_flow_verified(IntegritySink::OrthBoundary, allowed_verifiers) {
+            Ok(()) => None,
+            Err(_) => Some((vec!["cloister-integrity-violation".to_string()], target_paths)),
         }
     }
 

@@ -4065,6 +4065,8 @@ mod witness_tests;
 #[cfg(test)]
 mod wave3_tests;
 #[cfg(test)]
+mod wave4_biba_tests;
+#[cfg(test)]
 mod pact_tests;
 #[cfg(test)]
 mod org_tests;
