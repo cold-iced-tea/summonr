@@ -30,7 +30,10 @@ pub fn petition_approval_digest(
 /// A permit is a genuine `OwnerPolicy` endorsement pinned to `approval_digest`
 /// (see [`petition_approval_digest`]): the owner's own permit, or the pact the
 /// owner allowed when the caller decides alone. Arguments already at
-/// `OwnerPolicy` or above need no endorsement. A quarantined or otherwise
+/// `OwnerPolicy` or above need no endorsement. Any endorsement the envelope
+/// carries, whether supplied by the caller or minted here, must name
+/// [`biba::OWNER_APPROVAL_VERIFIER`] and be pinned to exactly `approval_digest`:
+/// an approval of one petition never clears another. A quarantined or otherwise
 /// unendorsable envelope fails closed with `E_INTEGRITY_VIOLATION`.
 pub fn check_held_dispatch_integrity<T>(
     mut envelope: biba::IntegrityEnvelope<T>,
@@ -41,6 +44,30 @@ pub fn check_held_dispatch_integrity<T>(
             approval_digest,
             envelope.integrity,
         )?);
+    }
+    if let Some(proof) = &envelope.endorsement {
+        let pin_failure = if proof.verifier_id != biba::OWNER_APPROVAL_VERIFIER {
+            Some(format!(
+                "held-petition endorsement verifier `{}` is not the owner approval verifier",
+                proof.verifier_id
+            ))
+        } else if proof.evidence_hash != approval_digest {
+            Some(
+                "held-petition endorsement is not pinned to this petition's approval digest"
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        if let Some(reason) = pin_failure {
+            let sink = biba::IntegritySink::ToolDispatchArgs;
+            return Err(biba::BibaError::IntegrityViolation {
+                sink: Some(sink),
+                required: Some(sink.min_integrity()),
+                actual: envelope.integrity,
+                reason,
+            });
+        }
     }
     envelope.check_flow_verified(
         biba::IntegritySink::ToolDispatchArgs,
