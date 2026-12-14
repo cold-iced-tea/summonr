@@ -709,3 +709,15 @@ fn parse_inline_trials(arr: &[Value], label: &str) -> Result<Vec<CompareTrial>, 
     }
     Ok(out)
 }
+
+/// Wilson score interval for a proportion, as (low, high).
+fn wilson(correct: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 1.0);
+    }
+    let (p, n, z) = (correct as f64 / n as f64, n as f64, 1.96);
+    let denom = 1.0 + z * z / n;
+    let center = (p + z * z / (2.0 * n)) / denom;
+    let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / denom;
+    ((center - half).max(0.0), (center + half).min(1.0))
+}

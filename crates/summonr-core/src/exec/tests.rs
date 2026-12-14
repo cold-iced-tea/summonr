@@ -2441,3 +2441,16 @@ costs:
             "held write in nested loop must preserve outer_step in because: {because}"
         );
     }
+
+#[test]
+fn malformed_meter_limits_refuse_work() {
+    for (mana, field) in [
+        (crate::ritual::Mana { time: Some("tomorrow".into()), ..Default::default() }, "time"),
+        (crate::ritual::Mana { cost: Some("cheap".into()), ..Default::default() }, "cost"),
+    ] {
+        let meter = super::Meter::new(&mana);
+        for error in [meter.check().unwrap_err(), meter.check_usage().unwrap_err()] {
+            assert!(error.message().contains(field), "{error:?}");
+        }
+    }
+}

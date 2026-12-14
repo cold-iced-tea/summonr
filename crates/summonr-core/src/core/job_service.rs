@@ -196,3 +196,14 @@ impl Core {
         jobs::retry(&self.db.lock().unwrap(), &p.job, &p.item)
     }
 }
+
+fn job_effects(effects: &[Effect]) -> Result<(), RpcErr> {
+    if effects
+        .iter()
+        .any(|e| !matches!(e.effect.as_str(), "pure" | "read" | "model" | "ritual"))
+    {
+        Err(RpcErr::invalid("shared job workers may compute results and read. External writes and exec effects require a separate authorized workflow."))
+    } else {
+        Ok(())
+    }
+}
