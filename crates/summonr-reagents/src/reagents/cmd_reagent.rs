@@ -96,6 +96,19 @@ impl Prepared<'_> {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        if let Some((canon, arg0)) = resolve_allowlisted_token_binding_program(&self.cfg.program) {
+            let canon_str = canon.to_string_lossy();
+            return crate::reagents::proc::run_bounded_launch_arg0(
+                &canon_str,
+                Some(arg0),
+                &arg_refs,
+                Path::new(&self.cfg.cwd),
+                effective,
+                KEEP_BYTES,
+                Some(cfg),
+                &self.launch,
+            );
+        }
         run_bounded_launch(
             &self.cfg.program,
             &arg_refs,
@@ -347,48 +360,96 @@ const TOKEN_BINDING_PROGRAM_ALLOWLIST: &[&str] = &[
     "sha256sum",
 ];
 
-/// Whether `prog` resolves to a known system binary on the token-binding
-/// allowlist (matched by canonical path in `/usr/bin` or `/bin`, root
-/// ownership, and canonical basename — never by unverified basename alone).
-pub fn is_allowlisted_token_binding_program(prog: &str) -> bool {
+/// True when every existing component of `path` is root-owned (`uid == 0`)
+/// and neither group- nor world-writable (`mode & 0o022 == 0`).
+#[cfg(unix)]
+fn all_components_root_immutable(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mut prefix = std::path::PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp);
+        let Ok(meta) = std::fs::symlink_metadata(&prefix) else {
+            return false;
+        };
+        if meta.uid() != 0 {
+            return false;
+        }
+        if !meta.file_type().is_symlink() && (meta.mode() & 0o022 != 0) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn all_components_root_immutable(_path: &Path) -> bool {
+    true
+}
+
+/// Resolve `prog` to `(canonical_path, allowlisted_arg0)` iff it satisfies
+/// Round 8 TM1:
+/// - `basename(configured)` MUST equal an allowlisted non-interpreting name.
+/// - Bare names resolve ONLY via fixed `/usr/bin` or `/bin`.
+/// - Configured paths MUST be absolute, NOT directly inside `/usr/lib` or
+///   `/lib`, and have every component root-owned and not group/world-writable.
+/// - Canonical target MUST be a root-owned non-writable regular file (every
+///   component root-owned & non-writable) and MUST NOT be `busybox` or `toybox`.
+/// - Callers exec `canonical_path` with `argv[0]` forced to `allowlisted_arg0`,
+///   so multicall binaries (e.g. Ubuntu rust-coreutils / GNU single-binary)
+///   dispatch strictly on the allowlisted applet name.
+pub fn resolve_allowlisted_token_binding_program(
+    prog: &str,
+) -> Option<(std::path::PathBuf, &'static str)> {
+    let configured_base = Path::new(prog).file_name()?.to_str()?;
+    let &allowlisted = TOKEN_BINDING_PROGRAM_ALLOWLIST
+        .iter()
+        .find(|&&a| a == configured_base)?;
     let candidates: Vec<std::path::PathBuf> = if prog.contains('/') {
-        vec![std::path::PathBuf::from(prog)]
+        let p = Path::new(prog);
+        if !p.is_absolute() || p.starts_with("/usr/lib") || p.starts_with("/lib") {
+            return None;
+        }
+        if !all_components_root_immutable(p) {
+            return None;
+        }
+        vec![p.to_path_buf()]
     } else {
         vec![
-            std::path::Path::new("/usr/bin").join(prog),
-            std::path::Path::new("/bin").join(prog),
+            std::path::Path::new("/usr/bin").join(allowlisted),
+            std::path::Path::new("/bin").join(allowlisted),
         ]
     };
     for cand in candidates {
+        if !all_components_root_immutable(&cand) {
+            continue;
+        }
         let Ok(canon) = std::fs::canonicalize(&cand) else {
             continue;
         };
-        let in_sys = canon.starts_with("/usr/bin")
-            || canon.starts_with("/bin")
-            || canon.starts_with("/usr/lib")
-            || canon.starts_with("/lib");
-        if !in_sys {
+        if !all_components_root_immutable(&canon) {
             continue;
         }
-        let Some(base) = canon.file_name().and_then(|n| n.to_str()) else {
+        let Some(canon_base) = canon.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !TOKEN_BINDING_PROGRAM_ALLOWLIST.contains(&base) {
+        let cb_l = canon_base.to_ascii_lowercase();
+        if cb_l == "busybox" || cb_l == "toybox" || cb_l.contains("busybox") || cb_l.contains("toybox") {
+            return None;
+        }
+        let Ok(meta) = std::fs::metadata(&canon) else {
+            continue;
+        };
+        if !meta.is_file() {
             continue;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let Ok(meta) = std::fs::metadata(&canon) else {
-                continue;
-            };
-            if !meta.is_file() || meta.uid() != 0 {
-                continue;
-            }
-        }
-        return true;
+        return Some((canon, allowlisted));
     }
-    false
+    None
+}
+
+/// Whether `prog` is on the TM1 token-binding allowlist.
+pub fn is_allowlisted_token_binding_program(prog: &str) -> bool {
+    resolve_allowlisted_token_binding_program(prog).is_some()
 }
 
 /// True if `path` (joined onto `cwd` when relative) or any of its existing

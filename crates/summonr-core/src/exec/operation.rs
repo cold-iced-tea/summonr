@@ -240,7 +240,24 @@ impl Run {
         } else {
             (false, false)
         };
-        // Pitch #6 + SL1: share one deadline budget across cloister admission
+        // TH2 + TH3: register all ritual-writable grant roots (including file
+        // roots from this ritual's grants) and the private 0700 ro-index dir
+        // under Summonr's state dir for every git call in this step.
+        let mut ritual_file_roots: Vec<std::path::PathBuf> = Vec::new();
+        for g in &grants {
+            if g.reagent == "file" {
+                for key in ["root", "under"] {
+                    if let Some(p) = g.on.get(key) {
+                        ritual_file_roots.push(std::path::PathBuf::from(p));
+                    }
+                }
+            }
+        }
+        let _git_run_ctx = crate::git_reagent::enter_git_run_context(
+            ritual_file_roots,
+            Some(self.core.paths.state.join("ro-index")),
+        );
+        // Pitch #6 + SL1/TL1: share one deadline budget across cloister admission
         // and petition digesting so a slow git never doubles the timeout, and
         // report an internal git timeout as a timeout failure rather than mana
         // exhaustion when the ritual set no `mana.time`.
@@ -467,6 +484,19 @@ impl Run {
     ) -> Result<Value, Fail> {
         let auth = self.authority(grants);
         let deadline = shared_deadline.or(auth.deadline);
+        // TL1: if the shared step budget has already expired during admission,
+        // fail closed immediately instead of starting another slow digest call.
+        if let Some(dl) = deadline {
+            if std::time::Instant::now() >= dl {
+                return Err(if has_mana_deadline {
+                    Fail::Exhausted(format!("{op} ran past the time limit"))
+                } else {
+                    Fail::Failed(format!(
+                        "{op} was not held: timed out recording the current state of its target"
+                    ))
+                });
+            }
+        }
         reagent::authorize(self.core.cfg.mail_root.as_deref(), op, args, &auth)?;
         self.check_live()?;
         self.charge_price(sid, op, args)?;

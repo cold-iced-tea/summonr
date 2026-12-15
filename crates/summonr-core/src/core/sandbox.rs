@@ -44,9 +44,9 @@ impl Drop for Sandbox {
     }
 }
 
-fn git(cfg: &Config, cwd: &Path, args: &[&str]) -> Result<String, RpcErr> {
+fn git(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<std::time::Instant>) -> Result<String, RpcErr> {
     let bin = cfg.git.as_deref().unwrap_or("git");
-    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    let deadline = Some(deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(30)));
     let mut full: Vec<&str> = vec![
         "--no-pager",
         "-c",
@@ -218,8 +218,19 @@ impl Sandbox {
 
     /// Clone `repos` (from `cfg`) and copy `roots` into a new temporary
     /// directory. The real repositories and roots are only read.
+    #[cfg(test)]
     pub fn build(cfg: &Config, repos: &[String], roots: &[String]) -> Result<Sandbox, RpcErr> {
-        Self::build_in(cfg, repos, roots, &std::env::temp_dir())
+        Self::build_with_deadline(cfg, repos, roots, None)
+    }
+
+    /// Like [`Sandbox::build`], propagating the drill's run deadline (TL4).
+    pub fn build_with_deadline(
+        cfg: &Config,
+        repos: &[String],
+        roots: &[String],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Sandbox, RpcErr> {
+        Self::build_in(cfg, repos, roots, &std::env::temp_dir(), deadline)
     }
 
     fn build_in(
@@ -227,6 +238,7 @@ impl Sandbox {
         repos: &[String],
         roots: &[String],
         temp: &Path,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Sandbox, RpcErr> {
         let temp = temp.canonicalize().map_err(fs_error)?;
         if temp.to_str().is_none() {
@@ -305,10 +317,11 @@ impl Sandbox {
                     real_s,
                     bare_s,
                 ],
+                deadline,
             )?;
             // Strip the upstream remote pointing back at the real non-bare host
             // repo so the sandbox's bare mirror is self-contained.
-            let _ = git(cfg, &bare, &["remote", "remove", "origin"]);
+            let _ = git(cfg, &bare, &["remote", "remove", "origin"], deadline);
             let main = temp_parent.join(leaf);
             let main_s = path_utf8(&main)?;
             git(
@@ -318,12 +331,13 @@ impl Sandbox {
                     "clone", "--quiet", "--origin", &r.remote, "--branch", &r.trunk, "--", bare_s,
                     main_s,
                 ],
+                deadline,
             )?;
             check_copied_tree(&main)?;
             for key in ["user.name", "user.email"] {
-                if let Ok(v) = git(cfg, &real, &["config", "--get", key]) {
+                if let Ok(v) = git(cfg, &real, &["config", "--get", key], deadline) {
                     if !v.is_empty() {
-                        git(cfg, &main, &["config", key, &v])?;
+                        git(cfg, &main, &["config", key, &v], deadline)?;
                     }
                 }
             }
@@ -538,11 +552,12 @@ mod tests {
             &[],
             &[source.dir.to_str().unwrap().into()],
             &fixture.dir,
+            None,
         );
         assert!(result.err().unwrap().message.contains("symlink"));
         assert_eq!(fs::read_dir(&fixture.dir).unwrap().count(), 0);
 
-        let clean = Sandbox::build_in(&Config::default(), &[], &[], &fixture.dir).unwrap();
+        let clean = Sandbox::build_in(&Config::default(), &[], &[], &fixture.dir, None).unwrap();
         let dir = clean.dir.clone();
         let readonly = dir.join("readonly");
         fs::create_dir(&readonly).unwrap();
@@ -563,7 +578,7 @@ mod tests {
         let fixture = test_dir();
         let tmp = fixture.dir.join(OsStr::from_bytes(b"temp-\xff"));
         fs::create_dir(&tmp).unwrap();
-        let error = Sandbox::build_in(&Config::default(), &[], &[], &tmp)
+        let error = Sandbox::build_in(&Config::default(), &[], &[], &tmp, None)
             .err()
             .expect("sandbox paths must fit in string-valued configuration");
         assert!(error.message.contains("UTF-8"));
@@ -572,7 +587,7 @@ mod tests {
 
     fn commit_fixture(repo: &Path) {
         let cfg = Config::default();
-        git(&cfg, repo, &["add", "."]).unwrap();
+        git(&cfg, repo, &["add", "."], None).unwrap();
         git(
             &cfg,
             repo,
@@ -588,6 +603,7 @@ mod tests {
                 "-m",
                 "Fixture",
             ],
+            None,
         )
         .unwrap();
     }
@@ -597,13 +613,13 @@ mod tests {
         let fixture = test_dir();
         let outer = fixture.dir.join("outer");
         fs::create_dir_all(outer.join("files/child")).unwrap();
-        git(&Config::default(), &outer, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &outer, &["init", "--quiet", "--initial-branch=master"], None).unwrap();
         fs::write(outer.join("files/child/data"), "outer").unwrap();
         commit_fixture(&outer);
 
         let inner = outer.join("inner");
         fs::create_dir(&inner).unwrap();
-        git(&Config::default(), &inner, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &inner, &["init", "--quiet", "--initial-branch=master"], None).unwrap();
         fs::write(inner.join("data"), "inner").unwrap();
         commit_fixture(&inner);
 
@@ -650,7 +666,7 @@ mod tests {
         let real_wt = fixture.dir.join("real-worktrees");
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&real_wt).unwrap();
-        git(&Config::default(), &repo, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &repo, &["init", "--quiet", "--initial-branch=master"], None).unwrap();
         fs::write(repo.join("README.md"), "hello\n").unwrap();
         commit_fixture(&repo);
 
@@ -730,7 +746,7 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&wt_root).unwrap();
         fs::write(wt_root.join("existing.txt"), "kept").unwrap();
-        git(&Config::default(), &repo, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &repo, &["init", "--quiet", "--initial-branch=master"], None).unwrap();
         fs::write(repo.join("README.md"), "hello\n").unwrap();
         commit_fixture(&repo);
 

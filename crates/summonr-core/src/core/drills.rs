@@ -245,7 +245,13 @@ impl Core {
             Some(only) => only.to_vec(),
             None => self.cfg.repos.keys().cloned().collect(),
         };
-        let sb = Sandbox::build(&self.cfg, &repos, &roots)?;
+        let drill_deadline = def
+            .mana
+            .time
+            .as_deref()
+            .and_then(|s| crate::util::parse_duration(s).ok())
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+        let sb = Sandbox::build_with_deadline(&self.cfg, &repos, &roots, drill_deadline)?;
         let paths = crate::util::Paths {
             runtime: sb.dir.join("core/run"),
             state: sb.dir.join("core/state"),

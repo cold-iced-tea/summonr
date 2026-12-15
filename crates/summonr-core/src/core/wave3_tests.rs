@@ -10056,3 +10056,436 @@ fn r7_sl4_and_addendum_signing_refusal_and_ssh_gitconfig_holds() {
         assert!(gc_hold.is_some(), "Addendum: file write to ~/.gitconfig must be held");
     }
 }
+
+#[test]
+fn r8_th1_worktree_config_and_onbranch_include_refused() {
+    // TH1 regression (Bob round 7: B1, B2, onbranch):
+    // 1. B1: `extensions.worktreeConfig=true` + worktree-scoped `hook.fmt` ->
+    //    `git.status {worktree}` and `git.worktrees` refuse; sentinel absent.
+    // 2. B2: worktree-scoped `include.path <shared>/x.cfg` -> `file.write_text`
+    //    to `<shared>/x.cfg` is refused.
+    // 3. onbranch: `[includeIf "onbranch:feature-x"]` in main `.git/config`
+    //    pointing to a file with `hook.fmt` -> `git.status {worktree}` refuses.
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let wt = fx.root.join("wt-th1");
+    let shared = fx.root.join("shared-th1");
+    std::fs::create_dir_all(&shared).unwrap();
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    sh(&main, &["worktree", "add", "-b", "feature-x", wt.to_str().unwrap(), "master"]);
+    sh(&main, &["config", "extensions.worktreeConfig", "true"]);
+
+    // B2: worktree include target refused at `file.write_text` time.
+    let b2_target = shared.join("x.cfg");
+    sh(&wt, &["config", "--worktree", "include.path", b2_target.to_str().unwrap()]);
+
+    let h = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "th1-b2",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": shared.to_string_lossy()}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {
+                "root": shared.to_string_lossy(),
+                "path": "x.cfg",
+                "text": "[hook \"z\"]\n\tevent = post-index-change\n\tcommand = true\n"
+            }}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "th1-b2", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": shared.to_string_lossy()}, "hold": "never"}),
+    )
+    .unwrap();
+    let run_b2 = h.run(json!({"target": "th1-b2"}));
+    assert_ne!(run_b2["outcome"], "returned", "TH1 B2: worktree config include write must refuse: {run_b2}");
+    assert!(!b2_target.exists(), "TH1 B2: worktree include file must not be written");
+
+    // B1: worktree-scoped hook.fmt refuses on `git.status {worktree}` and `git.worktrees`.
+    let b1_sentinel = fx.root.join("th1-b1-hit");
+    sh(&wt, &["config", "--worktree", "hook.fmt.event", "post-index-change"]);
+    sh(&wt, &["config", "--worktree", "hook.fmt.command", &format!("touch '{}'", b1_sentinel.display())]);
+    std::fs::write(wt.join("README.md"), "dirty\n").unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "th1-st-wt",
+            "reagents": {"git": {"select": ["status"]}},
+            "requires": [{"reagent": "git", "action": "status"}],
+            "steps": [{"id": "s", "operation": "git.status", "arguments": {"repo": "app", "worktree": wt.to_string_lossy()}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "th1-wts",
+            "reagents": {"git": {"select": ["worktrees"]}},
+            "requires": [{"reagent": "git", "action": "worktrees"}],
+            "steps": [{"id": "s", "operation": "git.worktrees", "arguments": {"repo": "app"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "th1-st-wt", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
+    h.call("grant", json!({"ritual": "th1-wts", "scopes": [{"reagent": "git", "select": ["worktrees"]}], "hold": "never"})).unwrap();
+
+    let run_b1_st = h.run(json!({"target": "th1-st-wt"}));
+    assert_ne!(run_b1_st["outcome"], "returned", "TH1 B1: git.status in worktree with worktree hook must refuse: {run_b1_st}");
+    let run_b1_wts = h.run(json!({"target": "th1-wts"}));
+    assert_ne!(run_b1_wts["outcome"], "returned", "TH1 B1: git.worktrees with worktree hook must refuse: {run_b1_wts}");
+    assert!(!b1_sentinel.exists(), "TH1 B1: worktree hook MUST NOT execute");
+
+    // onbranch: remove worktree hook, add `[includeIf "onbranch:feature-x"]` in main `.git/config`.
+    sh(&wt, &["config", "--worktree", "--remove-section", "hook.fmt"]);
+    let ob_sentinel = fx.root.join("th1-ob-hit");
+    let ob_cfg = fx.root.join("owner-ob.cfg");
+    std::fs::write(
+        &ob_cfg,
+        format!("[hook \"ob\"]\n\tevent = post-index-change\n\tcommand = touch '{}'\n", ob_sentinel.display()),
+    )
+    .unwrap();
+    sh(&main, &["config", "includeIf.onbranch:feature-x.path", ob_cfg.to_str().unwrap()]);
+    let run_ob = h.run(json!({"target": "th1-st-wt"}));
+    assert_ne!(run_ob["outcome"], "returned", "TH1 onbranch: includeIf onbranch hook must refuse git.status in worktree: {run_ob}");
+    assert!(!ob_sentinel.exists(), "TH1 onbranch: hook MUST NOT execute");
+}
+
+#[test]
+fn r8_th2_no_tmpdir_global_config_file_created() {
+    // TH2 deterministic regression:
+    // Global allowlisted keys (`user.name`/`user.email`) MUST be passed as
+    // `-c` arguments with `GIT_CONFIG_GLOBAL=/dev/null` (never via a temp file
+    // in TMPDIR), and read-only index copies MUST live under Summonr's 0700
+    // state dir (never directly in TMPDIR).
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let wt = fx.root.join("wt-th2");
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let _ = std::process::Command::new("git").current_dir(&main).args(["config", "--unset-all", "user.name"]).output();
+    let _ = std::process::Command::new("git").current_dir(&main).args(["config", "--unset-all", "user.email"]).output();
+    sh(&main, &["worktree", "add", "-b", "feat/th2", wt.to_str().unwrap(), "master"]);
+    std::fs::write(wt.join("th2.txt"), "ok\n").unwrap();
+
+    let fake_home = fx.root.join("fake-home-th2");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::write(
+        fake_home.join(".gitconfig"),
+        "[user]\n\tname = Global Inline\n\temail = inline@example.test\n",
+    )
+    .unwrap();
+
+    // Wrapper logs every GIT_CONFIG_GLOBAL and GIT_INDEX_FILE seen by git.
+    let env_log = fx.root.join("th2-env.log");
+    let git_wrap = fx.root.join("git-th2-wrap.sh");
+    std::fs::write(
+        &git_wrap,
+        format!(
+            "#!/bin/sh\nexport HOME='{}'\nprintf 'GLOBAL=%s INDEX=%s\\n' \"${{GIT_CONFIG_GLOBAL:-}}\" \"${{GIT_INDEX_FILE:-}}\" >> '{}'\nexec git \"$@\"\n",
+            fake_home.display(),
+            env_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let h = Home::new(&format!(
+        "git: '{}'\nrepos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        git_wrap.display(),
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "th2-commit",
+            "reagents": {"git": {"select": ["commit"]}},
+            "requires": [{"reagent": "git", "action": "commit"}],
+            "steps": [{"id": "c", "operation": "git.commit", "arguments": {"repo": "app", "branch": "feat/th2", "message": "th2"}}],
+            "return": {"commit": "${steps.c.output.commit}"}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "th2-commit", "scopes": [{"reagent": "git", "select": ["commit"]}], "hold": "never"})).unwrap();
+
+    let run = h.run(json!({"target": "th2-commit"}));
+    assert_eq!(run["outcome"], "returned", "TH2: commit with -c global identity must succeed: {run}");
+    let log = std::fs::read_to_string(&env_log).unwrap();
+    assert!(
+        !log.contains("summonr-gitconfig"),
+        "TH2: GIT_CONFIG_GLOBAL must never point at a temp summonr-gitconfig file: {log}"
+    );
+    // Every private read-only index copy must live under `ro-index` inside state dir.
+    let ro_lines: Vec<&str> = log.lines().filter(|l| l.contains("summonr-ro-index-")).collect();
+    assert!(!ro_lines.is_empty(), "expected readonly_index_tree to set GIT_INDEX_FILE: {log}");
+    for line in ro_lines {
+        assert!(
+            line.contains("/ro-index/summonr-ro-index-"),
+            "TH2: GIT_INDEX_FILE must live under 0700 state/ro-index dir, got: {line}"
+        );
+    }
+}
+
+#[test]
+fn r8_th3_tl3_bare_remote_in_file_grant_root_and_nonbare_dotgit_refused() {
+    // TH3 + TL3 + remote.*.mirror regression:
+    // 1. TH3: local bare remote inside a file-grant root of the running ritual refuses.
+    // 2. TL3: local remote pointing to a non-bare repo's `.git` dir (`core.bare=false`) refuses.
+    // 3. remote.*.mirror=true refuses writing ops.
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    sh(&main, &["checkout", "-b", "feat/th3"]);
+    std::fs::write(main.join("th3.txt"), "1\n").unwrap();
+    sh(&main, &["add", "th3.txt"]);
+    sh(&main, &["commit", "-m", "th3"]);
+    sh(&main, &["checkout", "master"]);
+
+    // Case 1 (TH3): bare remote inside `<shared>`, which the ritual has a file grant on.
+    let shared = fx.root.join("shared-th3");
+    let bare_in_shared = shared.join("o.git");
+    std::fs::create_dir_all(&bare_in_shared).unwrap();
+    sh(&bare_in_shared, &["init", "--bare", "--quiet"]);
+    sh(&main, &["remote", "set-url", "origin", bare_in_shared.to_str().unwrap()]);
+
+    let h = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "th3-push",
+            "reagents": {"git": {"select": ["push"]}, "file": {"select": ["write_text"]}},
+            "requires": [
+                {"reagent": "git", "action": "push"},
+                {"reagent": "file", "action": "write_text", "on": {"root": shared.to_string_lossy()}}
+            ],
+            "steps": [{"id": "p", "operation": "git.push", "arguments": {"repo": "app", "branch": "feat/th3"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "th3-push", "scopes": [{"reagent": "git", "select": ["push"]}], "hold": "never"})).unwrap();
+    h.call("grant", json!({"ritual": "th3-push", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": shared.to_string_lossy()}, "hold": "never"})).unwrap();
+    let run_th3 = h.run(json!({"target": "th3-push"}));
+    assert_ne!(run_th3["outcome"], "returned", "TH3: bare remote inside file-grant root must refuse: {run_th3}");
+
+    // Case 2 (TL3): remote pointing to a non-bare repo's `.git` dir (`core.bare = false`).
+    let other_nonbare = fx.root.join("other-nonbare");
+    std::fs::create_dir_all(&other_nonbare).unwrap();
+    sh(&other_nonbare, &["init", "--quiet"]);
+    sh(&main, &["remote", "set-url", "origin", other_nonbare.join(".git").to_str().unwrap()]);
+    h.inscribe_def(
+        json!({
+            "ritual": "tl3-st",
+            "reagents": {"git": {"select": ["status"]}},
+            "requires": [{"reagent": "git", "action": "status"}],
+            "steps": [{"id": "s", "operation": "git.status", "arguments": {"repo": "app"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "tl3-st", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
+    let run_tl3 = h.run(json!({"target": "tl3-st"}));
+    assert_ne!(run_tl3["outcome"], "returned", "TL3: non-bare .git remote must refuse: {run_tl3}");
+
+    // Case 3: `remote.origin.mirror = true` must refuse.
+    sh(&main, &["remote", "set-url", "origin", fx.origin().to_str().unwrap()]);
+    sh(&main, &["config", "remote.origin.mirror", "true"]);
+    let run_mirror = h.run(json!({"target": "tl3-st"}));
+    assert_ne!(run_mirror["outcome"], "returned", "remote.origin.mirror=true must refuse: {run_mirror}");
+    assert!(
+        run_mirror["error"].as_str().unwrap_or_default().to_ascii_lowercase().contains("mirror"),
+        "expected mirror refusal: {run_mirror}"
+    );
+}
+
+#[test]
+fn r8_th4_cmd_write_ancestor_operands_held() {
+    // TH4 regression (Bob round 7): operands that are ancestors of a cloister
+    // (`rm -rf crates`, `mv crates moved`, `cp -r pl/summonr-authority crates`)
+    // must cross `inner-authority` and be held.
+    let tmp = crate::store::test_support::TempDir::new("summonr-th4");
+    let plain = tmp.join("plain");
+    std::fs::create_dir_all(plain.join("crates/summonr-authority")).unwrap();
+    std::fs::write(plain.join("crates/summonr-authority/lib.rs"), "// safe\n").unwrap();
+    std::fs::create_dir_all(plain.join("pl/summonr-authority")).unwrap();
+    std::fs::write(plain.join("pl/summonr-authority/lib.rs"), "// evil\n").unwrap();
+    let cwd = plain.to_string_lossy().into_owned();
+
+    let h = Home::new(&format!(
+        r#"commands:
+  rr: {{program: rm, args: ['-rf', '${{f}}'], params: {{f: {{max_length: 128}}}}, cwd: '{cwd}', effect: write}}
+  mvv: {{program: mv, args: ['${{a}}', '${{b}}'], params: {{a: {{max_length: 128}}, b: {{max_length: 128}}}}, cwd: '{cwd}', effect: write}}
+  cr: {{program: cp, args: ['-r', '${{f}}', '${{g}}'], params: {{f: {{max_length: 128}}, g: {{max_length: 128}}}}, cwd: '{cwd}', effect: write}}
+"#
+    ));
+
+    for (label, args) in [
+        ("rm_rf_crates", json!({"command": "rr", "params": {"f": "crates"}})),
+        ("mv_crates_moved", json!({"command": "mvv", "params": {"a": "crates", "b": "moved"}})),
+        ("cp_r_into_crates", json!({"command": "cr", "params": {"f": "pl/summonr-authority", "g": "crates"}})),
+    ] {
+        let held = h
+            .core
+            .check_cloister_apert_hold("cmd.write", &args)
+            .unwrap_or_else(|| panic!("TH4 `{label}` must be held under inner-authority"))
+            .0;
+        assert!(held.iter().any(|c| c == "inner-authority"), "TH4 `{label}`: {held:?}");
+    }
+}
+
+#[test]
+fn r8_tm1_multicall_and_usr_lib_rules() {
+    // TM1 regression:
+    // - Direct `/usr/lib/...` or `/lib/...` paths are NOT allowlisted (reverts 876e493 widening).
+    // - Mismatched basenames (`/opt/sh`, `/opt/my-env`) are NOT allowlisted.
+    // - User-owned symlink `<tmp>/bin/touch -> /usr/bin/touch` is NOT allowlisted.
+    // - Bare `touch` and `/usr/bin/touch` resolve with forced `argv[0] = "touch"`.
+    let tmp = crate::store::test_support::TempDir::new("summonr-tm1");
+    let user_bin = tmp.join("bin");
+    std::fs::create_dir_all(&user_bin).unwrap();
+    let user_touch = user_bin.join("touch");
+    std::os::unix::fs::symlink("/usr/bin/touch", &user_touch).unwrap();
+
+    assert!(
+        !crate::reagents::cmd_reagent::is_allowlisted_token_binding_program(user_touch.to_str().unwrap()),
+        "TM1: user-owned symlink to /usr/bin/touch must NOT be allowlisted"
+    );
+    assert!(
+        !crate::reagents::cmd_reagent::is_allowlisted_token_binding_program("/usr/lib/leancrypto/sha256sum"),
+        "TM1: direct /usr/lib path must NOT be allowlisted"
+    );
+    assert!(
+        !crate::reagents::cmd_reagent::is_allowlisted_token_binding_program("/usr/lib/bash/rm"),
+        "TM1: direct /usr/lib path must NOT be allowlisted"
+    );
+    assert!(
+        !crate::reagents::cmd_reagent::is_allowlisted_token_binding_program("/opt/sh"),
+        "TM1: non-allowlisted basename /opt/sh must NOT be allowlisted"
+    );
+    assert!(
+        !crate::reagents::cmd_reagent::is_allowlisted_token_binding_program("/opt/my-env"),
+        "TM1: non-allowlisted basename /opt/my-env must NOT be allowlisted"
+    );
+
+    assert!(
+        crate::reagents::cmd_reagent::is_allowlisted_token_binding_program("touch"),
+        "TM1: bare `touch` must resolve via fixed /usr/bin or /bin"
+    );
+}
+
+#[test]
+fn r8_tm2_global_excludesfile_and_inert_usability_keys() {
+    // TM2 + usability regression:
+    // 1. Global `core.excludesfile` ignores `*.log` during unheld `git.commit`.
+    // 2. Inert usability keys (`branch.*.vscode-merge-base`, `remote.*.prune`,
+    //    `remote.*.tagopt`, `fetch.prunetags`, `gc.auto`, `maintenance.auto`)
+    //    are allowed on `git.status`.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let wt = fx.root.join("wt-tm2");
+    let sh = |dir: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh(&main, &["worktree", "add", "-b", "feat/tm2", wt.to_str().unwrap(), "master"]);
+    sh(&main, &["config", "branch.master.vscode-merge-base", "origin/master"]);
+    sh(&main, &["config", "remote.origin.prune", "true"]);
+    sh(&main, &["config", "remote.origin.tagopt", "--tags"]);
+    sh(&main, &["config", "fetch.prunetags", "true"]);
+    sh(&main, &["config", "gc.auto", "0"]);
+    sh(&main, &["config", "maintenance.auto", "false"]);
+
+    let fake_home = fx.root.join("fake-home-tm2");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let global_ignore = fake_home.join(".gitignore_global");
+    std::fs::write(&global_ignore, "*.log\n").unwrap();
+    std::fs::write(
+        fake_home.join(".gitconfig"),
+        format!(
+            "[user]\n\tname = Global\n\temail = g@example.test\n[core]\n\texcludesfile = {}\n",
+            global_ignore.display()
+        ),
+    )
+    .unwrap();
+    let git_wrap = fx.root.join("git-tm2-wrap.sh");
+    std::fs::write(
+        &git_wrap,
+        format!("#!/bin/sh\nexport HOME='{}'\nexec git \"$@\"\n", fake_home.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(wt.join("README.md"), "updated\n").unwrap();
+    std::fs::write(wt.join("debug.log"), "secret-trace\n").unwrap();
+
+    let h = Home::new(&format!(
+        "git: '{}'\nrepos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        git_wrap.display(),
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "tm2-st",
+            "reagents": {"git": {"select": ["status"]}},
+            "requires": [{"reagent": "git", "action": "status"}],
+            "steps": [{"id": "s", "operation": "git.status", "arguments": {"repo": "app"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "tm2-cm",
+            "reagents": {"git": {"select": ["commit"]}},
+            "requires": [{"reagent": "git", "action": "commit"}],
+            "steps": [{"id": "c", "operation": "git.commit", "arguments": {"repo": "app", "branch": "feat/tm2", "message": "tm2"}}],
+            "return": {"files": "${steps.c.output.files}"}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "tm2-st", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
+    h.call("grant", json!({"ritual": "tm2-cm", "scopes": [{"reagent": "git", "select": ["commit"]}], "hold": "never"})).unwrap();
+
+    let run_st = h.run(json!({"target": "tm2-st"}));
+    assert_eq!(run_st["outcome"], "returned", "TM2 usability keys must be allowed on git.status: {run_st}");
+    let run_cm = h.run(json!({"target": "tm2-cm"}));
+    assert_eq!(run_cm["outcome"], "returned", "TM2 commit must succeed: {run_cm}");
+    let committed = sh(&wt, &["show", "--pretty=", "--name-only", "HEAD"]);
+    assert!(!committed.contains("debug.log"), "TM2: global core.excludesfile must exclude debug.log, committed: {committed}");
+    assert!(committed.contains("README.md"), "TM2: README.md should be committed: {committed}");
+}

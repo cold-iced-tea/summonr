@@ -858,28 +858,57 @@ pub fn path_matches_cloister(normalized_path: &str, pattern: &str) -> bool {
         if glob_match_ci(&pat_norm, &path_l) || glob_match_ci(&dir_pat, &path_l) {
             return true;
         }
+        // TH4: ancestor directory of a glob cloister pattern (e.g. `crates` for `crates/summonr-core/*.rs`).
+        let lit_prefix = pat_norm
+            .split('*')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        if !lit_prefix.is_empty()
+            && (lit_prefix == path_l || lit_prefix.starts_with(&format!("{path_l}/")))
+        {
+            return true;
+        }
         // Also match segment-aligned suffixes for absolute repo paths
         // (e.g. `/repo/crates/summonr-core/src/store.rs` against `crates/summonr-core/src/*.rs`).
         for (idx, b) in path_l.bytes().enumerate() {
             if b == b'/' && idx + 1 < path_l.len() {
                 let suffix = &path_l[idx + 1..];
-                if glob_match_ci(&pat_norm, suffix) || glob_match_ci(&dir_pat, suffix) {
+                if glob_match_ci(&pat_norm, suffix)
+                    || glob_match_ci(&dir_pat, suffix)
+                    || (!lit_prefix.is_empty()
+                        && (lit_prefix == suffix || lit_prefix.starts_with(&format!("{suffix}/"))))
+                {
                     return true;
                 }
             }
         }
         return false;
     }
-    if path_l == pat_norm || path_l.starts_with(&format!("{pat_norm}/")) {
+    // TH4: bidirectional prefix match — token inside cloister OR cloister inside token.
+    if path_l == pat_norm
+        || path_l.starts_with(&format!("{pat_norm}/"))
+        || pat_norm.starts_with(&format!("{path_l}/"))
+    {
         return true;
     }
     // Also match when an absolute repo path ends with or contains `/<pat_norm>`
-    // on a path segment boundary (e.g. `/tmp/repo/crates/summonr-core/src/store.rs`).
+    // on a path segment boundary (e.g. `/tmp/repo/crates/summonr-core/src/store.rs`),
+    // OR when a segment-aligned suffix of `path_l` is a directory ancestor of `pat_norm`
+    // (e.g. `/tmp/plain/crates` for `crates/summonr-authority`).
     let needle = format!("/{pat_norm}");
     if let Some(pos) = path_l.find(&needle) {
         let after = pos + needle.len();
         if after == path_l.len() || path_l.as_bytes().get(after) == Some(&b'/') {
             return true;
+        }
+    }
+    for (idx, b) in path_l.bytes().enumerate() {
+        if b == b'/' && idx + 1 < path_l.len() {
+            let suffix = &path_l[idx + 1..];
+            if pat_norm.starts_with(&format!("{suffix}/")) {
+                return true;
+            }
         }
     }
     false

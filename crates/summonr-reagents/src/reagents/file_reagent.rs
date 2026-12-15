@@ -273,6 +273,20 @@ fn refuse_git_admin_write(
                             )));
                         }
                     }
+                    // TH1: also scan `<admin>/worktrees/*/config.worktree` for worktree-scoped includes.
+                    if let Ok(wt_entries) = std::fs::read_dir(admin.join("worktrees")) {
+                        for entry in wt_entries.flatten() {
+                            let wt_cfg = entry.path().join("config.worktree");
+                            for inc in config_includes_via_git(Some(cfg), &wt_cfg, bounded)? {
+                                if matches_file(&inc) {
+                                    return Err(Fail::Denied(format!(
+                                        "refusing file write to git worktree config include `{}`",
+                                        inc.display()
+                                    )));
+                                }
+                            }
+                        }
+                    }
                     // Also check git's own live origin files when the repo
                     // config uses `includeIf` (handles conditional includes).
                     let cfg_text = std::fs::read_to_string(admin.join("config")).unwrap_or_default();
@@ -307,6 +321,19 @@ fn refuse_git_admin_write(
                             "refusing file write to git config include `{}`",
                             inc.display()
                         )));
+                    }
+                }
+                if let Ok(wt_entries) = std::fs::read_dir(common.join("worktrees")) {
+                    for entry in wt_entries.flatten() {
+                        let wt_cfg = entry.path().join("config.worktree");
+                        for inc in config_includes_via_git(Some(cfg), &wt_cfg, bounded)? {
+                            if matches_file(&inc) {
+                                return Err(Fail::Denied(format!(
+                                    "refusing file write to git worktree config include `{}`",
+                                    inc.display()
+                                )));
+                            }
+                        }
                     }
                 }
             }
