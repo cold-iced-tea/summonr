@@ -669,7 +669,8 @@ const SPOOF_MARKERS: &[&str] = &[
 ];
 
 /// Standard library / compiler-built-in Rust macros (subject to workspace-first
-/// shadow check and S6/S7 argument scanning).
+/// shadow check and S6/S7 argument scanning). Excludes `include*!` (S8 routes)
+/// and inline-assembly macros (`asm!`, `global_asm!`, `naked_asm!`).
 const STD_RUST_MACROS: &[&str] = &[
     "assert",
     "assert_eq",
@@ -689,14 +690,19 @@ const STD_RUST_MACROS: &[&str] = &[
     "file",
     "format",
     "format_args",
+    "is_aarch64_feature_detected",
+    "is_x86_feature_detected",
     "line",
     "matches",
     "module_path",
+    "offset_of",
     "option_env",
     "panic",
+    "pin",
     "print",
     "println",
     "stringify",
+    "thread_local",
     "todo",
     "unimplemented",
     "unreachable",
@@ -705,13 +711,58 @@ const STD_RUST_MACROS: &[&str] = &[
     "writeln",
 ];
 
-/// R6: pinned external declarative macros whose bodies were audited at their
-/// locked checksum and expand to no `include*!` and no proc macro.
-const EXTERNAL_MACROS_NOREAD: &[(&str, &str, &str)] = &[(
-    "serde_json",
-    "json",
-    "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6",
-)];
+/// R6/R23: pinned external declarative macros loaded from the vendored corpus's
+/// `external-macros-noread.tsv` (never hardcoded).
+const EXTERNAL_MACROS_NOREAD_TSV: &str =
+    include_str!("../../../tests/fixtures/external-macros-noread.tsv");
+
+fn external_macros_noread() -> &'static [(String, String, String)] {
+    static CACHE: std::sync::OnceLock<Vec<(String, String, String)>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = Vec::new();
+        for line in EXTERNAL_MACROS_NOREAD_TSV.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with("crate\t") {
+                continue;
+            }
+            let mut parts = t.split('\t');
+            if let (Some(c), Some(m), Some(chk)) = (parts.next(), parts.next(), parts.next()) {
+                let c = norm_crate(c.trim());
+                let m = m.trim().to_string();
+                let chk = chk.trim().to_ascii_lowercase();
+                if !c.is_empty() && !m.is_empty() && chk.len() == 64 {
+                    out.push((c, m, chk));
+                }
+            }
+        }
+        out
+    })
+}
+
+fn is_pinned_noread_macro(ext_crate: Option<&str>, macro_name: &str, ws: &S7Workspace) -> bool {
+    if ws.has_source_replacement {
+        return false;
+    }
+    for (ec, em, echk) in external_macros_noread() {
+        if em != macro_name {
+            continue;
+        }
+        if let Some(c) = ext_crate {
+            if norm_crate(c) != *ec {
+                continue;
+            }
+        }
+        if ws.workspace_crates.contains(ec) {
+            continue;
+        }
+        if let Some(csums) = ws.pinned_lock_crates.get(ec) {
+            if !csums.is_empty() && csums.iter().all(|c| c == echk) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// R5: quality rules that may clear in proven test-only code.
 /// `unsafe_block`, `unsafe_fn`, every security/sink/removed-guard/unicode/spoof
@@ -1476,8 +1527,16 @@ pub fn scan(patch: &str, opts: &Options, context: Option<ContextFn<'_>>) -> Repo
 
 /// [`scan_with`], with any panic turned into an `unknown` verdict.
 pub fn scan_guarded(patch: &str, opts: &Options, env: Env<'_>) -> Report {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_with(patch, opts, env)))
-        .unwrap_or_else(|_| unknown_report("internal_error"))
+    scan_bytes_guarded(patch.as_bytes(), opts, env)
+}
+
+/// R20: scan a raw-byte unified diff under `catch_unwind`, preserving the full
+/// file inventory even when a file contains non-UTF-8 bytes or an over-long line.
+pub fn scan_bytes_guarded(patch: &[u8], opts: &Options, env: Env<'_>) -> Report {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scan_bytes_with(patch, opts, env)
+    }))
+    .unwrap_or_else(|_| unknown_report("internal_error"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,6 +1699,8 @@ struct FileState {
     hunks: Vec<ParsedHunk>,
     added: usize,
     modes: Modes,
+    has_non_utf8: bool,
+    has_line_too_long: bool,
 }
 
 struct ParsedSection {
@@ -1654,6 +1715,8 @@ struct ParsedSection {
     submodule: bool,
     binary: bool,
     malformed: bool,
+    has_non_utf8: bool,
+    has_line_too_long: bool,
     renamed_or_copied: bool,
     similarity: Option<u32>,
     index_old_oid: Option<String>,
@@ -1667,6 +1730,9 @@ struct DiffParser<'a> {
     tier0: BTreeSet<&'static str>,
     /// Per-section Rule A errors (checked after Tier 1 root/context reasons).
     section_errors: BTreeSet<&'static str>,
+    /// R20: per-file raw-byte encoding/length flags (reported in Tier 2 without aborting inventory).
+    has_not_utf8: bool,
+    has_line_too_long: bool,
     soft: BTreeSet<&'static str>,
     d6_build: bool,
     notes: BTreeSet<&'static str>,
@@ -2401,6 +2467,8 @@ impl DiffParser<'_> {
             submodule: f.submodule,
             binary: f.binary,
             malformed: f.malformed,
+            has_non_utf8: f.has_non_utf8,
+            has_line_too_long: f.has_line_too_long,
             renamed_or_copied: f.rename_from.is_some() || f.copy_from.is_some(),
             similarity: f.similarity,
             index_old_oid: f.index_old_oid,
@@ -4523,13 +4591,21 @@ struct S7Workspace {
     has_source_replacement: bool,
     /// True if build-graph expansion failed (unexpandable members glob, missing manifest, or unreadable `.rs`).
     build_graph_incomplete: bool,
+    /// True when the parent tree has a root `Cargo.toml` (R21 build-graph scoping applies).
+    has_cargo_toml: bool,
     /// Crates declared as path deps, `[patch]`/`[replace]` targets, or workspace members.
     workspace_crates: BTreeSet<String>,
+    /// Normalized workspace crate name -> crate directory ("" for root crate).
+    workspace_crate_dirs: HashMap<String, String>,
+    /// Enum names declared in build-graph `.rs` files (for R2 enum-variant glob resolution).
+    workspace_enums: BTreeSet<String>,
+    /// Module names declared in build-graph `.rs` files (so enum glob never mistakes a module).
+    workspace_mod_names: BTreeSet<String>,
     /// Crates pinned in governing `Cargo.lock` -> list of 64-hex checksums (or empty for git+40-hex).
     pinned_lock_crates: HashMap<String, Vec<String>>,
     /// All existing file paths and directory prefixes under the parent tree (for S7 path-arg route check).
     existing_paths: BTreeSet<String>,
-    /// All `.rs` files inside the governing build graph (R1).
+    /// All `.rs` files inside the governing build graph (R1/R21).
     build_graph_rs: BTreeSet<String>,
 }
 
@@ -4692,7 +4768,59 @@ fn extract_toml_dep_paths(toml_text: &str, base_dir: &str) -> Vec<(String, Optio
     out
 }
 
-/// Extract explicit target `path = "..."` entries from `[lib]`/`[[bin]]`/`[[test]]`/`[[bench]]`/`[[example]]`.
+/// Extract renamed Cargo dependencies (`alias = { ..., package = "real-pkg", ... }`)
+/// and `[dependencies.<alias>]` / `package = "real-pkg"` tables.
+fn extract_toml_dep_renames(toml_text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut sec = String::new();
+    for raw in toml_text.lines() {
+        let t = raw.split('#').next().unwrap_or("").trim();
+        if t.starts_with('[') {
+            sec = t.to_string();
+            continue;
+        }
+        let in_deps = sec.contains("dependencies");
+        if !in_deps {
+            continue;
+        }
+        // Table form: `[dependencies.gpui]` followed by `package = "gpui-pre"`
+        if let Some(rest) = sec
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.rsplit_once("dependencies."))
+            .map(|(_, alias)| alias.trim().trim_matches('"'))
+        {
+            if !rest.is_empty() && t.starts_with("package") && t.contains('=') {
+                if let Some(real) = toml_string_val(t) {
+                    out.push((norm_crate(rest), norm_crate(real)));
+                }
+            }
+            continue;
+        }
+        // Inline table form: `gpui = { package = "gpui-pre", version = "=0.3.12" }`
+        if t.contains("package") {
+            if let Some((k, rhs)) = t.split_once('=') {
+                let alias = norm_crate(k.trim().trim_matches('"'));
+                if let Some(pos) = rhs.find("package") {
+                    if let Some((_, after)) = rhs[pos..].split_once('=') {
+                        let v = after.trim();
+                        let real = v
+                            .strip_prefix('"')
+                            .and_then(|r| r.split('"').next())
+                            .or_else(|| v.strip_prefix('\'').and_then(|r| r.split('\'').next()));
+                        if let Some(real) = real {
+                            out.push((alias, norm_crate(real)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract explicit target `path = "..."` entries from `[lib]`/`[[bin]]`/`[[test]]`/`[[bench]]`/`[[example]]`
+/// plus `[package]` `build = "..."`.
 fn extract_toml_target_paths(toml_text: &str, base_dir: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut sec = String::new();
@@ -4702,10 +4830,11 @@ fn extract_toml_target_paths(toml_text: &str, base_dir: &str) -> Vec<(String, St
             sec = t.to_string();
             continue;
         }
-        if matches!(
+        if (matches!(
             sec.as_str(),
             "[lib]" | "[[bin]]" | "[[test]]" | "[[bench]]" | "[[example]]"
-        ) && t.starts_with("path")
+        ) && t.starts_with("path"))
+            || (sec == "[package]" && t.starts_with("build") && t.contains('='))
         {
             if let Some(p) = toml_string_val(t) {
                 if let Some(resolved) = normalize_rel_join(base_dir, p) {
@@ -4815,9 +4944,18 @@ fn collect_build_graph_crates(
     (crate_dirs, incomplete)
 }
 
-fn path_in_crate_dir(path: &str, crate_dir: &str, all_crate_dirs: &BTreeSet<String>) -> bool {
+/// R21: Cargo auto-discovered target roots for a crate directory:
+/// `build.rs`, `src/lib.rs`, `src/main.rs`, `src/bin/*.rs`, `src/bin/*/main.rs`,
+/// `examples/*.rs`, `examples/*/main.rs`, `tests/*.rs`, `tests/*/main.rs`,
+/// `benches/*.rs`, `benches/*/main.rs`.
+/// For synthetic trees without `Cargo.toml`, any `.rs` under those dirs is accepted.
+fn is_cargo_target_root(
+    path: &str,
+    crate_dir: &str,
+    all_crate_dirs: &BTreeSet<String>,
+    has_cargo_toml: bool,
+) -> bool {
     let rel = if crate_dir.is_empty() {
-        // Avoid claiming files that belong to a nested member crate.
         if all_crate_dirs
             .iter()
             .any(|d| !d.is_empty() && path.starts_with(&format!("{d}/")))
@@ -4830,11 +4968,30 @@ fn path_in_crate_dir(path: &str, crate_dir: &str, all_crate_dirs: &BTreeSet<Stri
     } else {
         return false;
     };
-    rel == "build.rs"
-        || rel.starts_with("src/")
-        || rel.starts_with("tests/")
-        || rel.starts_with("benches/")
-        || rel.starts_with("examples/")
+    if !has_cargo_toml {
+        return rel == "build.rs"
+            || rel.starts_with("src/")
+            || rel.starts_with("tests/")
+            || rel.starts_with("benches/")
+            || rel.starts_with("examples/")
+            || !rel.contains('/');
+    }
+    if matches!(rel, "build.rs" | "src/lib.rs" | "src/main.rs") {
+        return true;
+    }
+    let is_dir_target = |rest: &str| -> bool {
+        // `<name>.rs` or `<name>/main.rs`
+        !rest.contains('/')
+            || rest
+                .strip_suffix("/main.rs")
+                .is_some_and(|dir| !dir.contains('/'))
+    };
+    for prefix in ["src/bin/", "examples/", "tests/", "benches/"] {
+        if let Some(rest) = rel.strip_prefix(prefix) {
+            return is_dir_target(rest);
+        }
+    }
+    false
 }
 
 fn build_s7_workspace(
@@ -4847,7 +5004,11 @@ fn build_s7_workspace(
         workspace_macros: HashMap::new(),
         has_source_replacement: false,
         build_graph_incomplete: false,
+        has_cargo_toml: false,
         workspace_crates: BTreeSet::new(),
+        workspace_crate_dirs: HashMap::new(),
+        workspace_enums: BTreeSet::new(),
+        workspace_mod_names: BTreeSet::new(),
         pinned_lock_crates: HashMap::new(),
         existing_paths: BTreeSet::new(),
         build_graph_rs: BTreeSet::new(),
@@ -4856,6 +5017,7 @@ fn build_s7_workspace(
         ws.build_graph_incomplete = true;
         return ws;
     };
+    ws.has_cargo_toml = tree_files.iter().any(|p| p == "Cargo.toml");
 
     // Populate existing_paths (files + all parent directory prefixes).
     for p in &tree_files {
@@ -4888,12 +5050,16 @@ fn build_s7_workspace(
         }
     }
 
-    // R1: discover governing build-graph crates only.
+    // R1/R21: discover governing build-graph crates only.
     let (crate_dirs, incomplete) = collect_build_graph_crates(ctx, &tree_files);
     ws.build_graph_incomplete = incomplete;
 
-    // Parse ONLY build-graph Cargo.toml files for workspace crate names, path deps, and explicit targets.
+    // Parse ONLY build-graph Cargo.toml files for workspace crate names, path deps, renamed deps, and explicit targets.
     let mut explicit_targets: BTreeSet<String> = BTreeSet::new();
+    let mut dep_renames: Vec<(String, String)> = Vec::new();
+    if let Some(root_txt) = ctx.get("Cargo.toml") {
+        dep_renames.extend(extract_toml_dep_renames(&root_txt));
+    }
     for cdir in &crate_dirs {
         let mf = if cdir.is_empty() {
             "Cargo.toml".to_string()
@@ -4910,13 +5076,19 @@ fn build_s7_workspace(
                 }
                 if sec == "[package]" && t.starts_with("name") {
                     if let Some(n) = toml_string_val(t) {
-                        ws.workspace_crates.insert(norm_crate(n));
+                        let nc = norm_crate(n);
+                        ws.workspace_crates.insert(nc.clone());
+                        ws.workspace_crate_dirs.insert(nc, cdir.clone());
                     }
                 }
             }
-            for (dep_name, _) in extract_toml_dep_paths(&txt, cdir) {
-                ws.workspace_crates.insert(dep_name);
+            for (dep_name, maybe_dir) in extract_toml_dep_paths(&txt, cdir) {
+                ws.workspace_crates.insert(dep_name.clone());
+                if let Some(ddir) = maybe_dir {
+                    ws.workspace_crate_dirs.entry(dep_name).or_insert(ddir);
+                }
             }
+            dep_renames.extend(extract_toml_dep_renames(&txt));
             for (_, tgt_path) in extract_toml_target_paths(&txt, cdir) {
                 if tgt_path.ends_with(".rs") {
                     explicit_targets.insert(tgt_path);
@@ -4925,19 +5097,29 @@ fn build_s7_workspace(
         }
     }
 
-    // Parse governing Cargo.lock (root Cargo.lock).
+    // Parse governing Cargo.lock (root Cargo.lock) and apply Cargo `package = "..."` renames.
     if let Some(lock_txt) = ctx.get("Cargo.lock") {
         ws.pinned_lock_crates = parse_cargo_lock_pinned(&lock_txt);
     }
+    for (alias, real) in dep_renames {
+        if ws.workspace_crates.contains(&real) {
+            ws.workspace_crates.insert(alias.clone());
+            if let Some(dir) = ws.workspace_crate_dirs.get(&real).cloned() {
+                ws.workspace_crate_dirs.entry(alias).or_insert(dir);
+            }
+        } else if let Some(csums) = ws.pinned_lock_crates.get(&real).cloned() {
+            ws.pinned_lock_crates.entry(alias).or_insert(csums);
+        }
+    }
 
-    // Collect `.rs` files inside build-graph crates + explicit targets + touched `.rs` post-images.
+    // R21: Seed build graph from Cargo target roots + explicit targets + touched `.rs` post-images.
     let mut rs_queue: Vec<String> = Vec::new();
     for p in &tree_files {
         if p.ends_with(".rs")
             && (explicit_targets.contains(p)
                 || crate_dirs
                     .iter()
-                    .any(|cd| path_in_crate_dir(p, cd, &crate_dirs)))
+                    .any(|cd| is_cargo_target_root(p, cd, &crate_dirs, ws.has_cargo_toml)))
             && ws.build_graph_rs.insert(p.clone())
         {
             rs_queue.push(p.clone());
@@ -4949,7 +5131,7 @@ fn build_s7_workspace(
         }
     }
 
-    // Walk build-graph `.rs` files, following `#[path]` / `include!` routes into additional files (R1).
+    // Walk build-graph `.rs` files, following `mod`, `#[path]`, and `include!` routes (R1/R21).
     while let Some(rs_path) = rs_queue.pop() {
         if ctx.expired() {
             ws.build_graph_incomplete = true;
@@ -4968,15 +5150,66 @@ fn build_s7_workspace(
             continue;
         };
         let rs_dir = parent_dir_of(&rs_path);
+        let rs_stem = rs_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&rs_path)
+            .strip_suffix(".rs")
+            .unwrap_or("");
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
             match node.kind() {
                 "line_comment" | "block_comment" => continue,
+                "enum_item" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        if let Ok(name) = name_node.utf8_text(src.as_bytes()) {
+                            ws.workspace_enums.insert(strip_raw(name).to_string());
+                        }
+                    }
+                }
+                "mod_item" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        if let Ok(name) = name_node.utf8_text(src.as_bytes()) {
+                            let mname = strip_raw(name);
+                            ws.workspace_mod_names.insert(mname.to_string());
+                            // External `mod foo;` (no inline `{ ... }` body): follow into module file.
+                            let has_body = node.child_by_field_name("body").is_some();
+                            if !has_body {
+                                let mut cands = Vec::new();
+                                if rs_dir.is_empty() {
+                                    cands.push(format!("{mname}.rs"));
+                                    cands.push(format!("{mname}/mod.rs"));
+                                } else {
+                                    cands.push(format!("{rs_dir}/{mname}.rs"));
+                                    cands.push(format!("{rs_dir}/{mname}/mod.rs"));
+                                }
+                                if !matches!(rs_stem, "" | "lib" | "main" | "mod") {
+                                    if rs_dir.is_empty() {
+                                        cands.push(format!("{rs_stem}/{mname}.rs"));
+                                        cands.push(format!("{rs_stem}/{mname}/mod.rs"));
+                                    } else {
+                                        cands.push(format!("{rs_dir}/{rs_stem}/{mname}.rs"));
+                                        cands.push(format!("{rs_dir}/{rs_stem}/{mname}/mod.rs"));
+                                    }
+                                }
+                                for cand in cands {
+                                    if (ws.existing_paths.contains(&cand)
+                                        || post_images_by_path.contains_key(&cand))
+                                        && ws.build_graph_rs.insert(cand.clone())
+                                    {
+                                        rs_queue.push(cand);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 "attribute_item" | "inner_attribute_item" => {
                     let at_top = node.parent().is_some_and(|p| p.kind() == "source_file");
                     if let Some((_, Some(lit))) = rust_attr_path_route(node, &src, at_top) {
                         if let Some(resolved) = normalize_rel_join(rs_dir, &lit) {
-                            if ws.existing_paths.contains(&resolved)
+                            if (ws.existing_paths.contains(&resolved)
+                                || post_images_by_path.contains_key(&resolved))
                                 && ws.build_graph_rs.insert(resolved.clone())
                             {
                                 rs_queue.push(resolved);
@@ -4992,7 +5225,8 @@ fn build_s7_workspace(
                     if path_info.is_some_and(|(_, n)| n == "include") {
                         if let Some(lit) = extract_include_macro_target(node, &src) {
                             if let Some(resolved) = normalize_rel_join(rs_dir, &lit) {
-                                if ws.existing_paths.contains(&resolved)
+                                if (ws.existing_paths.contains(&resolved)
+                                    || post_images_by_path.contains_key(&resolved))
                                     && ws.build_graph_rs.insert(resolved.clone())
                                 {
                                     rs_queue.push(resolved);
@@ -5087,9 +5321,10 @@ fn resolve_module_file(
     cur_file: &str,
     prefix: &str,
     in_inline_mod: bool,
-    existing: &BTreeSet<String>,
+    ws: &S7Workspace,
 ) -> Option<String> {
-    let p = prefix.trim();
+    let existing = &ws.existing_paths;
+    let p = prefix.trim().trim_start_matches("::");
     if p == "super" && in_inline_mod {
         return Some(cur_file.to_string());
     }
@@ -5143,6 +5378,19 @@ fn resolve_module_file(
             });
         }
     }
+    if let Some(rest) = p.strip_prefix("super::") {
+        if let Some(super_file) = resolve_module_file(cur_file, "super", in_inline_mod, ws) {
+            let super_dir = parent_dir_of(&super_file);
+            let segs: Vec<&str> = rest.split("::").map(|s| strip_raw(s.trim())).collect();
+            let joined = if super_dir.is_empty() {
+                segs.join("/")
+            } else {
+                format!("{super_dir}/{}", segs.join("/"))
+            };
+            return try_mod(&joined);
+        }
+        return None;
+    }
     if let Some(rest) = p.strip_prefix("self::") {
         let dir = parent_dir_of(cur_file);
         let segs: Vec<&str> = rest.split("::").map(|s| strip_raw(s.trim())).collect();
@@ -5153,7 +5401,130 @@ fn resolve_module_file(
         };
         return try_mod(&joined);
     }
+    // Workspace-crate glob: `use my_ws_crate::*;` or `use my_ws_crate::sub::mod::*;`
+    let mut parts = p.splitn(2, "::");
+    let first = norm_crate(strip_raw(parts.next().unwrap_or("").trim()));
+    if let Some(cdir) = ws.workspace_crate_dirs.get(&first) {
+        let c_src = if cdir.is_empty() {
+            "src".to_string()
+        } else {
+            format!("{cdir}/src")
+        };
+        if let Some(rest) = parts.next() {
+            let segs: Vec<&str> = rest.split("::").map(|s| strip_raw(s.trim())).collect();
+            let joined = format!("{c_src}/{}", segs.join("/"));
+            return try_mod(&joined);
+        } else {
+            for rf in ["lib.rs", "main.rs"] {
+                let c = format!("{c_src}/{rf}");
+                if existing.contains(&c) {
+                    return Some(c);
+                }
+            }
+        }
+    }
     None
+}
+
+/// Check whether a file declares `name` as an `enum_item` and NOT as a `mod_item`.
+fn file_declares_enum_not_mod(
+    file_path: &str,
+    name: &str,
+    ctx: &mut ContextCache<'_>,
+    post_images_by_path: &HashMap<String, String>,
+    expired: Option<&dyn Fn() -> bool>,
+) -> bool {
+    let src = post_images_by_path
+        .get(file_path)
+        .cloned()
+        .or_else(|| ctx.get(file_path));
+    let Some(src) = src else {
+        return false;
+    };
+    let Ok(tree) = parse_tree(Language::Rust, &src, expired) else {
+        return false;
+    };
+    let mut has_enum = false;
+    let mut has_mod = false;
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "line_comment" | "block_comment" => continue,
+            "enum_item"
+                if node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(src.as_bytes()).ok())
+                    .map(strip_raw)
+                    == Some(name) =>
+            {
+                has_enum = true;
+            }
+            "mod_item"
+                if node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(src.as_bytes()).ok())
+                    .map(strip_raw)
+                    == Some(name) =>
+            {
+                has_mod = true;
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    has_enum && !has_mod
+}
+
+/// R2: prove a glob prefix is an enum-variant glob (`use MyEnum::*;` or `use path::to::MyEnum::*;`),
+/// which in Rust can only bring enum variants into scope and never macros.
+fn is_enum_glob(
+    cur_file: &str,
+    prefix: &str,
+    in_inline_mod: bool,
+    ws: &S7Workspace,
+    ctx: &mut ContextCache<'_>,
+    post_images_by_path: &HashMap<String, String>,
+    expired: Option<&dyn Fn() -> bool>,
+) -> bool {
+    let p = prefix.trim().trim_start_matches("::");
+    if let Some((parent, last)) = p.rsplit_once("::") {
+        let last_name = strip_raw(last.trim());
+        if let Some(parent_file) = resolve_module_file(cur_file, parent, in_inline_mod, ws) {
+            return file_declares_enum_not_mod(
+                &parent_file,
+                last_name,
+                ctx,
+                post_images_by_path,
+                expired,
+            );
+        }
+        return false;
+    }
+    let name = strip_raw(p);
+    if file_declares_enum_not_mod(cur_file, name, ctx, post_images_by_path, expired) {
+        return true;
+    }
+    let nc = norm_crate(name);
+    let cur_dir = parent_dir_of(cur_file);
+    let sib_rs = if cur_dir.is_empty() {
+        format!("{name}.rs")
+    } else {
+        format!("{cur_dir}/{name}.rs")
+    };
+    let sib_mod = if cur_dir.is_empty() {
+        format!("{name}/mod.rs")
+    } else {
+        format!("{cur_dir}/{name}/mod.rs")
+    };
+    ws.workspace_enums.contains(name)
+        && !ws.workspace_mod_names.contains(name)
+        && !ws.workspace_crates.contains(&nc)
+        && !ws.pinned_lock_crates.contains_key(&nc)
+        && !ws.existing_paths.contains(&sib_rs)
+        && !ws.existing_paths.contains(&sib_mod)
 }
 
 fn inspect_module_for_glob(
@@ -5298,7 +5669,10 @@ fn inspect_module_for_glob(
         {
             continue;
         }
-        let Some(next_file) = resolve_module_file(mod_file, &sg, false, &ws.existing_paths) else {
+        let Some(next_file) = resolve_module_file(mod_file, &sg, false, ws) else {
+            if is_enum_glob(mod_file, &sg, false, ws, ctx, post_images_by_path, expired) {
+                continue;
+            }
             return GlobResolve::Undecidable;
         };
         let r = inspect_module_for_glob(
@@ -5339,9 +5713,18 @@ fn resolve_globs_for_macro(
             // R2: glob from a pinned external crate cannot shadow std with workspace code.
             continue;
         }
-        let Some(target_file) =
-            resolve_module_file(file_path, prefix, *in_inline_mod, &ws.existing_paths)
-        else {
+        let Some(target_file) = resolve_module_file(file_path, prefix, *in_inline_mod, ws) else {
+            if is_enum_glob(
+                file_path,
+                prefix,
+                *in_inline_mod,
+                ws,
+                ctx,
+                post_images_by_path,
+                expired,
+            ) {
+                continue;
+            }
             return GlobResolve::Undecidable;
         };
         let mut visited = BTreeSet::new();
@@ -5590,6 +5973,7 @@ enum NonCodeReach {
 fn check_non_code_reach(
     non_code_paths: &[String],
     ctx: &mut ContextCache<'_>,
+    ws: Option<&S7Workspace>,
     post_images_by_path: &HashMap<String, String>,
     diff_paths: &BTreeSet<String>,
     expired: Option<&dyn Fn() -> bool>,
@@ -5608,12 +5992,17 @@ fn check_non_code_reach(
     let mut proven_literal = false;
     let mut unproven = false;
 
-    // 1. Scan every `.rs` file under root (post-image if touched).
-    let mut rs_files: BTreeSet<String> = tree_files
-        .iter()
-        .filter(|p| p.ends_with(".rs"))
-        .cloned()
-        .collect();
+    // 1. Scan build-graph `.rs` files (R21: when Cargo.toml exists, fixtures not reached
+    //    from any Cargo target root are outside the build graph and do not poison reach).
+    let mut rs_files: BTreeSet<String> = if let Some(w) = ws.filter(|w| w.has_cargo_toml) {
+        w.build_graph_rs.clone()
+    } else {
+        tree_files
+            .iter()
+            .filter(|p| p.ends_with(".rs"))
+            .cloned()
+            .collect()
+    };
     for p in post_images_by_path.keys() {
         if p.ends_with(".rs") {
             rs_files.insert(p.clone());
@@ -5733,14 +6122,16 @@ fn check_non_code_reach(
                             None => unproven = true,
                         }
                     } else {
-                        // S7/S9/R6/R10: std macros (other than include*) are not routes;
-                        // external macros not on EXTERNAL_MACROS_NOREAD check literal routes
-                        // AND treat non-plain-string arguments as unresolved routes (R10).
-                        let mname = path_info.map(|(_, n)| n).unwrap_or("");
+                        // S7/S9/R6/R10/R23: std macros (other than include*) are not routes;
+                        // pinned external macros in `external-macros-noread.tsv` at their locked
+                        // checksum are not routes; unlisted external macros keep R10.
+                        let (mqual, mname) = match path_info {
+                            Some((q, n)) => (q, n),
+                            None => (None, ""),
+                        };
                         let is_std_non_route = STD_RUST_MACROS.contains(&mname);
-                        let is_noread_name =
-                            EXTERNAL_MACROS_NOREAD.iter().any(|&(_, em, _)| em == mname);
-                        if !is_std_non_route && !is_noread_name {
+                        let is_noread = ws.is_some_and(|w| is_pinned_noread_macro(mqual, mname, w));
+                        if !is_std_non_route && !is_noread {
                             let args = scan_macro_args(node, &src);
                             for lit in &args.string_literals {
                                 if lit.contains('$') {
@@ -5841,19 +6232,39 @@ fn check_non_code_reach(
                     }
                 }
                 "call" => {
+                    // R23: only Python code-loading sinks are unresolved routes (plain data
+                    // reads like `open(var)` and `pathlib` reads are NOT routes).
                     let func_text = node
                         .child_by_field_name("function")
                         .and_then(|f| f.utf8_text(src.as_bytes()).ok())
                         .unwrap_or("");
-                    let is_loader = matches!(func_text, "open" | "exec" | "compile" | "__import__")
-                        || func_text.starts_with("runpy.")
-                        || func_text.starts_with("importlib.");
-                    if is_loader {
+                    let is_code_loader =
+                        matches!(func_text, "exec" | "eval" | "compile" | "__import__")
+                            || func_text.starts_with("runpy.")
+                            || func_text.starts_with("importlib.")
+                            || matches!(
+                                func_text,
+                                "pickle.load"
+                                    | "pickle.loads"
+                                    | "marshal.load"
+                                    | "marshal.loads"
+                                    | "yaml.unsafe_load"
+                            );
+                    if is_code_loader {
                         let args = py_call_args(node);
                         let first_is_plain_literal = args
                             .first()
                             .is_some_and(|a| py_plain_string_text(*a, &src).is_some());
                         if !first_is_plain_literal {
+                            return NonCodeReach::Unproven;
+                        }
+                    } else if func_text == "yaml.load" {
+                        // `yaml.load` without an explicit safe Loader is an unresolved route (R23).
+                        let call_txt = node.utf8_text(src.as_bytes()).unwrap_or("");
+                        let has_safe_loader = call_txt.contains("SafeLoader")
+                            || call_txt.contains("CSafeLoader")
+                            || call_txt.contains("BaseLoader");
+                        if !has_safe_loader {
                             return NonCodeReach::Unproven;
                         }
                     }
@@ -5894,23 +6305,42 @@ fn check_non_code_reach(
 // ---------------------------------------------------------------------------
 // Top-level scan orchestration.
 
+/// Split raw bytes into lines matching `str::lines()` semantics (strips a
+/// single trailing `\r` and omits an empty trailing slice after a final `\n`).
+fn raw_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let is_empty = bytes.is_empty();
+    trimmed
+        .split(|&b| b == b'\n')
+        .take(if is_empty { 0 } else { usize::MAX })
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+}
+
 /// Scan a unified diff with optional parent-tree callbacks and deadline.
 pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
+    scan_bytes_with(patch.as_bytes(), opts, env)
+}
+
+/// R20: scan a unified diff over raw bytes so per-file `not_utf8` and
+/// `line_too_long` still produce the complete section inventory in `files`.
+pub fn scan_bytes_with(patch: &[u8], opts: &Options, env: Env<'_>) -> Report {
     if patch.len() > MAX_PATCH_BYTES {
         return unknown_report("diff_too_large");
     }
-    if patch.trim().is_empty() {
+    if patch.iter().all(u8::is_ascii_whitespace) {
         return unknown_report("empty_diff");
     }
-    if patch.contains('\0') {
+    if patch.contains(&0) {
         return unknown_report("nul_byte");
     }
 
-    // Phase 1: Parse the diff (Tier 0 envelope + per-section Rule A).
+    // Phase 1: Parse the diff over raw bytes (Tier 0 envelope + per-section Rule A + R20).
     let mut parser = DiffParser {
         env,
         tier0: BTreeSet::new(),
         section_errors: BTreeSet::new(),
+        has_not_utf8: false,
+        has_line_too_long: false,
         soft: BTreeSet::new(),
         d6_build: false,
         notes: BTreeSet::new(),
@@ -5923,24 +6353,36 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
         pending_mail_header: None,
         stop: false,
     };
-    for (n, line) in patch.lines().enumerate() {
+    for (n, raw_line) in raw_lines(patch).enumerate() {
         if n % 1024 == 0 && parser.expired() {
             break;
         }
-        if line.len() > MAX_LINE_BYTES {
-            // R19: the line cap applies only to bytes scanned as code (and headers/preamble);
-            // a non-code hunk line is allowed through so S9 reach decides it.
+        let line: std::borrow::Cow<'_, str> = match std::str::from_utf8(raw_line) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => {
+                parser.has_not_utf8 = true;
+                if let Some(f) = &mut parser.file {
+                    f.has_non_utf8 = true;
+                }
+                String::from_utf8_lossy(raw_line)
+            }
+        };
+        if raw_line.len() > MAX_LINE_BYTES {
+            // R19 + R20: the line cap applies only to bytes scanned as code (and headers/preamble);
+            // when exceeded, record `line_too_long` per-file without aborting section inventory.
             let in_non_code_hunk = parser.hunk.is_some()
                 && parser.file.as_ref().is_some_and(|f| {
                     f.language == Some(Language::NonCode)
                         && !f.new_path.as_deref().is_some_and(is_build_config)
                 });
             if !in_non_code_hunk {
-                parser.tier0.insert("line_too_long");
-                break;
+                parser.has_line_too_long = true;
+                if let Some(f) = &mut parser.file {
+                    f.has_line_too_long = true;
+                }
             }
         }
-        parser.line(line);
+        parser.line(line.as_ref());
         if parser.stop {
             break;
         }
@@ -5998,6 +6440,12 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
     let mut ctx = ContextCache::new(env);
     let mut tier1: BTreeSet<&'static str> = BTreeSet::new();
     let mut tier2: BTreeSet<&'static str> = BTreeSet::new();
+    if parser.has_not_utf8 {
+        tier2.insert("not_utf8");
+    }
+    if parser.has_line_too_long {
+        tier2.insert("line_too_long");
+    }
     let mut tier3: BTreeSet<&'static str> = BTreeSet::new();
     let mut soft = parser.soft;
     let mut notes = parser.notes;
@@ -6188,11 +6636,15 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
             && !sec.submodule
             && !sec.binary
             && !sec.malformed
+            && !sec.has_non_utf8
+            && !sec.has_line_too_long
             && !duplicate_section
             && (sec.added > 0 || !sec.hunks.is_empty());
 
         let mut post_sha256: Option<String> = None;
-        let post_image = if !needs_code_post || !parent_ok {
+        let post_image = if sec.has_non_utf8 || sec.has_line_too_long {
+            None
+        } else if !needs_code_post || !parent_ok {
             if !sec.deleted && !sec.binary && !sec.symlink && !sec.submodule && !sec.malformed {
                 if sec.is_new_file {
                     if let Ok((post, _)) = reconstruct_new_file(&sec.hunks) {
@@ -6652,6 +7104,12 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
         }
     }
 
+    // R21: if any build-graph file reached from a Cargo target root is unreadable or unparseable,
+    // the build graph is incomplete and the diff cannot clear.
+    if s7_ws.as_ref().is_some_and(|w| w.build_graph_incomplete) {
+        tier3.insert("code_reach_unproven");
+    }
+
     // S7 + R1 + R2 + R3 + R6 + R14: Resolve Rust macro invocations.
     if !pending_macro_calls.is_empty() {
         for (file_path, is_test_file, is_proven_test_file, imports, calls) in pending_macro_calls {
@@ -6765,15 +7223,9 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
                     tier3.insert("macro_unverified");
                     continue;
                 };
-                // R6: pinned external macros keep the literal-route check unless in EXTERNAL_MACROS_NOREAD at locked checksum.
-                let is_noread = ws.pinned_lock_crates.get(&ext_crate).is_some_and(|csums| {
-                    !csums.is_empty()
-                        && csums.iter().all(|c| {
-                            EXTERNAL_MACROS_NOREAD.iter().any(|&(ec, em, echk)| {
-                                ec == ext_crate && em == call.name && echk == c
-                            })
-                        })
-                });
+                // R6/R23: pinned external macros keep the literal-route check unless listed in
+                // `external-macros-noread.tsv` at their locked checksum.
+                let is_noread = is_pinned_noread_macro(Some(&ext_crate), &call.name, ws);
                 if !is_noread {
                     let mut arg_is_route = false;
                     for lit in &call.args.string_literals {
@@ -6831,20 +7283,22 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
         };
     }
 
-    // S8 + R4 + V3: Resolve Rust include!/#[path] routes.
+    // S8 + R4 + R22 + V3: Resolve Rust include!/#[path] routes.
     let mut unresolved_include = false;
     for (from, top_target, _raw_target, is_changed_line) in &includes {
         let Some(t) = top_target else {
             unresolved_include = true;
             continue;
         };
-        if t.starts_with('/') || t.split('/').any(|seg| matches!(seg, ".." | "." | "")) {
+        if t.starts_with('/') || t.is_empty() || t.contains('\\') {
             unresolved_include = true;
             continue;
         }
-        let resolved = match from.rsplit_once('/') {
-            Some((dir, _)) => format!("{dir}/{t}"),
-            None => t.clone(),
+        // R22: normalize `.` and `..` lexically against the directory Cargo uses;
+        // any path escaping the root returns `None` and remains unresolved.
+        let Some(resolved) = normalize_rel_join(parent_dir_of(from), t) else {
+            unresolved_include = true;
+            continue;
         };
         // R4: an unchanged route to a plain relative literal that exists in the verified
         // parent tree and is NOT touched by the diff gives no `code_include`.
@@ -6863,7 +7317,7 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
         tier3.insert("code_include");
     }
 
-    // S9 + S9 addendum + V4 + R11: Parent-tree reach check for non-code files and non-Rust code files.
+    // S9 + S9 addendum + V4 + R11 + R21 + R23: Parent-tree reach check for non-code files and non-Rust code files.
     if !non_code_touched.is_empty() {
         if env.unverified_plain_root {
             tier1.insert("root_not_parent");
@@ -6871,6 +7325,7 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
             match check_non_code_reach(
                 &non_code_touched,
                 &mut ctx,
+                s7_ws.as_ref(),
                 &post_images_by_path,
                 &diff_paths,
                 env.expired,
@@ -6904,6 +7359,7 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
         if let NonCodeReach::ProvenLiteralRoute = check_non_code_reach(
             &non_rust_code_touched,
             &mut ctx,
+            s7_ws.as_ref(),
             &post_images_by_path,
             &diff_paths,
             env.expired,

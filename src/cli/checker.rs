@@ -150,7 +150,7 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
         None => (None, false, false),
     };
     let report = match read_diff(&path)? {
-        Ok(text) => {
+        Ok(bytes) => {
             let opts = Options::new(ruleset);
             let expired = || started.elapsed() > SCAN_DEADLINE;
             let read = |rel: &str| root.as_deref().and_then(|root| read_context(root, rel));
@@ -171,7 +171,7 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
                 unverified_plain_root,
                 expired: Some(&expired),
             };
-            diff_scan::scan_guarded(&text, &opts, env)
+            diff_scan::scan_bytes_guarded(&bytes, &opts, env)
         }
         Err(reason) => diff_scan::unknown_report(reason),
     };
@@ -197,8 +197,9 @@ pub(crate) fn contract(checker: &str, report: &Report, timing_ms: u128) -> (Valu
 }
 
 /// Read the diff file. A missing or unreadable file is a usage error; a diff
-/// that is too large or not UTF-8 text is a diff the checker cannot judge.
-fn read_diff(path: &str) -> Result<Result<String, &'static str>, String> {
+/// Read raw diff bytes (R20: `not_utf8` is handled per-file inside `diff_scan`
+/// so the full section inventory is preserved).
+fn read_diff(path: &str) -> Result<Result<Vec<u8>, &'static str>, String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -223,7 +224,7 @@ fn read_diff(path: &str) -> Result<Result<String, &'static str>, String> {
     if bytes.len() as u64 > cap {
         return Ok(Err("diff_too_large"));
     }
-    Ok(String::from_utf8(bytes).map_err(|_| "not_utf8"))
+    Ok(Ok(bytes))
 }
 
 /// S12: check every component of the `--repo` path with `symlink_metadata`

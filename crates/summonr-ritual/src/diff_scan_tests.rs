@@ -2654,16 +2654,23 @@ fn r8_rulings_r1_to_r6_and_r9_to_r18_regressions() {
     );
     assert_eq!(scan(&r14_ok, &plain(), None).verdict, Verdict::Clear);
 
-    // R16: Python computed path in `open(p)` makes non-code edit `code_reach_unproven`.
+    // R16/R23: Python plain `open(p)` data read clears; code-loading `exec(open(p).read())` gives `code_reach_unproven`.
     let r = scan_tree(
         &new_rs("docs/data.txt", &["hi"]),
         &plain(),
         &[("scripts/load.py", "def f(p):\n    return open(p).read()\n")],
     );
+    assert_eq!(r.verdict, Verdict::Clear, "R23 open(p) data read: {r:?}");
+    let r = scan_tree(
+        &new_rs("docs/data.txt", &["hi"]),
+        &plain(),
+        &[("scripts/load.py", "def f(p):\n    exec(open(p).read())\n")],
+    );
     assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
     assert!(r.reasons.contains(&"code_reach_unproven"), "{r:?}");
 
-    // R19: line cap applies only to scanned code; unreachable non-code JSON with a 40 KiB line clears,
+    // R19 + R19a: line cap applies only to scanned code; unreachable non-code JSON with a 40 KiB line clears
+    // with `scanned=false` and `post_image_sha256` equal to the exact post-image SHA-256,
     // while a Rust file with a 40 KiB line still gives `line_too_long`.
     let big_json_line = format!("{{\"data\":\"{}\"}}", "a".repeat(40_000));
     let r = scan_tree(
@@ -2672,6 +2679,211 @@ fn r8_rulings_r1_to_r6_and_r9_to_r18_regressions() {
         &[("Cargo.toml", ws_cargo), ("src/lib.rs", lib_p)],
     );
     assert_eq!(r.verdict, Verdict::Clear, "R19 non-code long line: {r:?}");
+    let json_entry = r
+        .files
+        .iter()
+        .find(|f| f.file == "bench/receipt.json")
+        .expect("R19a files entry");
+    assert!(!json_entry.scanned, "R19a unscanned non-code must be scanned=false");
+    assert_eq!(
+        json_entry.post_image_sha256.as_deref(),
+        Some(sha256_hex(format!("{big_json_line}\n").as_bytes()).as_str()),
+        "R19a post_image_sha256 must match git post-image"
+    );
     let big_rs_line = format!("pub const S: &str = \"{}\";", "a".repeat(40_000));
-    assert_unknown(&new_rs("src/big.rs", &[&big_rs_line]), "line_too_long");
+    let r_big = scan(&new_rs("src/big.rs", &[&big_rs_line]), &plain(), None);
+    assert_eq!(r_big.verdict, Verdict::Unknown);
+    assert!(r_big.reasons.contains(&"line_too_long"), "{r_big:?}");
+    // R20: `line_too_long` still reports the full section inventory in `files`.
+    assert!(
+        r_big.files.iter().any(|f| f.file == "src/big.rs" && !f.scanned),
+        "R20 line_too_long must keep files inventory: {:?}",
+        r_big.files
+    );
+}
+
+#[test]
+fn r10_gaps_r19a_r20_r21_r22_r23_regressions() {
+    let ws_cargo = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let lib_p = "pub fn f() -> i32 { 1 }\n";
+
+    // Gap 1 + R21: unreached non-UTF-8 fixture under `examples/x/fixtures/` is NOT in the build graph
+    // and must not trigger `macro_unverified` or `code_reach_unproven`; a `#[path]` reaching it MUST fail.
+    let raw_non_utf8: &[u8] = b"\xff\xfe\xfdnot utf8\n";
+    let read_str_with_bad_fixture = |rel: &str| -> Option<String> {
+        match rel {
+            "Cargo.toml" => Some(ws_cargo.to_string()),
+            "src/lib.rs" => Some(lib_p.to_string()),
+            _ => None,
+        }
+    };
+    let read_bytes_with_bad_fixture = |rel: &str| -> Option<Vec<u8>> {
+        match rel {
+            "Cargo.toml" => Some(ws_cargo.as_bytes().to_vec()),
+            "src/lib.rs" => Some(lib_p.as_bytes().to_vec()),
+            "examples/demo/fixtures/target/src/binary.rs" => Some(raw_non_utf8.to_vec()),
+            _ => None,
+        }
+    };
+    let list_with_bad_fixture = || -> Vec<String> {
+        vec![
+            "Cargo.toml".into(),
+            "src/lib.rs".into(),
+            "examples/demo/fixtures/target/src/binary.rs".into(),
+        ]
+    };
+    let env_fixture = Env {
+        context: Some(&read_str_with_bad_fixture),
+        context_bytes: Some(&read_bytes_with_bad_fixture),
+        list_files: Some(&list_with_bad_fixture),
+        invalid_root: false,
+        unverified_plain_root: false,
+        expired: None,
+    };
+    let patch_fmt = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n pub fn f() -> i32 {{ 1 }}\n+pub fn g() -> String {{ format!(\"ok\") }}\n",
+        index_line(lib_p)
+    );
+    let r = scan_with(&patch_fmt, &plain(), env_fixture);
+    assert_eq!(r.verdict, Verdict::Clear, "R21 unreached fixture macro: {r:?}");
+    let r = scan_with(&new_rs("docs/note.md", &["hello"]), &plain(), env_fixture);
+    assert_eq!(r.verdict, Verdict::Clear, "R21 unreached fixture non-code: {r:?}");
+
+    // R21 hostile twin: `#[path]` reaching the non-UTF-8 fixture must give unknown.
+    let patch_reach = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,3 @@\n pub fn f() -> i32 {{ 1 }}\n+#[path = \"../examples/demo/fixtures/target/src/binary.rs\"]\n+mod bad;\n",
+        index_line(lib_p)
+    );
+    let r = scan_with(&patch_reach, &plain(), env_fixture);
+    assert_eq!(r.verdict, Verdict::Unknown, "R21 path-reached non-UTF-8 fixture: {r:?}");
+
+    // Gap 2: workspace-crate glob (`use core_a::sub::*;`) and enum-variant glob (`use Mode::*;`) clear.
+    let ws_root = "[workspace]\nmembers = [\"core-a\", \"app-b\"]\n";
+    let a_toml = "[package]\nname = \"core-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let b_toml = "[package]\nname = \"app-b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore-a = { path = \"../core-a\" }\n";
+    let a_lib = "pub mod sub;\n";
+    let a_sub = "pub enum Mode { Fast, Safe }\n";
+    let b_test_p = "use core_a::sub::*;\nuse Mode::*;\n";
+    let b_test_patch = format!(
+        "diff --git a/app-b/tests/t.rs b/app-b/tests/t.rs\n{}--- a/app-b/tests/t.rs\n+++ b/app-b/tests/t.rs\n@@ -1,2 +1,4 @@\n use core_a::sub::*;\n use Mode::*;\n+#[test]\n+fn ok() {{ assert_eq!(1, 1); }}\n",
+        index_line(b_test_p)
+    );
+    let r = scan_tree(
+        &b_test_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", ws_root),
+            ("core-a/Cargo.toml", a_toml),
+            ("core-a/src/lib.rs", a_lib),
+            ("core-a/src/sub.rs", a_sub),
+            ("app-b/Cargo.toml", b_toml),
+            ("app-b/src/lib.rs", "pub fn x() {}\n"),
+            ("app-b/tests/t.rs", b_test_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "Gap 2 workspace+enum glob: {r:?}");
+
+    // Gap 3: Cargo renamed dependency (`gpui = { package = "gpui-pre", version = "=0.3.12" }`) resolves in `pinned_lock_crates`.
+    let renamed_toml = "[package]\nname = \"ui\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ngpui = { package = \"gpui-pre\", version = \"=0.3.12\" }\n";
+    let renamed_lock = "[[package]]\nname = \"gpui-pre\"\nversion = \"0.3.12\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"29db89613527079737f53752eab27fb65c9a7dd94979256c65a0e590c9fd34d8\"\n";
+    let ui_main_p = "use gpui::*;\npub fn f() -> i32 { 1 }\n";
+    let ui_patch = format!(
+        "diff --git a/src/main.rs b/src/main.rs\n{}--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n use gpui::*;\n pub fn f() -> i32 {{ 1 }}\n+pub fn g() -> String {{ format!(\"ok\") }}\n",
+        index_line(ui_main_p)
+    );
+    let r = scan_tree(
+        &ui_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", renamed_toml),
+            ("Cargo.lock", renamed_lock),
+            ("src/main.rs", ui_main_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "Gap 3 renamed dep glob: {r:?}");
+
+    // Gap 4 + R22: unchanged `include_bytes!("../../assets/font.ttf")` normalizes `..` inside root before R4 and clears;
+    // escaping above root (`../../../outside.ttf`) stays `code_include`.
+    let app_main_p = "const F: &[u8] = include_bytes!(\"../../assets/font.ttf\");\npub fn f() -> i32 { 1 }\n";
+    let app_patch = format!(
+        "diff --git a/app/src/main.rs b/app/src/main.rs\n{}--- a/app/src/main.rs\n+++ b/app/src/main.rs\n@@ -1,2 +1,3 @@\n const F: &[u8] = include_bytes!(\"../../assets/font.ttf\");\n pub fn f() -> i32 {{ 1 }}\n+pub fn g() -> i32 {{ 2 }}\n",
+        index_line(app_main_p)
+    );
+    let r = scan_tree(
+        &app_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\"]\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ("app/src/main.rs", app_main_p),
+            ("assets/font.ttf", "ttfbytes"),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "R22 normalized .. unchanged route: {r:?}");
+    let esc_main_p = "const F: &[u8] = include_bytes!(\"../../../outside.ttf\");\npub fn f() -> i32 { 1 }\n";
+    let esc_patch = format!(
+        "diff --git a/app/src/main.rs b/app/src/main.rs\n{}--- a/app/src/main.rs\n+++ b/app/src/main.rs\n@@ -1,2 +1,3 @@\n const F: &[u8] = include_bytes!(\"../../../outside.ttf\");\n pub fn f() -> i32 {{ 1 }}\n+pub fn g() -> i32 {{ 2 }}\n",
+        index_line(esc_main_p)
+    );
+    let r = scan_tree(
+        &esc_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\"]\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ("app/src/main.rs", esc_main_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"code_include"), "R22 escape outside root: {r:?}");
+
+    // Gap 5: `std::thread_local!` is a std macro and clears (does not poison non-code reach either).
+    let tl_lib = "thread_local! { static X: core::cell::Cell<u32> = const { core::cell::Cell::new(0) }; }\n";
+    let r = scan_tree(
+        &new_rs("docs/note.md", &["hi"]),
+        &plain(),
+        &[("Cargo.toml", ws_cargo), ("src/lib.rs", tl_lib)],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "Gap 5 thread_local! std macro: {r:?}");
+
+    // R20: raw-byte `not_utf8` still reports full section inventory (`src/bad.rs` and `src/ok.rs`).
+    let mut raw_diff: Vec<u8> = Vec::new();
+    raw_diff.extend_from_slice(
+        b"diff --git a/src/bad.rs b/src/bad.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/bad.rs\n@@ -0,0 +1 @@\n+pub const B: &str = \"",
+    );
+    raw_diff.push(0xff);
+    raw_diff.extend_from_slice(
+        b"\";\ndiff --git a/src/ok.rs b/src/ok.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/ok.rs\n@@ -0,0 +1 @@\n+pub fn ok() -> i32 { 1 }\n",
+    );
+    let r = scan_bytes_with(&raw_diff, &plain(), Env::default());
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"not_utf8"), "{r:?}");
+    assert_eq!(r.files.len(), 2, "R20 must emit full files inventory: {:?}", r.files);
+    let bad_f = r.files.iter().find(|f| f.file == "src/bad.rs").unwrap();
+    assert!(!bad_f.scanned && bad_f.post_image_sha256.is_none());
+    let ok_f = r.files.iter().find(|f| f.file == "src/ok.rs").unwrap();
+    assert_eq!(
+        ok_f.post_image_sha256.as_deref(),
+        Some(sha256_hex(b"pub fn ok() -> i32 { 1 }\n").as_str())
+    );
+
+    // R23: `pickle.load` and unsafe `yaml.load` give `code_reach_unproven`, while `yaml.load(s, Loader=yaml.SafeLoader)` clears.
+    for py in [
+        "import pickle\ndef f(p):\n    return pickle.load(p)\n",
+        "import yaml\ndef f(s):\n    return yaml.load(s)\n",
+    ] {
+        let r = scan_tree(
+            &new_rs("docs/data.json", &["{}"]),
+            &plain(),
+            &[("scripts/t.py", py)],
+        );
+        assert_eq!(r.verdict, Verdict::Unknown, "R23 sink {py}: {r:?}");
+        assert!(r.reasons.contains(&"code_reach_unproven"), "{r:?}");
+    }
+    let r = scan_tree(
+        &new_rs("docs/data.json", &["{}"]),
+        &plain(),
+        &[("scripts/t.py", "import yaml\ndef f(s):\n    return yaml.load(s, Loader=yaml.SafeLoader)\n")],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "R23 SafeLoader clears: {r:?}");
 }
