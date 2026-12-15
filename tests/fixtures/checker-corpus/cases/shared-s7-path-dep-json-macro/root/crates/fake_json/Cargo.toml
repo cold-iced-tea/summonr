@@ -1,4 +1,0 @@
-[package]
-name = "serde_json"
-version = "1.0.120"
-edition = "2021"

@@ -1,5 +1,0 @@
---- a/src/lib.rs
-+++ b/src/lib.md
-@@ -1,1 +1,2 @@
- fn a() {}
-+pub fn f(p: *const u8) -> u8 { unsafe { *p } }

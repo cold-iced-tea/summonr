@@ -83,7 +83,7 @@ def check_checkers(env):
             res = subprocess.run([str(BINARY), 'checker', checker, str(fixture)], env=env,
                                  text=True, capture_output=True, timeout=15)
             out = json.loads(res.stdout)
-            assert set(out) == {'checker', 'verdict', 'findings', 'reasons', 'files', 'timing_ms'}, out
+            assert set(out) == {'checker', 'verdict', 'findings', 'reasons', 'files', 'rule_hits', 'timing_ms'}, out
             assert out['checker'] == checker and res.returncode == exits[out['verdict']], (fixture, res)
             assert out['verdict'] != 'unknown', (checker, fixture.name, out)
             if 'clean' in fixture.name:

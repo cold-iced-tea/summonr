@@ -116,11 +116,10 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
     let (root, invalid_root) = match &op.demo_repo {
         Some(dir) => {
             let p = Path::new(dir);
-            if !std::fs::metadata(p).is_ok_and(|m| m.is_dir()) {
-                return Err(format!("--repo {dir}: not a readable directory"));
-            }
             if root_has_symlink_component(p) {
                 (None, true)
+            } else if !std::fs::metadata(p).is_ok_and(|m| m.is_dir()) {
+                return Err(format!("--repo {dir}: not a readable directory"));
             } else {
                 let canon = std::fs::canonicalize(p)
                     .ok()
@@ -171,6 +170,7 @@ pub(crate) fn contract(checker: &str, report: &Report, timing_ms: u128) -> (Valu
         "findings": report.findings_json(),
         "reasons": report.reasons,
         "files": report.reader_files_json(),
+        "rule_hits": report.rule_hits_json(),
         "timing_ms": u64::try_from(timing_ms).unwrap_or(u64::MAX),
     });
     (out, report.verdict)

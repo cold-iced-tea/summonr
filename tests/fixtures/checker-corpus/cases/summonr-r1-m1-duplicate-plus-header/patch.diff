@@ -1,6 +1,0 @@
---- a/m.py
-+++ a/m.py
-+++ b/m.md
-@@ -1 +1,2 @@
- x = 1
-+os.system(cmd)

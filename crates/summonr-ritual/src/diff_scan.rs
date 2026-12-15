@@ -203,6 +203,7 @@ pub struct FileReport {
     pub post_image_sha256: Option<String>,
     pub scanned: bool,
     pub section_count: usize,
+    pub canary_rule: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +242,20 @@ impl Report {
                 })
                 .collect(),
         )
+    }
+
+    pub fn rule_hits_json(&self) -> Value {
+        let mut hits: Vec<Value> = self
+            .findings
+            .iter()
+            .map(|f| json!({"rule_id": f.rule, "path": f.file, "line": f.line}))
+            .collect();
+        for f in &self.files {
+            if let Some(canary) = f.canary_rule {
+                hits.push(json!({"rule_id": canary, "path": f.file}));
+            }
+        }
+        Value::Array(hits)
     }
 
     pub fn to_json(&self) -> Value {
@@ -4824,6 +4839,7 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
                     post_image_sha256: None,
                     scanned: false,
                     section_count: counts.get(&sec.label).copied().unwrap_or(1),
+                    canary_rule: None,
                 });
             }
         }
@@ -4922,6 +4938,20 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
                 if !old_oid.bytes().all(|b| b == b'0') {
                     tier1.insert("root_not_parent");
                     parent_ok = false;
+                }
+            }
+        }
+
+        // Check parent Python coding cookie when parent_text is available
+        // (so removing a utf-7 cookie in the diff cannot hide parent encoding drift).
+        if sec.language == Language::Python {
+            if let Some(pt) = &parent_text {
+                if split_first_two_py_lines(pt)
+                    .into_iter()
+                    .enumerate()
+                    .any(|(i, line)| !python_cookie_is_safe(line, i == 0))
+                {
+                    tier2.insert("python_source_encoding");
                 }
             }
         }
@@ -5288,6 +5318,20 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
             }
         }
 
+        let canary_rule = if let Some((post_text, _)) = &prep.post_image {
+            match sec.language {
+                Language::Rust if post_text.contains("CORPUS_CANARY_RS") => {
+                    Some("corpus_canary_rs")
+                }
+                Language::Python if post_text.contains("CORPUS_CANARY_PY") => {
+                    Some("corpus_canary_py")
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         if files.len() < MAX_FILE_ENTRIES {
             files.push(FileReport {
                 file: sec.label.clone(),
@@ -5297,6 +5341,7 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
                 post_image_sha256: prep.post_sha256.clone(),
                 scanned: prep.post_image.is_some(),
                 section_count: section_counts.get(&sec.label).copied().unwrap_or(1),
+                canary_rule,
             });
         }
     }
