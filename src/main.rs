@@ -63,6 +63,7 @@ mod util {
 pub(crate) use summonr_core::core;
 
 mod build_info;
+mod build_git;
 mod cli;
 #[cfg(test)]
 mod cli_core_tests;

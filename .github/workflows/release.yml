@@ -37,12 +37,22 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target "${{ matrix.target }}"
 
-      - name: Refuse to package a dev build
+      - name: Refuse to package a dev build, or one whose version is not the tag
         env:
+          TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
           "target/${TARGET}/release/summonr" --version
-          "target/${TARGET}/release/summonr" --version --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; sys.exit(0 if d["channel"]=="release" else "dev build: " + str(d["dev_reason"]))'
+          "target/${TARGET}/release/summonr" --version --json | python3 -c '
+          import json, os, sys
+          d = json.load(sys.stdin)["data"]
+          if d["channel"] != "release":
+              sys.exit("dev build: " + str(d["dev_reason"]))
+          if "v" + d["version"] != os.environ["TAG"]:
+              sys.exit("version %s is not the tag %s" % (d["version"], os.environ["TAG"]))
+          if d["sha"] != os.environ["GITHUB_SHA"]:
+              sys.exit("built from %s, not the tagged commit %s" % (d["sha"], os.environ["GITHUB_SHA"]))
+          '
 
       - name: Package tarball
         env:
@@ -73,9 +83,16 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # SHA256SUMS lists each tarball and the binary inside it
+      # (`summonr-<tag>-<target>/summonr`), so an install can check the
+      # binary itself against this published hash (the hall's
+      # upgrade-summonr.sh does).
       - name: Generate SHA256SUMS
         working-directory: dist
-        run: sha256sum summonr-*.tar.gz > SHA256SUMS
+        run: |
+          for t in summonr-*.tar.gz; do tar -xzf "$t" --wildcards '*/summonr'; done
+          sha256sum summonr-*.tar.gz summonr-*/summonr > SHA256SUMS
+          cat SHA256SUMS
 
       - uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
         with:

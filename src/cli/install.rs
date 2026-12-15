@@ -76,11 +76,8 @@ impl Build {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<(bool, String), String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let out = crate::build_git::command(repo)
         .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
@@ -129,6 +126,16 @@ pub(crate) fn check_source(repo: &Path, build: &Build, dev: bool) -> Result<Vec<
             if lines.len() > 5 { ", …" } else { "" },
         )));
     }
+    let (ok, index) = git(repo, &["ls-files", "-v"]).map_err(refuse)?;
+    let hidden = crate::build_git::hidden_changes(&index);
+    if !ok || !hidden.is_empty() {
+        return Err(refuse(format!(
+            "refusing to install from a dirty tree: {} has {} index entr(ies) marked skip-worktree or assume-unchanged ({}), which `git status` does not check; clear them (`git update-index --no-skip-worktree --no-assume-unchanged FILE`), or pass `--dev`",
+            repo.display(),
+            hidden.len(),
+            hidden.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+        )));
+    }
     let tag = format!("v{}", build.version);
     let (_, tags) = git(repo, &["tag", "--points-at", "HEAD"]).map_err(refuse)?;
     if !tags.lines().any(|t| t == tag) {
@@ -153,6 +160,53 @@ pub(crate) fn check_source(repo: &Path, build: &Build, dev: bool) -> Result<Vec<
 
 // ------------------------------------------------------------- databases
 
+/// What to do with a database whose schema cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unknown {
+    /// Refuse: it may be newer than this binary.
+    Refuse,
+    /// Note it: the root step, which can read it, checks it again and refuses.
+    RootChecks,
+    /// `--force-unknown-schema`: the owner says it is not newer.
+    Forced,
+}
+
+/// `x.y.z` (ignoring any `-pre` or `+build`) as numbers.
+fn semver(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.split(['-', '+']).next()?;
+    let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
+    let out = (it.next()??, it.next()??, it.next()??);
+    it.next().is_none().then_some(out)
+}
+
+/// Refuse to replace an installed binary with an older version (numeric
+/// semver, never text). A binary without a build marker predates 0.6.0,
+/// where the marker was introduced, so it is older than any binary that
+/// carries one.
+pub(crate) fn check_downgrade(installed: Option<&build_info::Embedded>, candidate: &str, allow: bool) -> Result<Option<String>, RpcErr> {
+    let Some(installed) = installed else { return Ok(None) };
+    let (Some(have), Some(want)) = (semver(&installed.version), semver(candidate)) else {
+        return Err(refuse(format!(
+            "cannot compare versions {} (installed) and {candidate}; refusing",
+            installed.version
+        )));
+    };
+    if have > want {
+        if allow {
+            return Ok(Some(format!("downgrading {} to {candidate} (--allow-downgrade)", installed.label())));
+        }
+        return Err(RpcErr::new(
+            "conflict",
+            5,
+            format!(
+                "refusing to downgrade: the installed binary is {}, newer than this one ({candidate}); install that version or newer, or pass `--allow-downgrade`",
+                installed.label()
+            ),
+        ));
+    }
+    Ok(None)
+}
+
 /// The state databases this install would serve: the invoking user's, and
 /// every `SUMMONR_HOME` a systemd unit that starts summonr sets.
 fn known_databases(paths: &Paths, report: &Report) -> Vec<(String, PathBuf)> {
@@ -170,7 +224,7 @@ fn known_databases(paths: &Paths, report: &Report) -> Vec<(String, PathBuf)> {
 
 /// Refuse when any database is newer than this binary: installing it would
 /// leave a reader older than the database it serves.
-pub(crate) fn check_databases(dbs: &[(String, PathBuf)], schema: i64, label: &str) -> Result<Vec<Value>, RpcErr> {
+pub(crate) fn check_databases(dbs: &[(String, PathBuf)], schema: i64, label: &str, unknown: Unknown) -> Result<Vec<Value>, RpcErr> {
     let mut seen = Vec::new();
     for (who, db) in dbs {
         match summonr_core::core::upgrade::state_schema_from_header(db) {
@@ -186,7 +240,20 @@ pub(crate) fn check_databases(dbs: &[(String, PathBuf)], schema: i64, label: &st
                 ));
             }
             Ok(Some(v)) => seen.push(json!({"database": db, "for": who, "schema": v, "migrates": v < schema})),
-            Err(e) => seen.push(json!({"database": db, "for": who, "unreadable": e})),
+            Err(e) => match unknown {
+                Unknown::Refuse => {
+                    return Err(RpcErr::new(
+                        "conflict",
+                        5,
+                        format!(
+                            "refusing to install: cannot tell the schema of the state database {} ({who}): {e}; an unknown schema may be newer than this binary. Fix the cause, or pass `--force-unknown-schema` if you know it is not newer",
+                            db.display()
+                        ),
+                    ));
+                }
+                Unknown::RootChecks => seen.push(json!({"database": db, "for": who, "unreadable": e, "checked_by": "the root step"})),
+                Unknown::Forced => seen.push(json!({"database": db, "for": who, "unreadable": e, "forced": true})),
+            },
         }
     }
     Ok(seen)
@@ -214,6 +281,15 @@ fn fstat(fd: i32) -> Result<libc::stat, String> {
 /// symlinks. Every ancestor is owned by root or `owner` and, unless sticky,
 /// writable by no one else; the directory itself is owned by `owner` and
 /// writable by no one else. So no other user can swap anything inside it.
+/// What [`SafeDir::install`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Installed {
+    /// The file already was this binary; nothing changed.
+    pub already: bool,
+    /// The name the previous binary is kept under, if one was kept.
+    pub prev: Option<String>,
+}
+
 #[derive(Debug)]
 pub(crate) struct SafeDir {
     fd: OwnedFd,
@@ -322,13 +398,10 @@ impl SafeDir {
         Ok((bytes, st))
     }
 
-    /// Write `bytes` as `name` (mode 0755): exclusive temporary file, fsync,
-    /// atomic rename, fsync the directory, then read it back and compare
-    /// hashes. With `keep_prev`, a regular file already at `name` is kept
-    /// as `name.prev` (a hard link, so `name` never goes missing).
-    pub(crate) fn install(&self, name: &str, bytes: &[u8], sha256: &str, keep_prev: bool) -> Result<(), String> {
-        let tmp = format!(".{name}-new-{}", std::process::id());
-        self.unlink_if_present(&tmp)?;
+    /// Create `tmp` exclusively (never through a symlink), write `bytes`,
+    /// fsync and set `mode`. On any failure `tmp` is removed.
+    fn write_new(&self, tmp: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+        self.unlink_if_present(tmp)?;
         let t = cstr(tmp.as_bytes())?;
         let fd = unsafe {
             libc::openat(
@@ -339,47 +412,150 @@ impl SafeDir {
             )
         };
         if fd < 0 {
-            return Err(last_err(&format!("cannot create {}", self.path.join(&tmp).display())));
+            return Err(last_err(&format!("cannot create {}", self.path.join(tmp).display())));
         }
         let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
         let written = file
             .write_all(bytes)
             .map_err(|e| format!("write: {e}"))
             .and_then(|_| if unsafe { libc::fsync(file.as_raw_fd()) } == 0 { Ok(()) } else { Err(last_err("fsync")) })
-            .and_then(|_| if unsafe { libc::fchmod(file.as_raw_fd(), 0o755) } == 0 { Ok(()) } else { Err(last_err("fchmod")) });
+            .and_then(|_| if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } == 0 { Ok(()) } else { Err(last_err("fchmod")) });
         drop(file);
-        if let Err(e) = written {
-            let _ = self.unlink_if_present(&tmp);
-            return Err(e);
+        if written.is_err() {
+            let _ = self.unlink_if_present(tmp);
         }
-        if keep_prev {
-            if let Some(st) = self.lstat(name)? {
-                if st.st_mode & libc::S_IFMT == libc::S_IFREG {
-                    let prev_tmp = format!(".{name}-prev-{}", std::process::id());
-                    self.unlink_if_present(&prev_tmp)?;
-                    let (n, p) = (cstr(name.as_bytes())?, cstr(prev_tmp.as_bytes())?);
-                    if unsafe { libc::linkat(self.raw(), n.as_ptr(), self.raw(), p.as_ptr(), 0) } != 0 {
-                        let _ = self.unlink_if_present(&tmp);
-                        return Err(last_err("cannot keep the previous binary"));
-                    }
-                    self.rename(&prev_tmp, &format!("{name}.prev"))?;
-                }
-            }
-        }
-        if let Err(e) = self.rename(&tmp, name) {
-            let _ = self.unlink_if_present(&tmp);
-            return Err(e);
-        }
-        self.sync()?;
-        let (back, st) = self.read(name)?;
-        let got = doctor::sha256_hex(&back);
-        if got != sha256 {
-            return Err(format!("installed {} but read back sha256 {got}, expected {sha256}", self.path.join(name).display()));
-        }
-        if st.st_mode & 0o7777 != 0o755 || st.st_uid != euid() {
-            return Err(format!("{} has unexpected mode {:o} or owner {}", self.path.join(name).display(), st.st_mode & 0o7777, st.st_uid));
+        written
+    }
+
+    /// A hard link `to` for `from` (a file or a symlink itself). Never
+    /// replaces anything: fails if `to` exists.
+    fn link_no_replace(&self, from: &str, to: &str) -> Result<(), std::io::Error> {
+        let (f, t) = (cstr(from.as_bytes()).map_err(std::io::Error::other)?, cstr(to.as_bytes()).map_err(std::io::Error::other)?);
+        if unsafe { libc::linkat(self.raw(), f.as_ptr(), self.raw(), t.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// The bytes now installed at `name`: the file itself, or for a symlink
+    /// the file it reaches. A link is followed only to a regular file that
+    /// anyone may read and that is an ELF binary, so root never copies a
+    /// private file it was pointed at.
+    fn current_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        use std::io::Read;
+        let Some(st) = self.lstat(name)? else { return Ok(None) };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => Ok(Some(self.read(name)?.0)),
+            libc::S_IFLNK => {
+                let shown = self.path.join(name);
+                let n = cstr(name.as_bytes())?;
+                let fd = unsafe { libc::openat(self.raw(), n.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+                if fd < 0 {
+                    return Err(last_err(&format!("cannot read the binary {} links to", shown.display())));
+                }
+                let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+                let st = fstat(file.as_raw_fd())?;
+                if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_mode & 0o004 == 0 {
+                    return Err(format!("{} links to something that is not a world-readable regular file; refusing to copy it", shown.display()));
+                }
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(|e| format!("read {}: {e}", shown.display()))?;
+                if !bytes.starts_with(b"\x7fELF") {
+                    return Err(format!("{} links to a file that is not a binary; refusing to keep it", shown.display()));
+                }
+                Ok(Some(bytes))
+            }
+            _ => Err(format!("{} is not a file or a symlink", self.path.join(name).display())),
+        }
+    }
+
+    /// Keep the binary now at `name` as `name.prev-<sha12>`, a copy named by
+    /// its own hash that is never overwritten: a second install keeps the
+    /// first one's previous binary. Returns the name kept.
+    fn keep_previous(&self, name: &str, old: &[u8]) -> Result<String, String> {
+        let old_hash = doctor::sha256_hex(old);
+        let prev = format!("{name}.prev-{}", &old_hash[..12]);
+        if self.lstat(&prev)?.is_some() {
+            let (kept, _) = self.read(&prev)?;
+            if doctor::sha256_hex(&kept) != old_hash {
+                return Err(format!("{} exists and is not the previous binary; refusing to overwrite it", self.path.join(&prev).display()));
+            }
+            return Ok(prev);
+        }
+        let is_file = self.lstat(name)?.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG);
+        let tmp = format!(".{name}-prev-{}", std::process::id());
+        if is_file {
+            // Same inode, so the bytes are exactly the old binary.
+            self.unlink_if_present(&tmp)?;
+            self.link_no_replace(name, &tmp).map_err(|e| format!("cannot keep the previous binary: {e}"))?;
+        } else {
+            self.write_new(&tmp, old, 0o755)?;
+        }
+        let kept = self.link_no_replace(&tmp, &prev);
+        let _ = self.unlink_if_present(&tmp);
+        kept.map_err(|e| format!("cannot keep the previous binary as {prev}: {e}"))?;
+        Ok(prev)
+    }
+
+    /// Write `bytes` as `name` (mode 0755): exclusive temporary file, fsync,
+    /// atomic rename, fsync the directory, then read it back and compare
+    /// hashes. Does nothing when `name` already is this binary. With
+    /// `keep_prev`, the binary already at `name` (or, for a symlink, the
+    /// binary it reaches) is kept as `name.prev-<sha12>`, never overwritten.
+    /// If the result does not read back right, the old `name` is put back.
+    /// No temporary name outlives the call.
+    pub(crate) fn install(&self, name: &str, bytes: &[u8], sha256: &str, keep_prev: bool) -> Result<Installed, String> {
+        let old = self.current_bytes(name);
+        if let Ok(Some(old)) = &old {
+            let st = self.lstat(name)?;
+            let in_place = st.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_mode & 0o7777 == 0o755 && st.st_uid == euid());
+            if in_place && doctor::sha256_hex(old) == sha256 {
+                return Ok(Installed { already: true, prev: None });
+            }
+        }
+        let prev = match (keep_prev, old) {
+            (true, Ok(Some(old))) => Some(self.keep_previous(name, &old)?),
+            (true, Err(e)) => return Err(format!("cannot keep the previous binary: {e}")),
+            _ => None,
+        };
+        let pid = std::process::id();
+        let tmp = format!(".{name}-new-{pid}");
+        let undo = format!(".{name}-old-{pid}");
+        self.write_new(&tmp, bytes, 0o755)?;
+        // Hold the old entry under a temporary name until the new one reads
+        // back right, so a bad install can be undone.
+        self.unlink_if_present(&undo)?;
+        let had_old = match self.link_no_replace(name, &undo) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                let _ = self.unlink_if_present(&tmp);
+                return Err(format!("cannot hold the old binary: {e}"));
+            }
+        };
+        if let Err(e) = self.rename(&tmp, name) {
+            let _ = self.unlink_if_present(&tmp);
+            let _ = self.unlink_if_present(&undo);
+            return Err(e);
+        }
+        let checked = self.sync().and_then(|()| {
+            let (back, st) = self.read(name)?;
+            let got = doctor::sha256_hex(&back);
+            if got != sha256 {
+                return Err(format!("installed {} but read back sha256 {got}, expected {sha256}", self.path.join(name).display()));
+            }
+            if st.st_mode & 0o7777 != 0o755 || st.st_uid != euid() {
+                return Err(format!("{} has unexpected mode {:o} or owner {}", self.path.join(name).display(), st.st_mode & 0o7777, st.st_uid));
+            }
+            Ok(())
+        });
+        if let Err(e) = checked {
+            let restored = if had_old { self.rename(&undo, name).and_then(|()| self.sync()).is_ok() } else { self.unlink_if_present(name).is_ok() };
+            let _ = self.unlink_if_present(&undo);
+            return Err(if restored { format!("{e}; the previous {name} was put back") } else { format!("{e}; could not put the previous {name} back") });
+        }
+        self.unlink_if_present(&undo)?;
+        Ok(Installed { already: false, prev })
     }
 
     /// Make `name` a symlink to `target`, atomically replacing whatever is
@@ -552,6 +728,27 @@ fn leave_alone(link: &Path, parent: &Path) -> Option<String> {
 
 // ------------------------------------------------------------- the steps
 
+/// The root step as one fail-closed command line. Root never opens the
+/// build by path: the user's shell opens it and root's `install` reads it
+/// from standard input, into a root-only file (`0600`). The external
+/// `sha256sum -c` is the gate (the `--sha256` the binary checks itself is
+/// only a cross-check); only after it passes is the file made executable
+/// and run. Any failure removes the staged file.
+fn root_command(exe: &Path, bin_dir: &Path, hash: &str, op: &Op) -> String {
+    let staged = shq_path(&bin_dir.join(STAGED));
+    let mut run = format!("sudo {staged} self-install --system --sha256 {hash} --bin-dir {}", shq_path(bin_dir));
+    for (on, flag) in [(op.dev, " --dev"), (op.allow_downgrade, " --allow-downgrade"), (op.force_unknown_schema, " --force-unknown-schema")] {
+        if on {
+            run.push_str(flag);
+        }
+    }
+    format!(
+        "sudo install -m 0600 -o root -g root -T /dev/stdin {staged} < {} && echo {} | sudo sha256sum -c - && sudo chmod 0755 {staged} && {run} || {{ sudo rm -f {staged}; false; }}",
+        shq_path(exe),
+        shq(&format!("{hash}  {}", bin_dir.join(STAGED).display())),
+    )
+}
+
 fn read_self() -> Result<(PathBuf, Vec<u8>, String), RpcErr> {
     let path = std::fs::read_link("/proc/self/exe").map_err(|e| RpcErr::new("failed", 11, format!("cannot find this binary: {e}")))?;
     // Read through /proc/self/exe: the file this process runs, even if the
@@ -631,11 +828,24 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
         check_source(&repo, &build, op.dev)?
     };
 
-    // 2. Never install a binary older than a database it would serve.
-    let databases = check_databases(&known_databases(paths, &before), summonr_core::core::SCHEMA_VERSION, &build_info::label())?;
+    // 2. Never install a binary older than the one installed, or than a
+    // database it would serve. A database this user cannot read is checked
+    // again by the root step, when there is one.
+    let mut notes = Vec::new();
+    if !canonical_current {
+        notes.extend(check_downgrade(before.canonical_binary().and_then(|b| b.build.as_ref()), build_info::VERSION, op.allow_downgrade)?);
+    }
+    let needs_root = !canonical_current && SafeDir::open(&bin_dir, euid()).is_err();
+    let unknown = if op.force_unknown_schema {
+        Unknown::Forced
+    } else if needs_root {
+        Unknown::RootChecks
+    } else {
+        Unknown::Refuse
+    };
+    let databases = check_databases(&known_databases(paths, &before), summonr_core::core::SCHEMA_VERSION, &build_info::label(), unknown)?;
 
     let mut steps = Vec::new();
-    let mut notes = Vec::new();
     let mut root_commands = Vec::new();
     let would = if op.dry_run { "would " } else { "" };
 
@@ -649,22 +859,16 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
         }
         match SafeDir::open(&bin_dir, euid()) {
             Ok(dir) => {
-                if !op.dry_run {
-                    dir.install("summonr", &bytes, &hash, true).map_err(|e| RpcErr::new("failed", 11, e))?;
-                }
+                let kept = if op.dry_run { None } else { dir.install("summonr", &bytes, &hash, true).map_err(|e| RpcErr::new("failed", 11, e))?.prev };
                 steps.push(format!("{would}install {} (sha256 {})", canonical.display(), &hash[..12]));
+                if let Some(prev) = kept {
+                    steps.push(format!("kept the previous binary as {}", bin_dir.join(prev).display()));
+                }
             }
             Err(why) => {
                 pending_root = true;
                 notes.push(format!("{} is not this user's to write ({why})", bin_dir.display()));
-                let staged = bin_dir.join(STAGED);
-                root_commands.push(format!("sudo install -m 0755 -o root -g root -T {} {}", shq_path(&exe), shq_path(&staged)));
-                root_commands.push(format!("echo {} | sha256sum -c -", shq(&format!("{hash}  {}", staged.display()))));
-                let mut cmd = format!("sudo {} self-install --system --sha256 {hash} --bin-dir {}", shq_path(&staged), shq_path(&bin_dir));
-                if op.dev {
-                    cmd.push_str(" --dev");
-                }
-                root_commands.push(cmd);
+                root_commands.push(root_command(&exe, &bin_dir, &hash, op));
             }
         }
     }
@@ -737,7 +941,7 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     let after = if op.dry_run || pending_root { before } else { doctor::scan(&env) };
     let drifted = !pending_root && !after.problems.is_empty() && unit_commands.is_empty() && root_commands.is_empty();
     let next = if pending_root {
-        Some("run the root commands above, then run this same `summonr self-install` again to link the other copies".to_string())
+        Some("run the root command above, then run this same `summonr self-install` again to link the other copies".to_string())
     } else if !root_commands.is_empty() || !unit_commands.is_empty() {
         Some("run the commands above, then `summonr doctor` to confirm one binary everywhere".to_string())
     } else if !after.problems.is_empty() {
@@ -752,7 +956,7 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
         "databases": databases,
         "dry_run": op.dry_run,
         "steps": steps,
-        "root_note": "Run as root, in order (the hash check stops a swapped file):",
+        "root_note": "Run this one command (it stops at the first failure and removes the staged file). Root reads the build only through your shell's redirect, never by path; `sha256sum -c` is the gate that stops a swapped file, before root runs it:",
         "root_commands": root_commands,
         "unit_commands": unit_commands,
         "notes": notes,
@@ -788,14 +992,29 @@ fn root_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     let canonical = env.canonical.clone();
     let bin_dir = canonical.parent().expect("canonical has a parent").to_path_buf();
     let report = doctor::scan(&env);
-    let databases = check_databases(&known_databases(paths, &report), summonr_core::core::SCHEMA_VERSION, &build_info::label())?;
     let dir = SafeDir::open(&bin_dir, 0).map_err(|e| refuse(format!("unsafe install directory: {e}")))?;
     let mut steps = Vec::new();
+    let mut notes = Vec::new();
     let would = if op.dry_run { "would " } else { "" };
-    if !op.dry_run {
-        dir.install("summonr", &bytes, &hash, true).map_err(|e| RpcErr::new("failed", 11, e))?;
+    let current = report.canonical_binary().and_then(|b| b.sha256.as_deref()) == Some(hash.as_str())
+        && std::fs::symlink_metadata(&canonical).is_ok_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.file_type().is_file() && m.mode() & 0o7777 == 0o755 && m.uid() == euid()
+        });
+    let unknown = if op.force_unknown_schema { Unknown::Forced } else { Unknown::Refuse };
+    let databases = check_databases(&known_databases(paths, &report), summonr_core::core::SCHEMA_VERSION, &build_info::label(), unknown)?;
+    if current {
+        // A re-run: change nothing, so the kept previous binary stays the one
+        // from before the first run.
+        steps.push(format!("{} already holds this binary (sha256 {}); nothing to install", canonical.display(), &hash[..12]));
+    } else {
+        notes.extend(check_downgrade(report.canonical_binary().and_then(|b| b.build.as_ref()), build_info::VERSION, op.allow_downgrade)?);
+        let kept = if op.dry_run { None } else { dir.install("summonr", &bytes, &hash, true).map_err(|e| RpcErr::new("failed", 11, e))?.prev };
+        steps.push(format!("{would}install {} (sha256 {})", canonical.display(), &hash[..12]));
+        if let Some(prev) = kept {
+            steps.push(format!("kept the previous binary as {}", bin_dir.join(prev).display()));
+        }
     }
-    steps.push(format!("{would}install {} (sha256 {}, previous kept as summonr.prev)", canonical.display(), &hash[..12]));
     if exe.parent() == Some(bin_dir.as_path()) && exe.file_name().is_some_and(|n| n == STAGED) && !op.dry_run {
         dir.unlink_if_present(STAGED).map_err(|e| RpcErr::new("failed", 11, e))?;
         steps.push(format!("removed {}", exe.display()));
@@ -810,7 +1029,7 @@ fn root_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
         "steps": steps,
         "root_commands": [],
         "unit_commands": unit_commands,
-        "notes": [],
+        "notes": notes,
         "pending_root": false,
         "drifted": false,
         "next": "as your user, run `summonr self-install` again (from the same build) to link the other copies",
@@ -878,6 +1097,36 @@ mod tests {
     }
 
     #[test]
+    fn skip_worktree_and_assume_unchanged_edits_are_dirty() {
+        let fx = Fixture::new("src-hidden");
+        let (repo, build) = release_repo(&fx);
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            run(&repo, &["update-index", flag, "Cargo.toml"]);
+            std::fs::write(repo.join("Cargo.toml"), "summonr-EVIL").unwrap();
+            assert_eq!(run(&repo, &["status", "--porcelain"]), "", "git status hides the edit ({flag})");
+            let err = check_source(&repo, &build, false).unwrap_err();
+            assert!(err.message.contains("dirty tree") && err.message.contains("Cargo.toml"), "{flag}: {}", err.message);
+            run(&repo, &["update-index", &flag.replace("--", "--no-"), "Cargo.toml"]);
+            run(&repo, &["checkout", "-q", "--", "Cargo.toml"]);
+        }
+        assert!(check_source(&repo, &build, false).is_ok());
+    }
+
+    #[test]
+    fn git_runs_without_any_inherited_git_variable() {
+        // A uniquely named variable, so no other test's git calls change.
+        unsafe { std::env::set_var("GIT_SUMMONR_TEST_PROBE", "1") };
+        let cmd = crate::build_git::command(Path::new("/"));
+        let envs: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some())).collect();
+        unsafe { std::env::remove_var("GIT_SUMMONR_TEST_PROBE") };
+        assert!(envs.contains(&("GIT_SUMMONR_TEST_PROBE".to_string(), false)), "removed: {envs:?}");
+        for (key, set) in &envs {
+            assert!(!set || key == "GIT_OPTIONAL_LOCKS" || key == "GIT_NO_REPLACE_OBJECTS", "{key} set");
+        }
+        assert_eq!(crate::build_git::hidden_changes("H a\nS b\nh c\ns d\nM e\n"), ["b", "c", "d"]);
+    }
+
+    #[test]
     fn a_commit_off_master_is_refused() {
         let fx = Fixture::new("src-branch");
         let (repo, _) = release_repo(&fx);
@@ -924,11 +1173,86 @@ mod tests {
         header_db(&older, 20);
         header_db(&newer, 22);
         let dbs = vec![("user".to_string(), older.clone()), ("witness".to_string(), newer.clone()), ("none".into(), fx.root.join("c/summonr.db"))];
-        let err = check_databases(&dbs, 21, "0.6.0+abc").unwrap_err();
+        let err = check_databases(&dbs, 21, "0.6.0+abc", Unknown::Refuse).unwrap_err();
         assert_eq!(err.exit, 5);
         assert!(err.message.contains("refusing to downgrade") && err.message.contains("schema 22") && err.message.contains("0.6.0+abc"), "{}", err.message);
-        let ok = check_databases(&dbs[..1], 21, "x").unwrap();
+        let ok = check_databases(&dbs[..1], 21, "x", Unknown::Refuse).unwrap();
         assert_eq!(ok[0]["migrates"], true);
+    }
+
+    #[test]
+    fn a_database_whose_schema_cannot_be_read_refuses_the_install() {
+        let fx = Fixture::new("unknown-schema");
+        let db = fx.root.join("a/state/summonr.db");
+        header_db(&db, 20);
+        // A WAL that is not one: the schema is unknown.
+        std::fs::write(format!("{}-wal", db.display()), b"garbage garbage garbage garbage garbage").unwrap();
+        let dbs = vec![("witness".to_string(), db)];
+        let err = check_databases(&dbs, 21, "x", Unknown::Refuse).unwrap_err();
+        assert_eq!(err.exit, 5);
+        assert!(err.message.contains("cannot tell the schema") && err.message.contains("--force-unknown-schema"), "{}", err.message);
+        let noted = check_databases(&dbs, 21, "x", Unknown::RootChecks).unwrap();
+        assert_eq!(noted[0]["checked_by"], "the root step");
+        let forced = check_databases(&dbs, 21, "x", Unknown::Forced).unwrap();
+        assert_eq!(forced[0]["forced"], true);
+    }
+
+    #[test]
+    fn an_older_version_never_replaces_a_newer_installed_binary() {
+        let installed = |v: &str| build_info::Embedded { version: v.into(), sha: "a".repeat(40), channel: "release".into(), dirty: false };
+        let err = check_downgrade(Some(&installed("0.6.1")), "0.6.0", false).unwrap_err();
+        assert_eq!(err.exit, 5);
+        assert!(err.message.contains("refusing to downgrade") && err.message.contains("--allow-downgrade"), "{}", err.message);
+        // Numeric, not text: 0.10.0 is newer than 0.9.0.
+        assert!(check_downgrade(Some(&installed("0.10.0")), "0.9.0", false).is_err());
+        assert_eq!(check_downgrade(Some(&installed("0.9.0")), "0.10.0", false).unwrap(), None);
+        assert_eq!(check_downgrade(Some(&installed("0.6.0")), "0.6.0", false).unwrap(), None);
+        assert!(check_downgrade(Some(&installed("0.6.1")), "0.6.0", true).unwrap().unwrap().contains("downgrading"));
+        // No marker: older than 0.6.0, where the marker was introduced.
+        assert_eq!(check_downgrade(None, "0.6.0", false).unwrap(), None);
+    }
+
+    #[test]
+    fn the_root_command_is_one_fail_closed_line_that_never_opens_the_build_as_root() {
+        let op = crate::grammar::parse(&["self-install".to_string()]).unwrap();
+        let cmd = root_command(Path::new("/home/a b/summonr"), Path::new("/usr/local/bin"), &"c".repeat(64), &op);
+        let staged = "/usr/local/bin/.summonr-staged";
+        let expected = format!(
+            "sudo install -m 0600 -o root -g root -T /dev/stdin {staged} < '/home/a b/summonr' && echo '{h}  {staged}' | sudo sha256sum -c - && sudo chmod 0755 {staged} && sudo {staged} self-install --system --sha256 {h} --bin-dir /usr/local/bin || {{ sudo rm -f {staged}; false; }}",
+            h = "c".repeat(64)
+        );
+        assert_eq!(cmd, expected);
+        // Run it with stand-ins for sudo, install, sha256sum and chmod: a
+        // failed hash check stops before chmod and the run, and removes the
+        // staged file.
+        let fx = Fixture::new("rootcmd");
+        let bin = fx.dir("fake");
+        let log = fx.root.join("log");
+        for (name, body) in [
+            ("sudo", "\"$@\""),
+            ("install", "echo install >> \"$LOG\"; cat > \"${9}\""),
+            ("sha256sum", "echo sha256sum >> \"$LOG\"; exit 1"),
+            ("chmod", "echo chmod >> \"$LOG\""),
+            ("rm", "echo rm \"$@\" >> \"$LOG\""),
+        ] {
+            let f = bin.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let src = fx.root.join("build");
+        std::fs::write(&src, b"x").unwrap();
+        let dir = fx.dir("dest");
+        let cmd = root_command(&src, &dir, &"c".repeat(64), &op);
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("LOG", &log)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "a failed hash check fails the whole command");
+        let steps = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(steps.lines().collect::<Vec<_>>(), ["install", "sha256sum", &format!("rm -f {}", dir.join(STAGED).display())], "{steps}");
     }
 
     #[test]
@@ -938,18 +1262,64 @@ mod tests {
         std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let dir = SafeDir::open(&dir_path, euid()).unwrap();
         let old = b"old binary".to_vec();
-        dir.install("summonr", &old, &doctor::sha256_hex(&old), true).unwrap();
+        assert_eq!(dir.install("summonr", &old, &doctor::sha256_hex(&old), true).unwrap(), Installed { already: false, prev: None });
         let new = b"new binary".to_vec();
-        dir.install("summonr", &new, &doctor::sha256_hex(&new), true).unwrap();
+        let prev = format!("summonr.prev-{}", &doctor::sha256_hex(&old)[..12]);
+        let got = dir.install("summonr", &new, &doctor::sha256_hex(&new), true).unwrap();
+        assert_eq!(got, Installed { already: false, prev: Some(prev.clone()) });
         assert_eq!(std::fs::read(dir_path.join("summonr")).unwrap(), new);
-        assert_eq!(std::fs::read(dir_path.join("summonr.prev")).unwrap(), old);
+        assert_eq!(std::fs::read(dir_path.join(&prev)).unwrap(), old);
         assert_eq!(std::fs::metadata(dir_path.join("summonr")).unwrap().permissions().mode() & 0o7777, 0o755);
-        // A wrong expected hash fails after writing and says so.
+        // A re-run with the same binary changes nothing: the previous binary
+        // is still the old one, not the new one.
+        assert_eq!(dir.install("summonr", &new, &doctor::sha256_hex(&new), true).unwrap(), Installed { already: true, prev: None });
+        assert_eq!(std::fs::read(dir_path.join(&prev)).unwrap(), old);
+        // A third binary keeps the second under its own name; the first stays.
+        let third = b"third binary".to_vec();
+        dir.install("summonr", &third, &doctor::sha256_hex(&third), true).unwrap();
+        assert_eq!(std::fs::read(dir_path.join(&prev)).unwrap(), old);
+        assert_eq!(std::fs::read(dir_path.join(format!("summonr.prev-{}", &doctor::sha256_hex(&new)[..12]))).unwrap(), new);
+        // A wrong expected hash fails after writing, says so, and puts the
+        // previous binary back.
         let err = dir.install("summonr", b"x", &"0".repeat(64), false).unwrap_err();
-        assert!(err.contains("read back"), "{err}");
+        assert!(err.contains("read back") && err.contains("put back"), "{err}");
+        assert_eq!(std::fs::read(dir_path.join("summonr")).unwrap(), third);
         // No temporary files are left behind.
         let names: Vec<String> = std::fs::read_dir(&dir_path).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(names.iter().all(|n| !n.starts_with('.')), "{names:?}");
+    }
+
+    #[test]
+    fn a_symlinked_canonical_keeps_the_bytes_it_reached() {
+        let fx = Fixture::new("install-link");
+        let dir_path = fx.dir("bin");
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = SafeDir::open(&dir_path, euid()).unwrap();
+        let elsewhere = fx.root.join("cargo-summonr");
+        let old = b"\x7fELF old binary".to_vec();
+        std::fs::write(&elsewhere, &old).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir_path.join("summonr")).unwrap();
+        let new = b"new binary".to_vec();
+        let got = dir.install("summonr", &new, &doctor::sha256_hex(&new), true).unwrap();
+        let prev = format!("summonr.prev-{}", &doctor::sha256_hex(&old)[..12]);
+        assert_eq!(got.prev.as_deref(), Some(prev.as_str()));
+        let meta = std::fs::symlink_metadata(dir_path.join(&prev)).unwrap();
+        assert!(meta.file_type().is_file(), "a copy of the bytes, not the link");
+        assert_eq!(std::fs::read(dir_path.join(&prev)).unwrap(), old);
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), old, "the link target is untouched");
+        // A link to a private or non-binary file is never copied.
+        let secret = fx.root.join("secret");
+        std::fs::write(&secret, b"\x7fELF private").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let other = fx.dir("bin2");
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&secret, other.join("summonr")).unwrap();
+        let dir2 = SafeDir::open(&other, euid()).unwrap();
+        let err = dir2.install("summonr", &new, &doctor::sha256_hex(&new), true).unwrap_err();
+        assert!(err.contains("world-readable"), "{err}");
+        let names: Vec<String> = std::fs::read_dir(&other).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["summonr"], "nothing copied, no temporaries");
     }
 
     #[test]

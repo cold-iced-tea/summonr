@@ -34,20 +34,18 @@ cargo build --release --locked -j 4
 ./target/release/summonr self-install
 ```
 
-It refuses to install unless the binary was built from a clean checkout (no modified, staged or untracked files) at a commit tagged `v<crate version>` on `origin/master`. To install anything else, pass `--dev`: the build is then marked dev in its version (`summonr 0.6.0-dev (…, dirty, …)`), so it can never pass for a release. It also refuses when a state database it would serve is at a newer schema than the binary (a downgrade).
+It refuses to install unless the binary was built from a clean checkout (no modified, staged or untracked files) at a commit tagged `v<crate version>` on `origin/master`. To install anything else, pass `--dev`: the build is then marked dev in its version (`summonr 0.6.0-dev (…, dirty, …)`), so it can never pass for a release. It also refuses when a state database it would serve is at a newer schema than the binary (a downgrade), or its schema cannot be read (a newer writer may have left its pages in the `-wal` file, which is read too; `--force-unknown-schema` overrides when you know it is not newer), and when the installed binary is a newer version than this one (`--allow-downgrade` overrides). The release check runs git with every `GIT_*` variable cleared and counts skip-worktree and assume-unchanged files as changes.
 
-`self-install` never runs as root and never calls `sudo`. When the canonical directory belongs to root, it prints the exact commands instead, and you run them yourself:
+`self-install` never runs as root and never calls `sudo`. When the canonical directory belongs to root, it prints the exact command instead, and you run it yourself:
 
 ```console
 $ ./target/release/summonr self-install
-Run as root, in order (the hash check stops a swapped file):
-  sudo install -m 0755 -o root -g root -T /home/alice/summonr/target/release/summonr /usr/local/bin/.summonr-staged
-  echo '3f1c…  /usr/local/bin/.summonr-staged' | sha256sum -c -
-  sudo /usr/local/bin/.summonr-staged self-install --system --sha256 3f1c… --bin-dir /usr/local/bin
-next: run the root commands above, then run this same `summonr self-install` again to link the other copies
+Run this one command (it stops at the first failure and removes the staged file). …
+  sudo install -m 0600 -o root -g root -T /dev/stdin /usr/local/bin/.summonr-staged < /home/alice/summonr/target/release/summonr && echo '3f1c…  /usr/local/bin/.summonr-staged' | sudo sha256sum -c - && sudo chmod 0755 /usr/local/bin/.summonr-staged && sudo /usr/local/bin/.summonr-staged self-install --system --sha256 3f1c… --bin-dir /usr/local/bin || { sudo rm -f /usr/local/bin/.summonr-staged; false; }
+next: run the root command above, then run this same `summonr self-install` again to link the other copies
 ```
 
-The root step copies the build into the root-owned directory first, checks its hash with `sha256sum` before root executes it, and then writes only `/usr/local/bin/summonr`: through directory handles that never follow symlinks, into a directory only root can write, via an exclusive temporary file and an atomic rename, and it reads the result back to check the hash. The previous binary is kept as `summonr.prev`. It runs no git, no build and no links as root. Run the same `self-install` again as your user to link the other copies. Systemd units that start summonr from another path get exact drop-in commands to run.
+Root never opens the build by its path: your shell opens it, and root's `install` reads it from standard input into a root-only file (`0600`). The external `sha256sum -c` is the gate; only after it passes is the file made executable and run. (The `--sha256` the root step checks against its own bytes is a cross-check, not a gate: a swapped binary would check itself.) The root step then writes only `/usr/local/bin/summonr`: through directory handles that never follow symlinks, into a directory only root can write, via an exclusive temporary file and an atomic rename, and it reads the result back to check the hash (and puts the previous binary back if that fails). It does nothing when `/usr/local/bin/summonr` already is this binary. The previous binary is kept as `summonr.prev-<its sha256, 12 digits>`, which is never overwritten, so a second run keeps the first run's previous binary; when the canonical path was a symlink, the binary it reached is copied. It runs no git, no build and no links as root. Run the same `self-install` again as your user to link the other copies. Systemd units that start summonr from another path get exact drop-in commands to run.
 
 `--dry-run` shows what would happen. On a machine without a system service you can keep everything in your home: `./target/release/summonr self-install --bin-dir ~/.local/bin`.
 

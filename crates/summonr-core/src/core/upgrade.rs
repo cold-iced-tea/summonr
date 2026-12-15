@@ -87,7 +87,12 @@ pub(super) fn backup_before_migration(db: &Connection, paths: &Paths) -> Result<
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+') { c } else { '_' })
         .collect();
-    let path = dir.join(format!("summonr-schema{current}-{writer}-{}.db", now_ms()));
+    let name = format!("summonr-schema{current}-{writer}-{}.db", now_ms());
+    let path = dir.join(&name);
+    // The copy is made under a `.partial` name and gets its final name only
+    // after it verifies and is on disk: an interrupted backup never looks
+    // like a real one.
+    let partial = dir.join(format!("{name}.partial"));
     // Create the file ourselves (owner-only, never through a symlink), then
     // let SQLite fill it: VACUUM INTO accepts an existing empty file.
     std::fs::OpenOptions::new()
@@ -95,25 +100,67 @@ pub(super) fn backup_before_migration(db: &Connection, paths: &Paths) -> Result<
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|e| format!("cannot create the backup {}: {e}", path.display()))?;
-    let target = path
+        .open(&partial)
+        .map_err(|e| format!("cannot create the backup {}: {e}", partial.display()))?;
+    match fill_and_verify_backup(db, &partial, &path, current) {
+        Ok(()) => Ok(Some(path)),
+        Err(e) => {
+            remove_partial(&partial);
+            Err(e)
+        }
+    }
+}
+
+/// Remove an unfinished backup and any journal SQLite left beside it.
+fn remove_partial(partial: &Path) {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", partial.display()));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: make the backup check fail after the copy is written.
+    static FAIL_BACKUP_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn fill_and_verify_backup(db: &Connection, partial: &Path, path: &Path, current: i64) -> Result<(), String> {
+    let target = partial
         .to_str()
-        .ok_or_else(|| format!("backup path is not UTF-8: {}", path.display()))?;
+        .ok_or_else(|| format!("backup path is not UTF-8: {}", partial.display()))?;
     db.execute("VACUUM INTO ?1", [target])
         .map_err(|e| format!("cannot back up the state database to {target}: {e}"))?;
-    let copy = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("cannot open the backup {target}: {e}"))?;
-    let copied = user_version(&copy)?;
-    let check: String = copy
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))
-        .map_err(|e| format!("cannot check the backup {target}: {e}"))?;
-    if copied != current || check != "ok" {
-        return Err(format!(
-            "the backup {target} did not verify (schema {copied}, check {check}); nothing was migrated"
-        ));
+    {
+        let copy = Connection::open_with_flags(partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("cannot open the backup {target}: {e}"))?;
+        let copied = user_version(&copy)?;
+        let check: String = copy
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .map_err(|e| format!("cannot check the backup {target}: {e}"))?;
+        #[cfg(test)]
+        let check = if FAIL_BACKUP_CHECK.with(|f| f.get()) { "injected failure".to_string() } else { check };
+        if copied != current || check != "ok" {
+            return Err(format!(
+                "the backup {target} did not verify (schema {copied}, check {check}); nothing was migrated"
+            ));
+        }
     }
-    Ok(Some(path))
+    let hot = PathBuf::from(format!("{target}-journal"));
+    if hot.exists() {
+        return Err(format!("the backup {target} still has a journal beside it; nothing was migrated"));
+    }
+    std::fs::File::open(partial)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("cannot sync the backup {target}: {e}"))?;
+    // A hard link never replaces an existing file; then drop the partial name.
+    std::fs::hard_link(partial, path)
+        .map_err(|e| format!("cannot name the backup {}: {e}", path.display()))?;
+    std::fs::remove_file(partial).map_err(|e| format!("cannot remove {target}: {e}"))?;
+    let dir = path.parent().ok_or("backup has no directory")?;
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("cannot sync {}: {e}", dir.display()))?;
+    Ok(())
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -179,6 +226,10 @@ pub fn migrate_offline(paths: &Paths) -> Result<MigrateReport, String> {
         return Err(format!("migration ended at schema {to}, expected {SCHEMA_VERSION}"));
     }
     record_writer(&db)?;
+    // The same owner-only modes a core start enforces.
+    for suffix in ["", "-wal", "-shm"] {
+        crate::util::tighten_private_file(Path::new(&format!("{}{suffix}", db_path.display())))?;
+    }
     drop(lock);
     Ok(MigrateReport {
         database: db_path.display().to_string(),
@@ -193,34 +244,100 @@ pub fn migrate_offline(paths: &Paths) -> Result<MigrateReport, String> {
 /// Read a state database's schema version from its file header, without
 /// SQLite: nothing is written and no `-wal`/`-shm` file is created, so this
 /// is safe on another user's database (for example as root before an
-/// install). `None` when there is no database. A crashed core may leave a
-/// newer version in the WAL; the core's own check at startup still applies.
+/// install). `None` when there is no database.
+///
+/// A writer that stopped without a checkpoint leaves its newest pages in the
+/// `-wal` file, so the WAL is read too: the answer is the highest version in
+/// the main header or in any page-1 frame of the current WAL generation
+/// (committed or not, so a half-done upgrade by a newer writer still counts).
+/// A WAL that exists but cannot be read or parsed is an error, never ignored.
 pub fn state_schema_from_header(db_path: &Path) -> Result<Option<i64>, String> {
+    let Some(file) = open_plain(db_path)? else { return Ok(None) };
+    let len = file.metadata().map_err(|e| format!("cannot read {}: {e}", db_path.display()))?.len();
+    let mut version = 0i64;
+    if len > 0 {
+        let mut header = [0u8; 100];
+        (&file)
+            .take(100)
+            .read_exact(&mut header)
+            .map_err(|e| format!("cannot read the header of {}: {e}", db_path.display()))?;
+        if &header[..16] != b"SQLite format 3\0" {
+            return Err(format!("{} is not an SQLite database", db_path.display()));
+        }
+        version = header_user_version(&header);
+    }
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    if let Some(wal) = open_plain(&wal_path)? {
+        if let Some(v) = wal_user_version(&wal).map_err(|e| format!("{}: {e}", wal_path.display()))? {
+            version = version.max(v);
+        }
+    }
+    Ok(Some(version))
+}
+
+fn header_user_version(page1: &[u8]) -> i64 {
+    i64::from(i32::from_be_bytes([page1[60], page1[61], page1[62], page1[63]]))
+}
+
+/// Open a regular file for reading without following a symlink or blocking
+/// on a FIFO. `None` when it does not exist.
+fn open_plain(path: &Path) -> Result<Option<std::fs::File>, String> {
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(db_path)
+        .open(path)
     {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read {}: {e}", db_path.display())),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let meta = file.metadata().map_err(|e| format!("cannot read {}: {e}", db_path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if !meta.is_file() {
-        return Err(format!("{} is not a regular file", db_path.display()));
+        return Err(format!("{} is not a regular file", path.display()));
     }
-    if meta.len() == 0 {
-        return Ok(Some(0));
+    Ok(Some(file))
+}
+
+/// The highest `user_version` in any page-1 frame of a WAL file whose salts
+/// match the WAL header (the current generation). `None` when the WAL is
+/// empty or holds no page 1.
+fn wal_user_version(wal: &std::fs::File) -> Result<Option<i64>, String> {
+    use std::os::unix::fs::FileExt;
+    let len = wal.metadata().map_err(|e| format!("cannot read: {e}"))?.len();
+    if len == 0 {
+        return Ok(None);
     }
-    let mut header = [0u8; 100];
-    file.take(100)
-        .read_exact(&mut header)
-        .map_err(|e| format!("cannot read the header of {}: {e}", db_path.display()))?;
-    if &header[..16] != b"SQLite format 3\0" {
-        return Err(format!("{} is not an SQLite database", db_path.display()));
+    let mut header = [0u8; 32];
+    wal.read_exact_at(&mut header, 0).map_err(|e| format!("cannot read the WAL header: {e}"))?;
+    let be = |b: &[u8], at: usize| u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    if !matches!(be(&header, 0), 0x377f_0682 | 0x377f_0683) {
+        return Err("not an SQLite WAL file".into());
     }
-    let v = i32::from_be_bytes([header[60], header[61], header[62], header[63]]);
-    Ok(Some(i64::from(v)))
+    let page_size = match be(&header, 8) {
+        1 => 65536u64,
+        n if (512..=32768).contains(&n) && n.is_power_of_two() => u64::from(n),
+        n => return Err(format!("WAL page size {n} is invalid")),
+    };
+    let (salt1, salt2) = (be(&header, 16), be(&header, 20));
+    let frame = 24 + page_size;
+    let mut best = None;
+    let mut at = 32u64;
+    let mut fh = [0u8; 24];
+    let mut first = [0u8; 100];
+    while at + frame <= len {
+        wal.read_exact_at(&mut fh, at).map_err(|e| format!("cannot read a WAL frame: {e}"))?;
+        if be(&fh, 8) != salt1 || be(&fh, 12) != salt2 {
+            // A frame from an earlier generation: the current log ends here.
+            break;
+        }
+        if be(&fh, 0) == 1 {
+            wal.read_exact_at(&mut first, at + 24).map_err(|e| format!("cannot read a WAL frame: {e}"))?;
+            let v = header_user_version(&first);
+            best = Some(best.map_or(v, |b: i64| b.max(v)));
+        }
+        at += frame;
+    }
+    Ok(best)
 }
 
 #[cfg(test)]
@@ -260,6 +377,70 @@ mod tests {
         assert_eq!(names.len(), 1, "only the database itself: {names:?}");
         std::fs::write(paths.state.join("not.db"), b"hello, this is not sqlite at all, not at all, not at all, not at all, not at all, not at all").unwrap();
         assert!(state_schema_from_header(&paths.state.join("not.db")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A database whose newest version sits only in its WAL, as a writer
+    /// killed before a checkpoint leaves it: copy the files while the writer
+    /// still holds them.
+    #[test]
+    fn header_read_sees_a_newer_version_left_in_the_wal() {
+        let (dir, paths) = home();
+        let live = dir.join("live.db");
+        let db = Connection::open(&live).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t (v INTEGER);").unwrap();
+        db.pragma_update(None, "wal_checkpoint", "TRUNCATE").unwrap();
+        db.pragma_update(None, "user_version", 20).unwrap();
+        db.pragma_update(None, "wal_checkpoint", "TRUNCATE").unwrap();
+        db.pragma_update(None, "user_version", 99).unwrap();
+        std::fs::copy(&live, paths.db()).unwrap();
+        std::fs::copy(format!("{}-wal", live.display()), format!("{}-wal", paths.db().display())).unwrap();
+        drop(db);
+        // The main file alone says 20; the WAL says 99.
+        let mut header = [0u8; 100];
+        std::fs::File::open(paths.db()).unwrap().read_exact(&mut header).unwrap();
+        assert_eq!(header_user_version(&header), 20);
+        assert_eq!(state_schema_from_header(&paths.db()).unwrap(), Some(99));
+        // A WAL that cannot be read is an error, not a pass.
+        let wal = PathBuf::from(format!("{}-wal", paths.db().display()));
+        std::fs::write(&wal, b"not a wal file, not a wal file, not a wal file").unwrap();
+        assert!(state_schema_from_header(&paths.db()).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_backup_that_fails_its_check_leaves_nothing_named_like_a_backup() {
+        let (dir, paths) = home();
+        one_schema_behind(&paths);
+        FAIL_BACKUP_CHECK.with(|f| f.set(true));
+        let err = migrate_offline(&paths).unwrap_err();
+        FAIL_BACKUP_CHECK.with(|f| f.set(false));
+        assert!(err.contains("did not verify"), "{err}");
+        let left: Vec<_> = std::fs::read_dir(paths.state.join("backups")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "no backup, partial or journal left: {left:?}");
+        let db = Connection::open(paths.db()).unwrap();
+        assert_eq!(user_version(&db).unwrap(), SCHEMA_VERSION - 1, "nothing migrated");
+        drop(db);
+        // A later run makes one verified backup and no partial.
+        let report = migrate_offline(&paths).unwrap();
+        let names: Vec<String> = std::fs::read_dir(paths.state.join("backups"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].ends_with(".db") && !names[0].contains("partial"), "{names:?}");
+        assert!(report.backup.unwrap().ends_with(&names[0]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrate_tightens_the_database_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, paths) = home();
+        one_schema_behind(&paths);
+        std::fs::set_permissions(paths.db(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        migrate_offline(&paths).unwrap();
+        assert_eq!(std::fs::metadata(paths.db()).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(dir);
     }
 

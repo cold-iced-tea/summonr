@@ -106,10 +106,12 @@ fn dev_self_install_installs_one_binary_and_links_the_stale_copy() {
     private_dir(&local);
     std::fs::write(local.join("summonr"), b"\x7fELF a stale copy").unwrap();
     let path = format!("{}:/usr/bin:/bin", local.display());
+    // This machine's own system units may name state databases this user
+    // cannot read; that refusal has its own test below.
     let out = home
         .cmd()
         .env("PATH", &path)
-        .args(["self-install", "--dev", "--bin-dir", bin.to_str().unwrap(), "--json"])
+        .args(["self-install", "--dev", "--force-unknown-schema", "--bin-dir", bin.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
     let body: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
@@ -126,12 +128,46 @@ fn dev_self_install_installs_one_binary_and_links_the_stale_copy() {
     let again = home
         .cmd()
         .env("PATH", &path)
-        .args(["self-install", "--dev", "--bin-dir", bin.to_str().unwrap(), "--json"])
+        .args(["self-install", "--dev", "--force-unknown-schema", "--bin-dir", bin.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
     let body: Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(body["data"]["canonical"]["current"], true, "{body}");
     assert!(!body["data"]["steps"].to_string().contains("link "), "{body}");
+}
+
+#[test]
+fn self_install_refuses_a_database_it_cannot_read() {
+    let home = CliHome::new("summonr-selfinstall-unreadable");
+    if version_json(&home)["channel"] == "release" || unsafe { libc::geteuid() } == 0 {
+        return; // A release build refuses on the source check first; root reads everything.
+    }
+    let bin = home.join("canon");
+    private_dir(&bin);
+    // A user unit whose state database this user cannot read.
+    let other = home.join("service-home");
+    sqlite_at_schema(&other.join("state/summonr.db"), 1);
+    std::fs::set_permissions(other.join("state/summonr.db"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let units = home.join(".config/systemd/user");
+    std::fs::create_dir_all(&units).unwrap();
+    std::fs::write(
+        units.join("summonr-test.service"),
+        format!("[Service]\nEnvironment=SUMMONR_HOME={}\nExecStart={}/summonr core\n", other.display(), bin.display()),
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["self-install", "--dev", "--bin-dir", bin.to_str().unwrap(), "--json"];
+        args.extend(extra);
+        let out = home.cmd().env("XDG_CONFIG_HOME", home.join(".config")).args(&args).output().unwrap();
+        (out.status.code().unwrap(), serde_json::from_slice::<Value>(&out.stdout).unwrap())
+    };
+    let (code, body) = run(&[]);
+    assert_eq!(code, 5, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("cannot tell the schema"), "{body}");
+    assert!(!bin.join("summonr").exists(), "nothing installed");
+    let (code, body) = run(&["--force-unknown-schema"]);
+    assert!(code == 0 || code == 12, "{body}");
+    assert!(bin.join("summonr").exists());
 }
 
 #[test]

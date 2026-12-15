@@ -631,8 +631,8 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "self-install",
-        usage: "self-install [--dev] [--repo PATH] [--bin-dir DIR] [--dry-run] [--json] | self-install --system --sha256 HEX [--bin-dir DIR] [--dev] [--dry-run]",
-        flags: &["--dev", "--repo", "--bin-dir", "--system", "--sha256", "--dry-run", "--json"],
+        usage: "self-install [--dev] [--repo PATH] [--bin-dir DIR] [--allow-downgrade] [--force-unknown-schema] [--dry-run] [--json] | self-install --system --sha256 HEX [--bin-dir DIR] [--dev] [--allow-downgrade] [--force-unknown-schema] [--dry-run]",
+        flags: &["--dev", "--repo", "--bin-dir", "--system", "--sha256", "--allow-downgrade", "--force-unknown-schema", "--dry-run", "--json"],
         examples: &[
             "cargo build --release --locked -j 4 && ./target/release/summonr self-install",
             "sudo ./target/release/summonr self-install --system --sha256 HEX",
@@ -643,7 +643,7 @@ const SPECS: &[Spec] = &[
             ("steps", "what was done, or with --dry-run what would be done"),
             ("root_commands", "exact commands the owner must run as root, in order"),
         ],
-        exits: &[(2, "refused: dirty tree, not a tagged master commit, hash mismatch, unsafe path"), (5, "refused: the state database is newer than this binary")],
+        exits: &[(2, "refused: dirty tree, not a tagged master commit, hash mismatch, unsafe path"), (5, "refused: a state database is newer than this binary or its schema cannot be read, or the installed binary is a newer version")],
     },
     Spec {
         verb: "mcp",

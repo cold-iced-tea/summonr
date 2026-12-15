@@ -6,32 +6,28 @@
 //! carries the tag `v<crate version>`, HEAD is on `origin/master`, and
 //! `SUMMONR_DEV_BUILD` is not set. Anything else is a *dev* build, and its
 //! version says so. Nothing here can make a dirty or off-master build look
-//! like a release.
+//! like a release: git runs with every `GIT_*` variable cleared (so
+//! `GIT_DIR`/`GIT_WORK_TREE` cannot point it at another checkout), and
+//! skip-worktree or assume-unchanged entries count as dirty.
+//!
+//! "On origin/master" and "tagged" are facts about this checkout's refs. The
+//! hall installs only CI-built release artifacts (`release.yml`), whose
+//! checkout comes from the pushed tag.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+#[path = "src/build_git.rs"]
+mod build_git;
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .ok()?;
+    let out = build_git::command(dir).args(args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .status()
-        .is_ok_and(|s| s.success())
+    build_git::command(dir).args(args).status().is_ok_and(|s| s.success())
 }
 
 fn main() {
@@ -44,6 +40,9 @@ fn main() {
         println!("cargo:rerun-if-changed={}", root.join(p).display());
     }
     println!("cargo:rerun-if-env-changed=SUMMONR_DEV_BUILD");
+    for var in build_git::GIT_ENV {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
     if let Some(git_dir) = git(&root, &["rev-parse", "--absolute-git-dir"]) {
         let git_dir = PathBuf::from(git_dir);
         let common = git(&root, &["rev-parse", "--git-common-dir"])
@@ -58,9 +57,12 @@ fn main() {
         .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .unwrap_or_else(|| "unknown".into());
     let known = sha != "unknown";
+    // Skip-worktree and assume-unchanged entries hide edits from `git
+    // status`, so any such entry makes the tree dirty.
     let dirty = !known
         || git(&root, &["status", "--porcelain=v1", "--untracked-files=normal"])
-            .is_none_or(|s| !s.is_empty());
+            .is_none_or(|s| !s.is_empty())
+        || git(&root, &["ls-files", "-v"]).is_none_or(|s| !build_git::hidden_changes(&s).is_empty());
     let tag = format!("v{version}");
     let tagged = known
         && git(&root, &["tag", "--points-at", "HEAD"])
