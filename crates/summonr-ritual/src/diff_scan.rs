@@ -1035,6 +1035,78 @@ struct FileState {
     context_ranges: Option<Ranges>,
     hunks: usize,
     added: usize,
+    modes: Modes,
+}
+
+/// The mode headers of one section, kept apart so that a conflict between
+/// them is seen instead of one silently winning.
+#[derive(Default)]
+struct Modes {
+    old: Option<u32>,
+    new: Option<u32>,
+    new_file: Option<u32>,
+    deleted: Option<u32>,
+    index: Option<u32>,
+}
+
+const SYMLINK_MODE: u32 = 0o120_000;
+const GITLINK_MODE: u32 = 0o160_000;
+
+fn parse_mode(raw: &str) -> Option<u32> {
+    let mode = u32::from_str_radix(raw, 8).ok()?;
+    (raw.len() == 6
+        && matches!(
+            mode,
+            0o100_644 | 0o100_755 | 0o100_664 | SYMLINK_MODE | GITLINK_MODE
+        ))
+    .then_some(mode)
+}
+
+/// `index HEX..HEX[ MODE]`, with single spaces only.
+fn parse_index(value: &str) -> Option<Option<u32>> {
+    let mut parts = value.split(' ');
+    let range = parts.next()?;
+    let mode = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let (a, b) = range.split_once("..")?;
+    let hex = |h: &str| (1..=64).contains(&h.len()) && h.bytes().all(|c| c.is_ascii_hexdigit());
+    if !hex(a) || !hex(b) {
+        return None;
+    }
+    match mode {
+        None => Some(None),
+        Some(m) => parse_mode(m).map(Some),
+    }
+}
+
+/// Where the parser is between sections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Outside {
+    /// Before the first section, or after an mbox `From ` line: commit
+    /// message, mail headers and diffstat.
+    #[default]
+    Fresh,
+    /// After a section: only blank lines, separators and section starts.
+    Between,
+    /// After `-- `: one signature line.
+    Signature,
+}
+
+/// A line GNU `patch` would read as the start of a normal diff, an ed
+/// script or a context diff. git ignores these; GNU patch applies them.
+fn is_gnu_hunk_start(line: &str) -> bool {
+    if line.starts_with("*** ") || line.starts_with("********") {
+        return true;
+    }
+    let b = line.as_bytes();
+    if !b.first().is_some_and(u8::is_ascii_digit) {
+        return false;
+    }
+    b.iter()
+        .find(|c| !(c.is_ascii_digit() || **c == b','))
+        .is_some_and(|c| matches!(c, b'a' | b'c' | b'd'))
 }
 
 struct Hunk {
@@ -1044,6 +1116,13 @@ struct Hunk {
     removed_guards: usize,
     added_guards: usize,
     first_removal_line: Option<u64>,
+    /// The last line kind seen: b' ', b'+', b'-', b'\\', or 0 for none.
+    prev: u8,
+    /// A `\ No newline` marker ended this side; no more of its lines may follow.
+    closed_old: bool,
+    closed_new: bool,
+    /// The hunk starts at line 1, so lexing from it starts in code.
+    start_known: bool,
 }
 
 struct Scanner<'a> {
@@ -1059,8 +1138,7 @@ struct Scanner<'a> {
     scanned_lines: usize,
     file: Option<FileState>,
     hunk: Option<Hunk>,
-    /// A hunk just ended; one `\ No newline` marker may still follow.
-    marker_allowed: bool,
+    outside: Outside,
     context_memo: std::collections::HashMap<String, Option<Ranges>>,
     context_bytes: usize,
     stop: bool,
@@ -1109,7 +1187,7 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
         scanned_lines: 0,
         file: None,
         hunk: None,
-        marker_allowed: false,
+        outside: Outside::Fresh,
         context_memo: std::collections::HashMap::new(),
         context_bytes: 0,
         stop: false,
@@ -1235,8 +1313,10 @@ impl Scanner<'_> {
         }
     }
 
-    /// Before the first section, or after a section's trailer: commit
-    /// message, diffstat and mail text, none of it read.
+    /// Outside any section. Before the first one (and after an mbox `From `
+    /// line) commit message, mail headers and diffstat are skipped; between
+    /// sections only blank lines, separators, a signature and section starts
+    /// may appear. Nothing GNU patch would apply is ever skipped.
     fn preamble_line(&mut self, line: &str) {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             self.start_git_section(rest);
@@ -1246,7 +1326,39 @@ impl Scanner<'_> {
             self.bad("hunk_without_file");
         } else if line.starts_with("+++ ") {
             self.bad("header_out_of_order");
+        } else if is_gnu_hunk_start(line) {
+            self.bad("unsupported_format");
+        } else {
+            match self.outside {
+                Outside::Fresh => {}
+                Outside::Signature => self.outside = Outside::Between,
+                Outside::Between => {
+                    if line == "-- " {
+                        self.outside = Outside::Signature;
+                    } else if line.starts_with("From ") {
+                        self.outside = Outside::Fresh;
+                    } else if !(line.is_empty()
+                        || line.starts_with("diff ")
+                        || line.starts_with("Only in ")
+                        || line.starts_with("Index: ")
+                        || line.bytes().all(|b| b == b'='))
+                    {
+                        self.bad("unexpected_line");
+                    }
+                }
+            }
         }
+    }
+
+    /// End the current section; `-- ` also opens the signature.
+    fn close_section(&mut self, line: &str) {
+        self.end_hunk();
+        self.end_file();
+        self.outside = if line == "-- " {
+            Outside::Signature
+        } else {
+            Outside::Between
+        };
     }
 
     fn start_git_section(&mut self, rest: &str) {
@@ -1289,7 +1401,7 @@ impl Scanner<'_> {
             return;
         }
         if line.is_empty() || line == "-- " {
-            self.end_file();
+            self.close_section(line);
             return;
         }
         if line.starts_with("Binary files ") || line == "GIT binary patch" {
@@ -1331,13 +1443,28 @@ impl Scanner<'_> {
             "rename to " => f.rename_to = name(),
             "copy from " => f.copy_from = name(),
             "copy to " => f.copy_to = name(),
-            "new file mode " | "new mode " => note_mode(f, value),
-            "deleted file mode " => f.deleted = true,
-            "index " => {
-                if let Some(mode) = value.split(' ').nth(1) {
-                    note_mode(f, mode);
+            "old mode " | "new mode " | "new file mode " | "deleted file mode " => {
+                let Some(mode) = parse_mode(value) else {
+                    self.bad("malformed_header");
+                    return;
+                };
+                match key {
+                    "old mode " => f.modes.old = Some(mode),
+                    "new mode " => f.modes.new = Some(mode),
+                    "new file mode " => f.modes.new_file = Some(mode),
+                    _ => {
+                        f.modes.deleted = Some(mode);
+                        f.deleted = true;
+                    }
                 }
             }
+            "index " => match parse_index(value) {
+                Some(mode) => f.modes.index = mode,
+                None => {
+                    self.bad("malformed_header");
+                    return;
+                }
+            },
             "similarity index " => {
                 f.similarity = value.strip_suffix('%').and_then(|v| v.parse().ok());
             }
@@ -1354,11 +1481,7 @@ impl Scanner<'_> {
         if line.starts_with("@@") {
             self.start_hunk(line);
         } else if line.starts_with('\\') {
-            if self.marker_allowed && is_no_newline_marker(line) {
-                self.marker_allowed = false;
-            } else {
-                self.bad("bad_marker");
-            }
+            self.marker(line);
         } else if let Some(rest) = line.strip_prefix("diff --git ") {
             self.start_git_section(rest);
         } else if let Some(rest) = line.strip_prefix("--- ") {
@@ -1369,8 +1492,7 @@ impl Scanner<'_> {
             || line.starts_with("Only in ")
             || line.starts_with("Index: ")
         {
-            self.end_hunk();
-            self.end_file();
+            self.close_section(line);
         } else if line.starts_with('+') {
             self.bad("added_line_outside_hunk");
         } else if line.starts_with('-') || line.starts_with(' ') {
@@ -1391,7 +1513,7 @@ impl Scanner<'_> {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             self.start_git_section(rest);
         } else if line == "-- " {
-            self.end_file();
+            self.close_section(line);
         } else if line.is_empty()
             || line
                 .strip_prefix("literal ")
@@ -1412,6 +1534,32 @@ impl Scanner<'_> {
             return;
         }
         let first = line.chars().next().unwrap_or(' ');
+        if first != '\\' && self.file.as_ref().is_some_and(|f| f.submodule) {
+            // A gitlink section carries commit ids, nothing else.
+            if !line
+                .get(1..)
+                .is_some_and(|t| t.starts_with("Subproject commit "))
+            {
+                self.bad("header_conflict");
+                return;
+            }
+        }
+        // After a `\ No newline` marker, its side has ended.
+        let closed = self.hunk.as_ref().is_some_and(|h| match first {
+            '+' => h.closed_new,
+            '-' => h.closed_old,
+            ' ' => h.closed_new || h.closed_old,
+            _ => false,
+        });
+        if closed {
+            self.bad("bad_marker");
+            return;
+        }
+        if let Some(h) = &mut self.hunk {
+            if matches!(first, '+' | '-' | ' ') {
+                h.prev = first as u8;
+            }
+        }
         match first {
             '+' => {
                 if self.hunk.as_ref().is_none_or(|h| h.new_rem == 0) {
@@ -1439,22 +1587,33 @@ impl Scanner<'_> {
                 }
                 self.context_line(line.get(1..).unwrap_or(""));
             }
-            '\\' => {
-                if !is_no_newline_marker(line) {
-                    self.bad("bad_marker");
-                }
-            }
-            _ => {
-                self.bad("malformed_hunk");
-                return;
-            }
+            '\\' => self.marker(line),
+            _ => self.bad("malformed_hunk"),
         }
-        if self
-            .hunk
-            .as_ref()
-            .is_some_and(|h| h.old_rem == 0 && h.new_rem == 0)
-        {
-            self.marker_allowed = true;
+    }
+
+    /// `\ No newline at end of file` is legal only right after the last line
+    /// of one side: git joins the next line onto it, so anywhere else it
+    /// would splice two added lines into one the scan never saw.
+    fn marker(&mut self, line: &str) {
+        let ok = is_no_newline_marker(line)
+            && self.hunk.as_mut().is_some_and(|h| {
+                let ok = match h.prev {
+                    b'-' => !h.closed_old && h.old_rem == 0,
+                    b'+' => !h.closed_new && h.new_rem == 0,
+                    b' ' => !h.closed_old && !h.closed_new && h.old_rem == 0 && h.new_rem == 0,
+                    _ => false,
+                };
+                match h.prev {
+                    b'-' => h.closed_old = true,
+                    b'+' => h.closed_new = true,
+                    _ => (h.closed_old, h.closed_new) = (true, true),
+                }
+                h.prev = b'\\';
+                ok
+            });
+        if !ok {
+            self.bad("bad_marker");
         }
     }
 
@@ -1468,7 +1627,6 @@ impl Scanner<'_> {
             index: self.files_total,
             ..FileState::default()
         });
-        self.marker_allowed = false;
     }
 
     /// Every name a section gives must agree once `a/` and `b/` are
@@ -1536,8 +1694,24 @@ impl Scanner<'_> {
         if f.finalized {
             return;
         }
-        if !Self::paths_agree(f) {
+        let agree = Self::paths_agree(f);
+        let m = &f.modes;
+        let conflict = (m.new_file.is_some()
+            && (m.old.is_some() || m.new.is_some() || m.deleted.is_some()))
+            || (m.deleted.is_some() && m.new.is_some())
+            || (m.old.is_some() != m.new.is_some())
+            || (m.index.is_some()
+                && (m.old.is_some() || m.new_file.is_some() || m.deleted.is_some()));
+        if !agree {
             self.bad("inconsistent_paths");
+        }
+        if conflict {
+            self.bad("header_conflict");
+        }
+        if let Some(f) = &mut self.file {
+            let new_mode = f.modes.new_file.or(f.modes.new).or(f.modes.index);
+            f.symlink = new_mode == Some(SYMLINK_MODE);
+            f.submodule = new_mode == Some(GITLINK_MODE);
         }
         let Some(f) = &mut self.file else { return };
         f.finalized = true;
@@ -1668,6 +1842,15 @@ impl Scanner<'_> {
     }
 
     fn start_hunk(&mut self, line: &str) {
+        if self
+            .hunk
+            .as_ref()
+            .is_some_and(|h| h.closed_old || h.closed_new)
+        {
+            // A side already ended without a newline: nothing may follow it.
+            self.bad("bad_marker");
+            return;
+        }
         self.end_hunk();
         if self.file.is_none() {
             self.bad("hunk_without_file");
@@ -1689,7 +1872,6 @@ impl Scanner<'_> {
             f.hunks += 1;
             f.regions = TestRegions::default();
         }
-        self.marker_allowed = false;
         self.hunk = Some(Hunk {
             old_rem: old_count,
             new_rem: new_count,
@@ -1697,6 +1879,10 @@ impl Scanner<'_> {
             removed_guards: 0,
             added_guards: 0,
             first_removal_line: None,
+            prev: 0,
+            closed_old: false,
+            closed_new: false,
+            start_known: new_start <= 1,
         });
     }
 
@@ -1711,7 +1897,7 @@ impl Scanner<'_> {
             Some(Language::Python) => RULE_REMOVED_GUARD_PY,
             _ => return,
         };
-        if f.test_file || f.symlink || f.submodule {
+        if f.test_file || f.submodule {
             return;
         }
         let line = h.first_removal_line.unwrap_or(h.new_line);
@@ -1734,24 +1920,31 @@ impl Scanner<'_> {
 
     /// Whether a new-side line is test code: by the named file's own text
     /// when context was read, else by the markers this hunk shows.
-    fn in_tests(&mut self, text: &str, line_no: u64) -> bool {
+    /// The second value is true when only this hunk's markers say so and the
+    /// hunk does not start at line 1: it may begin inside a string or
+    /// comment, so its reading of the markers cannot be checked.
+    fn in_tests(&mut self, text: &str, line_no: u64) -> (bool, bool) {
         let markers = test_markers(self.opts.ruleset);
+        let start_known = self.hunk.as_ref().is_some_and(|h| h.start_known);
         let Some(f) = &mut self.file else {
-            return false;
+            return (false, false);
         };
         if f.language != Some(Language::Rust) {
-            return false;
+            return (false, false);
         }
         let by_hunk = f.regions.line(text, markers);
         match &f.context_ranges {
-            Some(ranges) => ranges.iter().any(|&(a, b)| a <= line_no && line_no <= b),
-            None => by_hunk,
+            Some(ranges) => (
+                ranges.iter().any(|&(a, b)| a <= line_no && line_no <= b),
+                false,
+            ),
+            None => (by_hunk, by_hunk && !start_known),
         }
     }
 
     fn context_line(&mut self, text: &str) {
         let line_no = self.hunk.as_ref().map_or(0, |h| h.new_line);
-        self.in_tests(text, line_no);
+        let _ = self.in_tests(text, line_no);
         if let Some(h) = &mut self.hunk {
             h.old_rem -= 1;
             h.new_rem -= 1;
@@ -1800,7 +1993,7 @@ impl Scanner<'_> {
             self.bad("too_many_added_lines");
             return;
         }
-        let in_tests = self.in_tests(text, line_no);
+        let (in_tests, unverified) = self.in_tests(text, line_no);
         let Some(f) = &mut self.file else { return };
         f.added += 1;
         let language = f.language.unwrap_or(Language::Unsupported);
@@ -1809,19 +2002,36 @@ impl Scanner<'_> {
             Language::Python => Lang::Python,
             Language::NonCode | Language::Unsupported => return,
         };
-        if f.symlink || f.submodule || f.binary || f.test_file || in_tests {
+        if f.submodule || f.binary || f.test_file {
             return;
         }
         let label = f.label.clone();
+        let hits = self.hits(lang, text, line_no);
+        if in_tests {
+            // Test code is not judged, but a test region this hunk alone
+            // vouches for cannot hide a hit: that is unknown, not clear.
+            if unverified && !hits.is_empty() {
+                self.soft.insert("test_region_unverified");
+            }
+            return;
+        }
         self.scanned_lines += 1;
+        for (rule, message) in hits {
+            self.push_finding(label.clone(), line_no, rule, message);
+        }
+    }
+
+    /// The rules one added code line fires, as (rule id, message).
+    fn hits(&self, lang: Lang, text: &str, line_no: u64) -> Vec<(&'static str, &'static str)> {
+        let mut out = Vec::new();
         let tuned = self.opts.ruleset == Ruleset::BugScanTuned;
         if tuned {
             if has_smuggled_unicode(text, line_no) {
-                self.push_finding(label.clone(), line_no, RULE_UNICODE, MSG_UNICODE);
+                out.push((RULE_UNICODE, MSG_UNICODE));
             }
             let folded = fold_for_spoof(text);
             if SPOOF_MARKERS.iter().any(|m| folded.contains(m)) {
-                self.push_finding(label.clone(), line_no, RULE_SPOOF, MSG_SPOOF);
+                out.push((RULE_SPOOF, MSG_SPOOF));
             }
         }
         let trimmed = text.trim_start();
@@ -1832,23 +2042,15 @@ impl Scanner<'_> {
             Lang::Python => tuned && trimmed.starts_with('#'),
         };
         if is_comment {
-            return;
+            return out;
         }
         let min = self.opts.min_severity;
         for rule in rules(self.opts.ruleset) {
             if rule.lang == lang && rule.severity >= min && rule.matches(text) {
-                self.push_finding(label.clone(), line_no, rule.id, rule.message);
+                out.push((rule.id, rule.message));
             }
         }
-    }
-}
-
-fn note_mode(f: &mut FileState, mode: &str) {
-    let mode = mode.trim();
-    if mode.starts_with("120") {
-        f.symlink = true;
-    } else if mode.starts_with("160") {
-        f.submodule = true;
+        out
     }
 }
 

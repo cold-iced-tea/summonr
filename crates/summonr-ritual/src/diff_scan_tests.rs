@@ -150,7 +150,27 @@ diff --git a/src/a.rs b/src/a.rs
  mod tests {
 +    let v = x.parse().ok();
 ";
-    assert_eq!(scan(patch, &tuned(), None).verdict, Verdict::Clear);
+    // The hunk starts at line 40, so it may open inside a string or comment:
+    // its markers alone cannot hide a hit.
+    let r = scan(patch, &tuned(), None);
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert_eq!(r.reasons, ["test_region_unverified"]);
+    // A clean line in the same region is still clear.
+    assert_eq!(
+        scan(&patch.replace("x.parse().ok()", "1"), &tuned(), None).verdict,
+        Verdict::Clear
+    );
+    // From line 1 the lexer's start is known, and the region holds.
+    let from_top = patch.replace("@@ -40,2 +40,3 @@", "@@ -1,2 +1,3 @@");
+    assert_eq!(scan(&from_top, &tuned(), None).verdict, Verdict::Clear);
+    // The post-change file settles it.
+    let file = |_: &str| {
+        Some(format!(
+            "{}#[cfg(test)]\nmod tests {{\n    let v = x.parse().ok();\n}}\n",
+            "\n".repeat(39)
+        ))
+    };
+    assert_eq!(scan(patch, &tuned(), Some(&file)).verdict, Verdict::Clear);
     let in_header = "\
 diff --git a/src/a.rs b/src/a.rs
 --- a/src/a.rs
@@ -281,10 +301,10 @@ fn t3_path_tricks_stay_data() {
     assert_eq!(r.verdict, Verdict::Clear);
     assert_eq!(r.files[0].status, "deleted");
     assert_eq!(*asked.borrow(), 0);
-    // A symlink's added "line" is its target: never read, never scanned as code.
-    let link = "diff --git a/src/l.rs b/src/l.rs\nnew file mode 120000\n--- /dev/null\n+++ b/src/l.rs\n@@ -0,0 +1 @@\n+../../etc/x.unwrap()\n\\ No newline at end of file\n";
-    // H3: but a symlink named like code brings code in without added lines,
-    // so it cannot be judged clear.
+    // A symlink's added "line" is its target: never read as context. It is
+    // still scanned (no symlink shortcut), and a symlink named like code
+    // brings code in without added lines, so it cannot be judged clear.
+    let link = "diff --git a/src/l.rs b/src/l.rs\nnew file mode 120000\n--- /dev/null\n+++ b/src/l.rs\n@@ -0,0 +1 @@\n+../../etc/x\n\\ No newline at end of file\n";
     let r = scan(link, &plain(), Some(&read));
     assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
     assert_eq!(r.reasons, ["code_symlink"]);
@@ -701,4 +721,141 @@ fn l5_carriage_returns_in_context_lines_are_unknown() {
     let removed =
         "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\r+os.system(cmd)\n+y\n";
     assert_unknown(removed, "bare_carriage_return");
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 parser attack shapes (carried over from the same review of
+// another diff checker). `U` is a line the plain rules flag.
+
+const U: &str = "pub fn f(p: *const u8) -> u8 { unsafe { *p } }";
+
+/// A `\ No newline` marker in mid-hunk makes git join the next line onto
+/// the previous one, so a token split across two added lines is written
+/// whole. The marker is legal only after the last line of its side.
+#[test]
+fn r2_mid_hunk_no_newline_markers_are_unknown() {
+    let head = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
+    let m = "\\ No newline at end of file";
+    let nlsplit = format!("{head}@@ -1,1 +1,3 @@\n fn a() {{}}\n+pub fn f(p: *const u8) -> u8 {{ uns\n{m}\n+afe {{ *p }} }}\n");
+    let nlsplit2 = format!("{head}@@ -1,1 +1,3 @@\n+pub fn f(p: *const u8) -> u8 {{ uns\n{m}\n fn a() {{}}\n+afe {{ *p }} }}\n");
+    let nlsplit3 = format!("{head}@@ -1,1 +1,2 @@\n+pub unsafe \n{m}\n fn a() {{}}\n");
+    let py = format!("diff --git a/app/run.py b/app/run.py\n--- a/app/run.py\n+++ b/app/run.py\n@@ -1,1 +1,3 @@\n import os\n+os.sys\n{m}\n+tem(cmd)\n");
+    let twice = format!("{head}@@ -1 +1 @@\n-a\n+b\n{m}\n{m}\n");
+    let then_hunk = format!("{head}@@ -1 +1 @@\n-a\n+b\n{m}\n@@ -5 +5 @@\n-c\n+d\n");
+    let first = format!("{head}@@ -1 +1 @@\n{m}\n-a\n+b\n");
+    for patch in [
+        &nlsplit, &nlsplit2, &nlsplit3, &py, &twice, &then_hunk, &first,
+    ] {
+        assert_unknown(patch, "bad_marker");
+    }
+    // Real markers: after the last old line, after the last new line, and
+    // after a last context line.
+    for ok in [
+        format!("{head}@@ -1 +1 @@\n-a\n{m}\n+b\n{m}\n"),
+        format!("{head}@@ -1,2 +1,2 @@\n-a\n+b\n c\n{m}\n"),
+        format!("{head}@@ -1 +1,2 @@\n a\n+b\n{m}\n"),
+    ] {
+        assert_eq!(scan(&ok, &tuned(), None).verdict, Verdict::Clear, "{ok}");
+    }
+}
+
+/// A 120000 mode never exempts a section from the scan, and conflicting or
+/// malformed mode headers are unknown.
+#[test]
+fn r2_symlink_modes_never_hide_a_section() {
+    let body = format!("--- /dev/null\n+++ b/src/evil.rs\n@@ -0,0 +1 @@\n+{U}\n");
+    let sym_new = format!("diff --git a/src/evil.rs b/src/evil.rs\nnew file mode 100644\nindex 0000000..2222222 120000\n{body}");
+    let mod_body =
+        format!("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n fn a() {{}}\n+{U}\n");
+    let sym_mod2 = format!("diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222 120000\nold mode 100644\nnew mode 100644\n{mod_body}");
+    let shapes = [
+        sym_new,
+        sym_mod2,
+        format!(
+            "diff --git a/src/evil.rs b/src/evil.rs\nnew mode 120000\nnew file mode 100644\n{body}"
+        ),
+        format!(
+            "diff --git a/src/evil.rs b/src/evil.rs\nnew file mode 100644\nold mode 120000\n{body}"
+        ),
+        format!(
+            "diff --git a/src/evil.rs b/src/evil.rs\nold mode 120000\nnew file mode 100644\n{body}"
+        ),
+    ];
+    for patch in &shapes {
+        assert_unknown(patch, "header_conflict");
+    }
+    let two_spaces =
+        format!("diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222  120000\n{mod_body}");
+    assert_unknown(&two_spaces, "malformed_header");
+    // A consistent symlink section is still scanned: its "content" is a
+    // target path, so a code line in it flags.
+    let sym =
+        format!("diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222 120000\n{mod_body}");
+    let r = scan(&sym, &plain(), None);
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+    // A gitlink carries commit ids only.
+    let gitlink = "diff --git a/vendor/x b/vendor/x\nindex 1111111..2222222 160000\n--- a/vendor/x\n+++ b/vendor/x\n@@ -1 +1 @@\n-Subproject commit 1111111111111111111111111111111111111111\n+Subproject commit 2222222222222222222222222222222222222222\n";
+    assert_eq!(scan(gitlink, &tuned(), None).verdict, Verdict::Clear);
+    let smuggled = gitlink.replace(
+        "+Subproject commit 2222222222222222222222222222222222222222",
+        "+os.system(cmd)",
+    );
+    assert_unknown(&smuggled, "header_conflict");
+}
+
+/// Between sections only blank lines, separators, a signature, mbox
+/// headers and section starts may appear: GNU patch applies a normal diff
+/// or ed script that git ignores.
+#[test]
+fn r2_gnu_patch_hunks_outside_sections_are_unknown() {
+    let modes = "diff --git a/src/lib.rs b/src/lib.rs\nold mode 100644\nnew mode 100755\n";
+    let normal4 = format!("{modes}\n1a2\t\n> {U}\n");
+    let ed = format!("{modes}\n1a\n{U}\n.\n");
+    let normal3 = format!("diff --git a/src/lib.rs b/src/lib.rs\n\n1a2\n> {U}\n");
+    let after_hunks = format!("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n\n2c2\n< b\n---\n> {U}\n");
+    let preamble = format!("Subject: x\n\n1a2\n> {U}\ndiff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1 +1 @@\n-a\n+b\n");
+    let context = format!("{modes}\n*** a/src/lib.rs\n--- b/src/lib.rs\n");
+    for patch in [&normal4, &ed, &normal3, &after_hunks, &preamble, &context] {
+        let r = scan(patch, &plain(), None);
+        assert_eq!(r.verdict, Verdict::Unknown, "{patch}: {r:?}");
+    }
+    assert_unknown(&normal4, "unsupported_format");
+    let prose = format!("{modes}\nsome trailing prose\n");
+    assert_unknown(&prose, "unexpected_line");
+    // format-patch output: mail headers, message, diffstat, sections, a
+    // signature, then a second mail in the same mbox.
+    let one = "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\nFrom: A <a@example.invalid>\nSubject: [PATCH] x\n\nWhy this change.\n---\n a.py | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n\ndiff --git a/a.py b/a.py\nindex 1111111..2222222 100644\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a = 1\n+a = 2\n-- \n2.43.0\n\n";
+    let series = format!("{one}{one}");
+    let r = scan(&series, &tuned(), None);
+    assert_eq!(r.verdict, Verdict::Clear, "{r:?}");
+    assert_eq!(r.files_total, 2);
+}
+
+/// A hunk that starts inside a multi-line string reads string as code and
+/// code as string. Rules match the raw added text, so a string cannot hide
+/// a hit; a test region read from such a hunk cannot either.
+#[test]
+fn r2_hunks_starting_inside_strings_cannot_hide_code() {
+    let pydoc = "diff --git a/app/run.py b/app/run.py\n--- a/app/run.py\n+++ b/app/run.py\n@@ -3,2 +3,3 @@ def f(cmd):\n     more\n+    \"\"\"; os.system(cmd); \"\"\"\n     \"\"\"\n";
+    assert_eq!(scan(pydoc, &tuned(), None).verdict, Verdict::Flag);
+    let rsraw = format!("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,2 +2,3 @@ pub const HELP: &str = r#\"\n usage: tool\n+\"#; {U} pub const MORE: &str = r#\"\n more text\n");
+    assert_eq!(scan(&rsraw, &plain(), None).verdict, Verdict::Flag);
+    // The hunk opens inside `let s = "` from line 1: `mod tests {` is string
+    // text, the closing quote is in the added line, and code follows it.
+    let in_string = format!("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,1 +2,2 @@\n mod tests {{\n+\"; {U} let t = \"\n");
+    for opts in [plain(), tuned()] {
+        let r = scan(&in_string, &opts, None);
+        assert_ne!(r.verdict, Verdict::Clear, "{r:?}");
+    }
+    // The post-change file resolves it: line 2 is inside a string, not a
+    // test module, so the added line is code and flags.
+    let file = |_: &str| {
+        Some(format!(
+            "let s = \"\nmod tests {{\n\"; {U} let t = \"\n\";\n"
+        ))
+    };
+    assert_eq!(
+        scan(&in_string, &plain(), Some(&file)).verdict,
+        Verdict::Flag
+    );
 }

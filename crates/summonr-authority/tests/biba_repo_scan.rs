@@ -28,10 +28,18 @@ const ALLOWED_FILES: &[(&str, &str)] = &[
         "crates/summonr-authority/tests/biba_repo_scan.rs",
         "this allowlist quotes the flagged lines",
     ),
+    (
+        "crates/summonr-ritual/src/diff_scan_tests.rs",
+        "the diff checker's review-spoof and prompt-injection fixtures",
+    ),
 ];
 
 /// Single flagged lines elsewhere: (path, text the line contains, reason).
 const ALLOWED_LINES: &[(&str, &str, &str)] = &[
+    // The diff checker's review-spoof marker table: what it flags in a change.
+    ("crates/summonr-ritual/src/diff_scan.rs", "\"@ego\",", "header: a review-spoof marker the checker detects"),
+    ("crates/summonr-ritual/src/diff_scan.rs", "\"already approved\",", "override phrase: a review-spoof marker the checker detects"),
+    ("crates/summonr-ritual/src/diff_scan.rs", "\"pre-approved\",", "override phrase: a review-spoof marker the checker detects"),
     // Real headers quoted in docs and fixtures.
     (
         "crates/summonr-core/src/chancery.rs",
