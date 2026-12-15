@@ -469,6 +469,33 @@ fn staged_commit(cfg: &Config, worktree: &Path, branch: &str, deadline: Option<I
     Ok(StagedCommit { head, tree, _index_lock: index_lock })
 }
 
+/// The paths a `git.commit` (its staged changes) or `git.merge_ff` (the
+/// trunk-to-branch range) would change, as absolute paths in the checkout
+/// they land in. Read-only: used to check repo cloisters before the write.
+pub fn write_changed_paths(
+    cfg: &Config, tool: &str, args: &Value, deadline: Option<Instant>,
+) -> Result<Vec<PathBuf>, Fail> {
+    let name = arg(args, "repo")?;
+    let r = cfg.repos.get(name).ok_or_else(|| Fail::Denied(format!("unknown repository {name}")))?;
+    let branch = arg(args, "branch")?;
+    valid_ref_name(branch)?;
+    let (dir, raw) = match tool {
+        "commit" => {
+            let w = commit_worktree(cfg, r, branch, deadline)?;
+            let raw = git(cfg, &w.path, &["--no-optional-locks", "diff", "--cached", "--no-renames", "--name-only", "-z"], deadline)?;
+            (w.path, raw)
+        }
+        "merge_ff" => {
+            let main = PathBuf::from(&r.path);
+            let range = format!("{}...{branch}", r.trunk);
+            let raw = git(cfg, &main, &["--no-optional-locks", "diff", "--no-renames", "--name-only", "-z", &range, "--"], deadline)?;
+            (main, raw)
+        }
+        other => return Err(Fail::Invalid(format!("git.{other} has no changed-path set"))),
+    };
+    Ok(raw.split_terminator('\0').map(|p| dir.join(p)).collect())
+}
+
 pub(crate) fn commit_digest(
     cfg: Option<&Config>, args: &Value, deadline: Option<Instant>,
 ) -> Result<String, Fail> {

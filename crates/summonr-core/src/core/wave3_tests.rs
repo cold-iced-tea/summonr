@@ -7696,3 +7696,97 @@ fn p1_host_read_and_export_survive_a_parent_symlink_swap_after_the_check() {
     let strays: Vec<_> = std::fs::read_dir(outside.join("out")).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(strays.len(), 2, "nothing was staged outside the scope: {strays:?}");
 }
+
+#[test]
+fn p1_repo_cloisters_apply_to_cmd_writes_worktree_writes_and_commits() {
+    use crate::git_fixture::sh;
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    sh(&main, &["config", "commit.gpgsign", "false"]);
+    std::fs::create_dir_all(main.join("src/billing")).unwrap();
+    std::fs::write(
+        main.join(".scry-wards.toml"),
+        "[[cloister]]\nname = \"billing\"\ntier = \"millenarian\"\npaths = [\"src/billing\"]\ninward_requires_apert = true\n",
+    )
+    .unwrap();
+    // A branch worktree where `git.worktree_add` puts one: `<parent>/<dir>-<branch>`.
+    let wt = fx.root.join("main-feature-x");
+    sh(&main, &["worktree", "add", "-q", "-b", "feature-x", wt.to_str().unwrap()]);
+    std::fs::create_dir_all(wt.join("src/billing")).unwrap();
+    let (main_s, wt_s) = (main.to_string_lossy().into_owned(), wt.to_string_lossy().into_owned());
+    let h = Home::new(&format!(
+        r#"repos:
+  demo: {{path: '{main_s}', trunk: master, remote: origin}}
+commands:
+  w: {{program: touch, args: ["${{f}}"], cwd: '{main_s}', effect: write}}
+  w2: {{program: touch, args: ["src/billing/fixed.rs"], cwd: '{main_s}', effect: write}}
+"#
+    ));
+    let run_unheld_grant = |name: &str, op: &str, on: Value, args: Value| -> Value {
+        let (reagent, action) = op.split_once('.').unwrap();
+        let mut req = json!({"reagent": reagent, "action": action});
+        let mut grant = json!({"ritual": name, "scopes": [{"reagent": reagent, "select": [action]}], "hold": "never"});
+        if !on.is_null() {
+            req["on"] = on.clone();
+            grant["on"] = on;
+        }
+        h.inscribe_def(
+            json!({"ritual": name, "reagents": {(reagent): {"select": [action]}}, "requires": [req],
+                   "steps": [{"id": "w", "operation": op, "arguments": args}], "return": {"ok": true}}),
+            false,
+        );
+        h.call("grant", grant).unwrap();
+        h.run(json!({"target": name}))
+    };
+
+    // 4a: a configured command whose cwd is the repo, by a parameter and by
+    // a fixed argument, is held as `billing` and never runs.
+    for (name, cmd, params) in [
+        ("cmd-param", "w", json!({"f": "src/billing/x.rs"})),
+        ("cmd-fixed", "w2", json!({})),
+    ] {
+        let run = run_unheld_grant(name, "cmd.write", json!({"command": cmd}), json!({"command": cmd, "params": params}));
+        assert_eq!(run["outcome"], "held", "{name}: {run}");
+        let crossed = h.core.check_cloister_apert_hold("cmd.write", &json!({"command": cmd, "params": params}));
+        assert_eq!(crossed.map(|(c, _)| c), Some(vec!["billing".to_string()]), "{name}");
+    }
+    assert!(!main.join("src/billing/x.rs").exists() && !main.join("src/billing/fixed.rs").exists());
+
+    // 4b: a file write into the repo's branch worktree uses the repo's wards.
+    let run = run_unheld_grant(
+        "wt-write",
+        "file.write_text",
+        json!({"root": wt_s}),
+        json!({"root": wt_s, "path": "src/billing/x.rs", "text": "fn charge() {}"}),
+    );
+    assert_eq!(run["outcome"], "held", "{run}");
+    assert!(!wt.join("src/billing/x.rs").exists());
+
+    // git.commit is checked against the paths it would commit.
+    std::fs::write(wt.join("src/billing/y.rs"), "fn refund() {}").unwrap();
+    sh(&wt, &["add", "src/billing/y.rs"]);
+    let tip = sh(&wt, &["rev-parse", "HEAD"]);
+    let run = run_unheld_grant(
+        "wt-commit",
+        "git.commit",
+        Value::Null,
+        json!({"repo": "demo", "branch": "feature-x", "message": "billing"}),
+    );
+    assert_eq!(run["outcome"], "held", "{run}");
+    let crossed = h.core.check_cloister_apert_hold(
+        "git.commit",
+        &json!({"repo": "demo", "branch": "feature-x", "message": "billing"}),
+    );
+    assert_eq!(crossed.map(|(c, _)| c), Some(vec!["billing".to_string()]));
+    assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), tip, "the commit ran");
+
+    // Control: a commit of a path outside every cloister is not held.
+    sh(&wt, &["reset", "-q"]);
+    std::fs::write(wt.join("notes.txt"), "plain").unwrap();
+    sh(&wt, &["add", "notes.txt"]);
+    let crossed = h.core.check_cloister_apert_hold(
+        "git.commit",
+        &json!({"repo": "demo", "branch": "feature-x", "message": "notes"}),
+    );
+    assert_eq!(crossed, None);
+}

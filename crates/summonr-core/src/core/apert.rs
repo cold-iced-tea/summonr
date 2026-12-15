@@ -341,33 +341,11 @@ impl Core {
         op: &str,
         args: &Value,
     ) -> Option<(Vec<String>, Vec<String>)> {
-        let target_paths = match extract_write_target_paths_checked(op, args) {
-            Ok(paths) => paths,
-            Err(sentinel) => {
-                return Some((
-                    vec!["cloister-arg-depth-exceeded".to_string()],
-                    vec![sentinel.to_string()],
-                ));
-            }
+        let scope = match self.write_scope(op, args) {
+            Ok(scope) => scope,
+            Err(hold) => return Some(hold),
         };
-
-        // Fail closed: if the write names an unknown repo, or a touched repo's
-        // `.scry-wards.toml` is symlinked, oversized, or malformed, escalate
-        // immediately to a `cloister_apert` hold.
-        let Ok(policy) = self.cloister_policy_for(args, &target_paths) else {
-            let targets = if target_paths.is_empty() {
-                vec![".scry-wards.toml".to_string()]
-            } else {
-                target_paths
-            };
-            return Some((vec!["cloister-policy-invalid".to_string()], targets));
-        };
-
-        if target_paths.is_empty() {
-            return None;
-        }
-
-        let crossed = policy.matched_inward_cloisters(&target_paths);
+        let crossed = scope.crossed();
         if crossed.is_empty() {
             return None;
         }
@@ -383,20 +361,150 @@ impl Core {
         if uncovered.is_empty() {
             None
         } else {
-            Some((uncovered, target_paths))
+            let targets = if scope.targets.is_empty() {
+                scope.whole_repos.iter().map(|r| r.display().to_string()).collect()
+            } else {
+                scope.targets
+            };
+            Some((uncovered, targets))
         }
     }
 
-    /// The cloister policy for one write: the built-in cloisters unioned with
-    /// the wards of every configured repo the write touches. Wards come ONLY
-    /// from configured `self.cfg.repos` roots, never from a caller's `root`.
+    /// What one write may change and the cloister policy that applies to
+    /// it, or the hold to file when that cannot be worked out (fail closed).
+    ///
+    /// Target paths come from the arguments. Some writes say more than their
+    /// arguments: a `cmd.write` runs its configured program in its configured
+    /// `cwd` with its rendered argv, and a program's writes cannot be bounded
+    /// by its argv, so a `cmd.write` whose `cwd` (or any path token) lies in a
+    /// configured repo crosses every cloister that repo's own wards declare.
+    /// A `git.commit` changes its staged paths and a `git.merge_ff` the
+    /// trunk-to-branch range; when those cannot be listed, the write crosses
+    /// every cloister of the repo it names.
+    fn write_scope(&self, op: &str, args: &Value) -> Result<WriteScope, (Vec<String>, Vec<String>)> {
+        let mut targets = match extract_write_target_paths_checked(op, args) {
+            Ok(paths) => paths,
+            Err(sentinel) => {
+                return Err((
+                    vec!["cloister-arg-depth-exceeded".to_string()],
+                    vec![sentinel.to_string()],
+                ));
+            }
+        };
+        let mut extra_places: Vec<PathBuf> = Vec::new();
+        let mut unbounded = false;
+        let push = |targets: &mut Vec<String>, p: &Path| {
+            let n = crate::apert::normalize_cloister_path(&p.to_string_lossy());
+            if !n.is_empty() && !targets.contains(&n) {
+                targets.push(n);
+            }
+        };
+        match op {
+            "cmd.write" => {
+                unbounded = true;
+                match crate::reagents::cmd_reagent::rendered_write(&self.cfg, args) {
+                    Ok((cwd, argv)) => {
+                        let cwd = PathBuf::from(cwd);
+                        for tok in &argv {
+                            let mut values = vec![tok.as_str()];
+                            if let Some((_, v)) = tok.split_once('=') {
+                                values.push(v);
+                            }
+                            if tok.len() > 2 && tok.starts_with('-') && tok.is_char_boundary(2) {
+                                values.push(&tok[2..]);
+                            }
+                            for v in values.into_iter().filter(|v| !v.is_empty()) {
+                                push(&mut targets, &cwd.join(v));
+                            }
+                        }
+                        extra_places.push(cwd);
+                    }
+                    Err(_) => {
+                        // Not runnable as given; still check where it would run.
+                        if let Some(c) = args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .and_then(|c| self.cfg.commands.get(c))
+                        {
+                            extra_places.push(PathBuf::from(&c.cwd));
+                        }
+                    }
+                }
+            }
+            "git.commit" | "git.merge_ff" => {
+                let tool = &op["git.".len()..];
+                match crate::git_reagent::write_changed_paths(&self.cfg, tool, args, None) {
+                    Ok(paths) => paths.iter().for_each(|p| push(&mut targets, p)),
+                    Err(_) => unbounded = true,
+                }
+            }
+            _ => {}
+        }
+        // Fail closed: if the write names an unknown repo, or a touched repo's
+        // `.scry-wards.toml` is symlinked, oversized, or malformed, escalate
+        // immediately to a `cloister_apert` hold.
+        let invalid = |targets: &[String]| {
+            let targets = if targets.is_empty() {
+                vec![".scry-wards.toml".to_string()]
+            } else {
+                targets.to_vec()
+            };
+            (vec!["cloister-policy-invalid".to_string()], targets)
+        };
+        let Ok(touched) = self.touched_repos(args, &targets, &extra_places) else {
+            return Err(invalid(&targets));
+        };
+        let Ok(policy) = load_cloister_policy_union(&touched) else {
+            return Err(invalid(&targets));
+        };
+        let mut whole_repo_cloisters = BTreeSet::new();
+        let mut whole_repos = Vec::new();
+        if unbounded {
+            let builtin: BTreeSet<String> = crate::apert::CloisterPolicy::default_policy()
+                .cloisters
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            for root in &touched {
+                let Ok(own) = crate::apert::load_cloister_policy_checked(Some(root)) else {
+                    return Err(invalid(&targets));
+                };
+                let names: Vec<String> = own
+                    .cloisters
+                    .into_iter()
+                    .filter(|c| c.inward_requires_apert && !builtin.contains(&c.name))
+                    .map(|c| c.name)
+                    .collect();
+                if !names.is_empty() {
+                    whole_repos.push(root.clone());
+                }
+                whole_repo_cloisters.extend(names);
+            }
+        }
+        Ok(WriteScope {
+            targets,
+            policy,
+            whole_repo_cloisters,
+            whole_repos,
+        })
+    }
+
+    /// The configured repos one write touches. Wards come ONLY from
+    /// configured `self.cfg.repos` roots, never from a caller's `root`.
     ///
     /// A repo is touched when the write names it (`repo`), or when its `root`,
-    /// `cwd`, or any target path lies inside the repo's path, compared both
-    /// lexically and after resolving symlinks. A write with no `repo` argument
-    /// is therefore still checked against the repo it writes into. An unknown
-    /// `repo` name or an unreadable wards file is an error (fail closed).
-    fn cloister_policy_for(&self, args: &Value, target_paths: &[String]) -> Result<CloisterPolicy, RpcErr> {
+    /// `cwd`, `extra_places`, or any target path lies inside the repo's path
+    /// or one of its branch worktrees (under its `worktree_root`, or a
+    /// sibling `<repo-dir>-<branch>` directory, as `git.worktree_add` makes
+    /// them), compared both lexically and after resolving symlinks. A write
+    /// with no `repo` argument is therefore still checked against the repo it
+    /// writes into. An unknown `repo` name is an error (fail closed).
+    fn touched_repos(
+        &self,
+        args: &Value,
+        target_paths: &[String],
+        extra_places: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, RpcErr> {
         let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
         match args.get("repo") {
             None | Some(Value::Null) => {}
@@ -410,6 +518,7 @@ impl Core {
         }
         let mut places: Vec<PathBuf> = target_paths.iter().map(|t| Path::new("/").join(t)).collect();
         collect_root_args(args, 0, &mut places);
+        places.extend(extra_places.iter().map(|p| Path::new("/").join(p)));
         let mut place_forms: Vec<PathBuf> = Vec::new();
         for place in &places {
             place_forms.push(lexical_abs(place));
@@ -417,17 +526,40 @@ impl Core {
                 place_forms.push(real);
             }
         }
+        let forms = |p: &Path| {
+            let mut v = vec![lexical_abs(p)];
+            if let Ok(real) = std::fs::canonicalize(p) {
+                v.push(real);
+            }
+            v
+        };
         for repo in self.cfg.repos.values() {
             let repo_path = Path::new(&repo.path);
-            let mut repo_forms = vec![lexical_abs(repo_path)];
-            if let Ok(real) = std::fs::canonicalize(repo_path) {
-                repo_forms.push(real);
-            }
-            if place_forms.iter().any(|p| repo_forms.iter().any(|r| p.starts_with(r))) {
+            let repo_forms = forms(repo_path);
+            let wt_forms = repo.worktree_root.as_deref().map(|w| forms(Path::new(w))).unwrap_or_default();
+            // A sibling worktree `<parent>/<dir>-<branch>`.
+            let sibling = |p: &Path, r: &Path| {
+                let (Some(parent), Some(dir)) = (r.parent(), r.file_name()) else {
+                    return false;
+                };
+                let Ok(rest) = p.strip_prefix(parent) else {
+                    return false;
+                };
+                let prefix = format!("{}-", dir.to_string_lossy());
+                rest.components().next().is_some_and(|c| {
+                    let c = c.as_os_str().to_string_lossy();
+                    c.len() > prefix.len() && c.starts_with(&prefix)
+                })
+            };
+            let hit = place_forms.iter().any(|p| {
+                repo_forms.iter().any(|r| p.starts_with(r) || sibling(p, r))
+                    || wt_forms.iter().any(|w| p.starts_with(w))
+            });
+            if hit {
                 touched.insert(repo_path.to_path_buf());
             }
         }
-        load_cloister_policy_union(&touched.into_iter().collect::<Vec<_>>())
+        Ok(touched.into_iter().collect())
     }
 
     /// [`Core::check_cloister_apert_hold`] plus a Biba gate on the cloister
@@ -448,14 +580,13 @@ impl Core {
             return Some(hold);
         }
         // The plain check already held on unreadable args or policy.
-        let target_paths = extract_write_target_paths_checked(op, args).ok()?;
-        let policy = self.cloister_policy_for(args, &target_paths).ok()?;
-        if target_paths.is_empty() || policy.matched_inward_cloisters(&target_paths).is_empty() {
+        let scope = self.write_scope(op, args).ok()?;
+        if scope.crossed().is_empty() {
             return None;
         }
         match envelope.check_flow_verified(IntegritySink::OrthBoundary, allowed_verifiers) {
             Ok(()) => None,
-            Err(_) => Some((vec!["cloister-integrity-violation".to_string()], target_paths)),
+            Err(_) => Some((vec!["cloister-integrity-violation".to_string()], scope.targets)),
         }
     }
 
@@ -484,6 +615,26 @@ impl Core {
 }
 
 /// Every `root`/`cwd` string in a write's arguments (bounded depth).
+/// What one write may change (see `Core::write_scope`).
+struct WriteScope {
+    targets: Vec<String>,
+    policy: CloisterPolicy,
+    /// Cloisters crossed because the write cannot be bounded within a repo.
+    whole_repo_cloisters: BTreeSet<String>,
+    whole_repos: Vec<PathBuf>,
+}
+
+impl WriteScope {
+    /// Every inward cloister the write crosses.
+    fn crossed(&self) -> Vec<String> {
+        let mut out: BTreeSet<String> = self.whole_repo_cloisters.clone();
+        if !self.targets.is_empty() {
+            out.extend(self.policy.matched_inward_cloisters(&self.targets));
+        }
+        out.into_iter().collect()
+    }
+}
+
 fn collect_root_args(v: &Value, depth: usize, out: &mut Vec<PathBuf>) {
     if depth >= 16 {
         return;

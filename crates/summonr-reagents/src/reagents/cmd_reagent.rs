@@ -325,6 +325,17 @@ fn prepare_command<'a>(
     })
 }
 
+/// The working directory and rendered argv (program first) a `cmd.write`
+/// with `args` would run, exactly as it would be prepared to run. Used to
+/// check repo cloisters before the write.
+pub fn rendered_write(cfg: &Config, args: &Value) -> Result<(String, Vec<String>), Fail> {
+    let p = prepare_command(cfg, "write", args)?;
+    let mut argv = Vec::with_capacity(p.args.len() + 1);
+    argv.push(p.cfg.program.clone());
+    argv.extend(p.args);
+    Ok((p.cfg.cwd.clone(), argv))
+}
+
 /// Compute a resource digest for a `cmd.write` operation when its configured
 /// command specifies `digest_command`.
 pub fn target_digest(
