@@ -1014,7 +1014,7 @@ mod types;
 mod validate;
 
 pub use diff::{
-    diff_revisions, execution_class, is_offline_executable, ChildChange, ContractDiff, EffectDelta,
+    diff_revisions, diff_revisions_with_catalog, execution_class, is_offline_executable, ChildChange, ContractDiff, EffectDelta,
     EffectSummary, InputTypeChange, ManaAxisDelta, ManaChange, ManaDelta, ModelDelta,
     ReturnTypeChange, RevisionDiff, RevisionKind,
 };

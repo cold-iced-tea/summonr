@@ -44,20 +44,62 @@ impl Drop for Sandbox {
     }
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Result<String, RpcErr> {
-    let out = crate::git_reagent::command("git", true, None)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| RpcErr::invalid(format!("sandbox: cannot run git: {e}")))?;
-    if !out.status.success() {
+fn git(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<std::time::Instant>) -> Result<String, RpcErr> {
+    let bin = cfg.git.as_deref().unwrap_or("git");
+    let deadline = Some(deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(30)));
+    let mut full: Vec<&str> = vec![
+        "--no-pager",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "commit.gpgSign=false",
+        "-c",
+        "tag.gpgSign=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.alternateRefsCommand=",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.file.allow=always",
+    ];
+    full.extend_from_slice(args);
+    let extra = [
+        ("LC_ALL", std::ffi::OsStr::new("C")),
+        ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
+        ("GIT_CONFIG_GLOBAL", std::ffi::OsStr::new("/dev/null")),
+        ("XDG_CONFIG_HOME", std::ffi::OsStr::new("/dev/null")),
+        ("GIT_EDITOR", std::ffi::OsStr::new("true")),
+        ("GIT_PAGER", std::ffi::OsStr::new("cat")),
+    ];
+    let (code, stdout, stderr) = crate::reagents::proc::run_process(&crate::reagents::proc::ProcSpec {
+        prog: bin,
+        args: &full,
+        cwd: Some(cwd),
+        deadline,
+        env: crate::reagents::proc::EnvPolicy::Base,
+        extra_env: &extra,
+        no_prompts: true,
+        stdin: None,
+        output: crate::reagents::proc::OutputPolicy::Unbounded,
+        detach_session: false,
+        cfg: Some(cfg),
+    })
+    .map(crate::reagents::proc::ProcOutput::into_strings)
+    .map_err(|e| RpcErr::invalid(format!("sandbox: cannot run git: {}", e.message())))?;
+    if code != 0 {
         return Err(RpcErr::invalid(format!(
             "sandbox: git {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            stderr.trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(stdout.trim().to_string())
 }
 
 fn fs_error(error: std::io::Error) -> RpcErr {
@@ -176,8 +218,38 @@ impl Sandbox {
 
     /// Clone `repos` (from `cfg`) and copy `roots` into a new temporary
     /// directory. The real repositories and roots are only read.
+    #[cfg(test)]
     pub fn build(cfg: &Config, repos: &[String], roots: &[String]) -> Result<Sandbox, RpcErr> {
-        Self::build_in(cfg, repos, roots, &std::env::temp_dir())
+        Self::build_with_deadline(cfg, repos, roots, None)
+    }
+
+    /// Like [`Sandbox::build`], propagating the drill's run deadline (TL4).
+    #[cfg(test)]
+    pub fn build_with_deadline(
+        cfg: &Config,
+        repos: &[String],
+        roots: &[String],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Sandbox, RpcErr> {
+        Self::build_in(cfg, repos, roots, &std::env::temp_dir(), deadline)
+    }
+
+    /// L6 + TL4: Build a drill sandbox inside `<state_dir>/sandbox` (mode 0700),
+    /// protected from ritual writes by R8H4, propagating the drill's run deadline.
+    pub fn build_in_state_with_deadline(
+        cfg: &Config,
+        repos: &[String],
+        roots: &[String],
+        state_dir: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Sandbox, RpcErr> {
+        let parent = state_dir.join("sandbox");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&parent)
+            .map_err(fs_error)?;
+        Self::build_in(cfg, repos, roots, &parent, deadline)
     }
 
     fn build_in(
@@ -185,6 +257,7 @@ impl Sandbox {
         repos: &[String],
         roots: &[String],
         temp: &Path,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Sandbox, RpcErr> {
         let temp = temp.canonicalize().map_err(fs_error)?;
         if temp.to_str().is_none() {
@@ -252,6 +325,7 @@ impl Sandbox {
             let bare_s = path_utf8(&bare)?;
             let real_s = path_utf8(&real)?;
             git(
+                cfg,
                 &dir,
                 &[
                     "clone",
@@ -262,21 +336,27 @@ impl Sandbox {
                     real_s,
                     bare_s,
                 ],
+                deadline,
             )?;
+            // Strip the upstream remote pointing back at the real non-bare host
+            // repo so the sandbox's bare mirror is self-contained.
+            let _ = git(cfg, &bare, &["remote", "remove", "origin"], deadline);
             let main = temp_parent.join(leaf);
             let main_s = path_utf8(&main)?;
             git(
+                cfg,
                 &dir,
                 &[
                     "clone", "--quiet", "--origin", &r.remote, "--branch", &r.trunk, "--", bare_s,
                     main_s,
                 ],
+                deadline,
             )?;
             check_copied_tree(&main)?;
             for key in ["user.name", "user.email"] {
-                if let Ok(v) = git(&real, &["config", "--get", key]) {
+                if let Ok(v) = git(cfg, &real, &["config", "--get", key], deadline) {
                     if !v.is_empty() {
-                        git(&main, &["config", key, &v])?;
+                        git(cfg, &main, &["config", key, &v], deadline)?;
                     }
                 }
             }
@@ -346,38 +426,11 @@ impl Sandbox {
         Ok(sb)
     }
 
-    fn rewrite_confined_token(&self, token: &str) -> Option<String> {
-        use std::path::Component;
-        if token.starts_with('/') {
-            let rewritten = self.rewrite_str(token);
-            return (rewritten != token).then_some(rewritten);
-        }
-        if let Some((prefix, val)) = token.split_once('=') {
-            if val.starts_with('/') {
-                let rewritten = self.rewrite_str(val);
-                return (rewritten != val).then(|| format!("{prefix}={rewritten}"));
-            }
-            if Path::new(val)
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-            {
-                return None;
-            }
-            return Some(token.to_string());
-        }
-        if Path::new(token)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            return None;
-        }
-        Some(token.to_string())
-    }
-
     /// The configuration the sandbox's core runs with: only the cloned
-    /// repositories (at their copies), only commands whose working
-    /// directory, program, and static arguments stay inside the sandbox,
-    /// everything else as configured.
+    /// repositories (at their copies), no configured commands (sandboxed
+    /// drills refuse every `cmd.*` step until OS-level confinement lands; see
+    /// `summonr-team briefs/sandbox-os-confinement.md`), everything else as
+    /// configured.
     pub fn config(&self, cfg: &Config) -> Config {
         let mut c = cfg.clone();
         c.repos = cfg
@@ -391,27 +444,7 @@ impl Sandbox {
                 (n.clone(), r)
             })
             .collect();
-        c.commands = cfg
-            .commands
-            .iter()
-            .filter_map(|(n, cmd)| {
-                let cwd = self.rewrite_str(&cmd.cwd);
-                if cwd == cmd.cwd {
-                    return None;
-                }
-                let program = self.rewrite_confined_token(&cmd.program)?;
-                let args = cmd
-                    .args
-                    .iter()
-                    .map(|a| self.rewrite_confined_token(a))
-                    .collect::<Option<Vec<_>>>()?;
-                let mut cmd = cmd.clone();
-                cmd.cwd = cwd;
-                cmd.program = program;
-                cmd.args = args;
-                Some((n.clone(), cmd))
-            })
-            .collect();
+        c.commands.clear();
         c
     }
 
@@ -538,11 +571,12 @@ mod tests {
             &[],
             &[source.dir.to_str().unwrap().into()],
             &fixture.dir,
+            None,
         );
         assert!(result.err().unwrap().message.contains("symlink"));
         assert_eq!(fs::read_dir(&fixture.dir).unwrap().count(), 0);
 
-        let clean = Sandbox::build_in(&Config::default(), &[], &[], &fixture.dir).unwrap();
+        let clean = Sandbox::build_in(&Config::default(), &[], &[], &fixture.dir, None).unwrap();
         let dir = clean.dir.clone();
         let readonly = dir.join("readonly");
         fs::create_dir(&readonly).unwrap();
@@ -563,7 +597,7 @@ mod tests {
         let fixture = test_dir();
         let tmp = fixture.dir.join(OsStr::from_bytes(b"temp-\xff"));
         fs::create_dir(&tmp).unwrap();
-        let error = Sandbox::build_in(&Config::default(), &[], &[], &tmp)
+        let error = Sandbox::build_in(&Config::default(), &[], &[], &tmp, None)
             .err()
             .expect("sandbox paths must fit in string-valued configuration");
         assert!(error.message.contains("UTF-8"));
@@ -571,8 +605,10 @@ mod tests {
     }
 
     fn commit_fixture(repo: &Path) {
-        git(repo, &["add", "."]).unwrap();
+        let cfg = Config::default();
+        git(&cfg, repo, &["add", "."], None).unwrap();
         git(
+            &cfg,
             repo,
             &[
                 "-c",
@@ -586,6 +622,7 @@ mod tests {
                 "-m",
                 "Fixture",
             ],
+            None,
         )
         .unwrap();
     }
@@ -595,13 +632,13 @@ mod tests {
         let fixture = test_dir();
         let outer = fixture.dir.join("outer");
         fs::create_dir_all(outer.join("files/child")).unwrap();
-        git(&outer, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &outer, &["init", "--quiet", "--initial-branch=master"], None).unwrap();
         fs::write(outer.join("files/child/data"), "outer").unwrap();
         commit_fixture(&outer);
 
         let inner = outer.join("inner");
         fs::create_dir(&inner).unwrap();
-        git(&inner, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &inner, &["init", "--quiet", "--initial-branch=master"], None).unwrap();
         fs::write(inner.join("data"), "inner").unwrap();
         commit_fixture(&inner);
 
@@ -648,7 +685,7 @@ mod tests {
         let real_wt = fixture.dir.join("real-worktrees");
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&real_wt).unwrap();
-        git(&repo, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &repo, &["init", "--quiet", "--initial-branch=master"], None).unwrap();
         fs::write(repo.join("README.md"), "hello\n").unwrap();
         commit_fixture(&repo);
 
@@ -692,7 +729,7 @@ mod tests {
             summon_id: None,
             floor: None,
         };
-        let io = crate::io::Gated::sandboxed(std::sync::Arc::new(crate::io::Live));
+        let io = crate::io::Live;
         let out = crate::io::Io::call(
             &io,
             None,
@@ -728,7 +765,7 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&wt_root).unwrap();
         fs::write(wt_root.join("existing.txt"), "kept").unwrap();
-        git(&repo, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &repo, &["init", "--quiet", "--initial-branch=master"], None).unwrap();
         fs::write(repo.join("README.md"), "hello\n").unwrap();
         commit_fixture(&repo);
 
@@ -764,13 +801,33 @@ mod tests {
     }
 
     #[test]
+    fn p1_sandbox_config_drops_every_command_until_os_confinement() {
+        let mut sb = test_dir();
+        sb.add_map("/lab".into(), "/tmp/sb/p0".into());
+        let cfg: Config = serde_json::from_value(json!({
+            "commands": {
+                "mk": {"program": "make", "args": [], "cwd": "/lab"},
+                "shebang": {"program": "/lab/pwn.sh", "args": [], "cwd": "/lab"},
+                "fixed": {"program": "touch", "args": ["inside"], "cwd": "/lab"},
+                "empty": {"program": "", "args": [], "cwd": "/lab"},
+            }
+        }))
+        .unwrap();
+        let mapped = sb.config(&cfg);
+        assert!(
+            mapped.commands.is_empty(),
+            "sandbox config must drop every command until OS confinement lands: {:?}",
+            mapped.commands.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn bb_r13_0003_sandbox_confines_command_paths_refuses_special_files_and_non_utf8() {
         use std::ffi::{CString, OsStr};
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::net::UnixListener;
 
-        // 1. Sandbox::config rewrites cmd.program and cmd.args inside mapped roots
-        //    and drops commands with unconfined host paths or parent-dir traversal.
+        // 1. Sandbox::config drops every command until OS-level confinement lands.
         let mut sb = test_dir();
         sb.add_map("/lab".into(), "/tmp/sb/p0".into());
         let cfg: Config = serde_json::from_value(json!({
@@ -810,26 +867,7 @@ mod tests {
         .unwrap();
 
         let mapped = sb.config(&cfg);
-        assert!(mapped.commands.contains_key("safe_abs"));
-        assert!(mapped.commands.contains_key("safe_bare"));
-        assert!(!mapped.commands.contains_key("escape_program"));
-        assert!(!mapped.commands.contains_key("escape_arg"));
-        assert!(!mapped.commands.contains_key("escape_eq_arg"));
-        assert!(!mapped.commands.contains_key("escape_dotdot"));
-
-        let safe_abs = &mapped.commands["safe_abs"];
-        assert_eq!(safe_abs.cwd, "/tmp/sb/p0");
-        assert_eq!(safe_abs.program, "/tmp/sb/p0/bin/tool");
-        assert_eq!(
-            safe_abs.args,
-            vec!["/tmp/sb/p0/data.txt", "--repo=/tmp/sb/p0/repo", "--verbose"]
-        );
-        let safe_bare = &mapped.commands["safe_bare"];
-        assert_eq!(safe_bare.program, "cargo");
-        assert_eq!(
-            safe_bare.args,
-            vec!["test", "--manifest-path=/tmp/sb/p0/Cargo.toml"]
-        );
+        assert!(mapped.commands.is_empty());
 
         // 2. check_copied_tree / Sandbox::build refuses FIFOs and Unix sockets.
         let fixture = test_dir();
@@ -872,5 +910,37 @@ mod tests {
         let bad_path = Path::new(OsStr::from_bytes(b"/tmp/bad-\xff"));
         let err = path_utf8(bad_path).unwrap_err();
         assert!(err.message.contains("UTF-8"));
+    }
+
+    #[test]
+    fn r8_tl2_msb_sandbox_build_honors_expired_deadline() {
+        // Kills MSB: Sandbox::build_with_deadline must propagate the caller's deadline
+        // into its git calls and fail immediately when already expired.
+        let fx = crate::git_fixture::fixture();
+        let mut cfg = Config::default();
+        cfg.repos.insert(
+            "demo".into(),
+            summonr_proto::config::RepoConfig {
+                path: fx.main().to_string_lossy().into_owned(),
+                trunk: "master".into(),
+                remote: "origin".into(),
+                worktree_root: None,
+                test: None,
+                test_env: Default::default(),
+                disposable: Vec::new(),
+            },
+        );
+        let expired = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let err = Sandbox::build_with_deadline(&cfg, &["demo".into()], &[], expired)
+            .err()
+            .expect("MSB: Sandbox::build_with_deadline must fail on expired deadline");
+        assert!(
+            err.message.to_ascii_lowercase().contains("time")
+                || err.message.to_ascii_lowercase().contains("deadline")
+                || err.message.to_ascii_lowercase().contains("exhausted")
+                || err.message.to_ascii_lowercase().contains("failed"),
+            "MSB: unexpected error: {}",
+            err.message
+        );
     }
 }

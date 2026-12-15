@@ -63,6 +63,14 @@ pub fn is_sensitive_env(name: &str, cfg: Option<&Config>) -> bool {
         || name.starts_with("GIT_CONFIG_KEY_")
         || name.starts_with("GIT_CONFIG_VALUE_")
         || name.starts_with("GIT_SSH")
+        || matches!(
+            name,
+            "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+                | "GIT_DIR"
+                | "GIT_WORK_TREE"
+                | "GIT_EXEC_PATH"
+        )
     {
         return true;
     }
@@ -302,7 +310,18 @@ impl Drain {
 /// Run a program directly (never via a shell) with explicit env, output,
 /// process-group/session isolation, deadline, and cancellation handling.
 pub fn run_process(spec: &ProcSpec<'_>) -> Result<ProcOutput, Fail> {
+    run_process_arg0(spec, None)
+}
+
+/// Like [`run_process`], optionally forcing `argv[0]` on Unix (TM1: multicall
+/// applet pinning).
+pub fn run_process_arg0(spec: &ProcSpec<'_>, arg0: Option<&str>) -> Result<ProcOutput, Fail> {
     let mut cmd = Command::new(spec.prog);
+    #[cfg(unix)]
+    if let Some(a0) = arg0 {
+        use std::os::unix::process::CommandExt;
+        cmd.arg0(a0);
+    }
     match &spec.env {
         EnvPolicy::Empty => {
             cmd.env_clear();
@@ -426,8 +445,7 @@ pub struct Launch {
     pub stdin: Option<String>,
 }
 
-/// Run a program in its own process group with no stdin and unbounded output.
-/// When `git` is true, applies `cfg.git_env` (if non-empty) and `LC_ALL=C`.
+#[cfg(test)]
 pub(crate) fn run_bounded_as(
     prog: &str,
     args: &[&str],
@@ -473,23 +491,40 @@ pub fn run_bounded_launch(
     cfg: Option<&Config>,
     launch: &Launch,
 ) -> Result<(i32, String, String), Fail> {
+    run_bounded_launch_arg0(prog, None, args, cwd, deadline, keep, cfg, launch)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_bounded_launch_arg0(
+    prog: &str,
+    arg0: Option<&str>,
+    args: &[&str],
+    cwd: &Path,
+    deadline: Option<Instant>,
+    keep: usize,
+    cfg: Option<&Config>,
+    launch: &Launch,
+) -> Result<(i32, String, String), Fail> {
     let env = match &launch.env {
         Some(vars) => EnvPolicy::Allowlist(vars.clone()),
         None => EnvPolicy::Base,
     };
-    run_process(&ProcSpec {
-        prog,
-        args,
-        cwd: Some(cwd),
-        deadline,
-        env,
-        extra_env: &[],
-        no_prompts: true,
-        stdin: launch.stdin.as_deref().map(str::as_bytes),
-        output: OutputPolicy::KeepTail(keep),
-        detach_session: false,
-        cfg,
-    })
+    run_process_arg0(
+        &ProcSpec {
+            prog,
+            args,
+            cwd: Some(cwd),
+            deadline,
+            env,
+            extra_env: &[],
+            no_prompts: true,
+            stdin: launch.stdin.as_deref().map(str::as_bytes),
+            output: OutputPolicy::KeepTail(keep),
+            detach_session: false,
+            cfg,
+        },
+        arg0,
+    )
     .map(ProcOutput::into_strings)
 }
 
@@ -615,5 +650,21 @@ providers:
         let mut guard = PgidGuard::new(0);
         let stored = guard.0.take();
         assert_eq!(stored, None, "PgidGuard::new(0) must store None");
+    }
+
+    #[test]
+    fn r9_l5_is_sensitive_env_blocks_git_config_and_dir_vars() {
+        for var in [
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_EXEC_PATH",
+        ] {
+            assert!(
+                is_sensitive_env(var, None),
+                "L5: {var} must be refused by is_sensitive_env"
+            );
+        }
     }
 }

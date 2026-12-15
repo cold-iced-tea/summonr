@@ -734,6 +734,7 @@ impl Core {
             "audit_verification": audit_ver,
             "chain_verification": chain_ver,
             "epitaph_merkle_root": merkle_root,
+            "hash_scheme": crate::epitaph::HASH_SCHEME,
             "audit_log": audit_rows,
             "epitaphs": epitaph_rows,
             "witnessings": witnessings,
@@ -766,6 +767,7 @@ impl Core {
                     "audit_entries": audit_count,
                     "epitaphs": epitaph_count,
                     "epitaph_merkle_root": merkle_root,
+                    "epitaph_hash_scheme": crate::epitaph::HASH_SCHEME,
                     "bundle_hash": bundle_hash,
                     "signature": sig,
                 }))
@@ -1183,8 +1185,10 @@ pub fn verify_evidence_bundle(
         hashes.push(hash.to_string());
         expected_ep_prev = Some((seq, hash.to_string()));
     }
-    let expected_merkle = crate::epitaph::merkle_root(&hashes);
-    if body["epitaph_merkle_root"].as_str() != Some(expected_merkle.as_str()) {
+    let expected_merkle = body["epitaph_merkle_root"].as_str().unwrap_or("").to_string();
+    let merkle_ok = crate::epitaph::merkle_root_matches(body.get("hash_scheme"), &hashes, &expected_merkle)
+        .map_err(|why| RpcErr::new("verification_failed", 15, format!("evidence bundle: {why}")))?;
+    if !merkle_ok {
         return Err(RpcErr::new(
             "verification_failed",
             15,

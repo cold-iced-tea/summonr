@@ -321,6 +321,7 @@ impl Run {
             selected: self.selected.clone(),
             cancel: self.cancel.clone(),
             grants: self.grants.clone(),
+            writable_roots: self.writable_roots.clone(),
             depth: self.depth,
             io: self.io.clone(),
             models_used: self.models_used.clone(),

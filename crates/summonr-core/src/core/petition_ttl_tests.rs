@@ -7,8 +7,11 @@ const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 
 fn home(config: &str) -> Home {
+    let cwd = std::env::temp_dir().join("summonr-test-ttl-cwd");
+    let _ = std::fs::create_dir_all(&cwd);
     Home::new(&format!(
-        "commands:\n  poke: {{program: /bin/true, cwd: /tmp, effect: write}}\n{config}"
+        "commands:\n  poke: {{program: /bin/true, cwd: '{}', effect: write}}\n{config}",
+        cwd.display()
     ))
 }
 

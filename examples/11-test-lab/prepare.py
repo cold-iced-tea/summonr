@@ -60,12 +60,14 @@ def configure(home, raw):
     if not stages:
         raise ValueError("Provide court test names or a structured report")
     raw_spec = json.dumps(spec, indent=2, allow_nan=False).encode()
-    spec_path = home / ("case-" + hashlib.sha256(raw_spec).hexdigest() + ".json")
+    work = home / "work"
+    work.mkdir(exist_ok=True)
+    spec_path = work / ("case-" + hashlib.sha256(raw_spec).hexdigest() + ".json")
     spec_path.write_bytes(raw_spec)
     commands = {}
     for name, (effect, action, parameter) in stages.items():
         argv = ["-B", str(HERE), str(spec_path), action]
-        cmd = {"program": sys.executable, "cwd": str(home), "args": argv, "effect": effect, "env": ["PATH"]}
+        cmd = {"program": sys.executable, "cwd": str(work), "args": argv, "effect": effect, "env": ["PATH"]}
         if parameter:
             argv.append("${" + parameter + "}")
             cmd["params"] = {parameter: {"max_length": 64} if parameter == "digest" else

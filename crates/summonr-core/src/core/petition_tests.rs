@@ -177,7 +177,8 @@ fn held_git_commit_does_not_bypass_commit_hooks() {
     let decided = permit(&h, petition["id"].as_str().unwrap());
     let decision = &decided["decided"][0];
     assert_eq!(decision["status"], "failed", "{decision}");
-    assert!(decision["result"]["error"].as_str().unwrap().contains("pre-commit"));
+    let err = decision["result"]["error"].as_str().unwrap().to_ascii_lowercase();
+    assert!(err.contains("pre-commit") || err.contains("core.hookspath"), "{err}");
     assert_eq!(sh(&f.feature(), &["rev-parse", "HEAD"]), head);
 }
 
@@ -222,11 +223,17 @@ fn held_git_push_does_not_follow_annotated_tags() {
     use crate::git_fixture::sh;
     sh(&f.main(), &["config", "push.followTags", "true"]);
     sh(&f.feature(), &["tag", "-a", "unreviewed", "-m", "fixture tag"]);
-    let reviewed = sh(&f.feature(), &["rev-parse", "HEAD"]);
     let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
-    let petition = file_tool(&h, held_tool("git.push", json!({"repo":"demo","branch":"feature"})));
-    assert_eq!(permit(&h, petition["id"].as_str().unwrap())["decided"][0]["status"], "applied");
-    assert_eq!(sh(&f.origin(), &["rev-parse", "refs/heads/feature"]), reviewed);
+    h.inscribe_def(held_tool("git.push", json!({"repo":"demo","branch":"feature"})), false);
+    h.call("grant", json!({"ritual":"held-tool","scopes":[{"reagent":"git","select":["push"]}],"hold":"never"})).unwrap();
+    // Round 9 Usability: `push.followTags` is inert because every `git push`
+    // passes `--no-follow-tags` and an explicit refspec, so the push is held
+    // normally and permitting it pushes the branch without pushing the tag.
+    let run = h.run(json!({"target":"held-tool"}));
+    assert_eq!(run["outcome"], "held", "{run}");
+    let pid = run["held"][0].as_str().unwrap();
+    let out = permit(&h, pid);
+    assert_eq!(out["decided"][0]["status"], "applied", "{out}");
     assert!(sh(&f.origin(), &["for-each-ref", "--format=%(refname)", "refs/tags"]).is_empty());
 }
 
@@ -378,7 +385,12 @@ fn held_gh_merge_refuses_advanced_base_sha() {
 }
 
 fn unbound_cmd_home() -> Home {
-    Home::new("commands:\n  poke: {program: /bin/true, cwd: /tmp, effect: write}\n")
+    let cwd = std::env::temp_dir().join("summonr-test-poke-cwd");
+    let _ = std::fs::create_dir_all(&cwd);
+    Home::new(&format!(
+        "commands:\n  poke: {{program: /bin/true, cwd: '{}', effect: write}}\n",
+        cwd.display()
+    ))
 }
 
 #[test]

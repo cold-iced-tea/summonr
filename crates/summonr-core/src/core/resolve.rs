@@ -394,6 +394,7 @@ impl Core {
                 }
             }
         }
+        let writable_roots = self.collect_run_writable_roots(&def, &grants)?;
         let grants = ritual::narrow_grants(&grants, &rendered_requires);
         let paused_grants = if !missing.is_empty() && version > 0 {
             let db = self.db.lock().unwrap();
@@ -415,12 +416,79 @@ impl Core {
             model,
             settings,
             grants,
+            writable_roots,
             missing,
             paused_grants,
             effects,
             warnings,
             refuse,
         })
+    }
+
+    /// R8H1: Compute one writable set per root run from the unnarrowed grants
+    /// of the root ritual and every ritual it can transitively call: file
+    /// `root`/`under`, configured `cmd` cwds, and static absolute bound-token
+    /// directories. Passed unchanged to every child `Run`.
+    pub(crate) fn collect_run_writable_roots(
+        &self,
+        def: &Ritual,
+        root_grants: &[Grant],
+    ) -> Result<Vec<PathBuf>, RpcErr> {
+        let mut all_grants: Vec<Grant> = root_grants.to_vec();
+        for child_name in self.call_tree(def)? {
+            let child_hash = {
+                let db = self.db.lock().unwrap();
+                Store::ritual_in(&db, &child_name, None)?.map(|(_, h, _)| h)
+            };
+            if let Some(h) = child_hash {
+                if let Ok(cg) = self.grants_for(&child_name, &h) {
+                    all_grants.extend(cg);
+                }
+            }
+        }
+        let mut out: Vec<PathBuf> = Vec::new();
+        let mut push_path = |p: &Path| {
+            let pb = p.to_path_buf();
+            if !out.contains(&pb) {
+                out.push(pb);
+            }
+        };
+        let mut include_all_cmds = false;
+        let mut cmd_names: BTreeSet<String> = BTreeSet::new();
+        for g in &all_grants {
+            if g.reagent == "file" {
+                for key in ["root", "under"] {
+                    if let Some(p) = g.on.get(key) {
+                        push_path(Path::new(p));
+                    }
+                }
+            } else if g.reagent == "cmd" {
+                if let Some(name) = g.on.get("command") {
+                    cmd_names.insert(name.clone());
+                } else {
+                    include_all_cmds = true;
+                }
+            }
+        }
+        for (name, c) in &self.cfg.commands {
+            if include_all_cmds || cmd_names.contains(name) {
+                push_path(Path::new(&c.cwd));
+                if c.effect == "write" {
+                    for arg in &c.args {
+                        if !arg.contains("${") && arg.starts_with('/') {
+                            let ap = Path::new(arg);
+                            push_path(ap);
+                            if let Some(parent) = ap.parent() {
+                                if parent != Path::new("/") {
+                                    push_path(parent);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub(super) fn check_path_target(target: &str, caller: &str) -> Result<(), RpcErr> {
@@ -650,6 +718,7 @@ impl Core {
             selected: Arc::new(Mutex::new(HashSet::new())),
             cancel: cancel.clone(),
             grants: Arc::new(r.grants),
+            writable_roots: Arc::new(r.writable_roots),
             depth: 0,
             io: io.unwrap_or_else(|| Arc::new(crate::io::Live)),
             models_used: Arc::new(Mutex::new(BTreeSet::new())),

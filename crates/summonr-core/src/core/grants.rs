@@ -553,6 +553,35 @@ impl Core {
             },
         )?;
         let mut atoms = self.grant_atoms(&p)?;
+        // R8H4: refuse any grant whose path overlaps Summonr's own config,
+        // state (including ro-index and sandboxes), or runtime dirs in either
+        // direction.
+        for g in &atoms {
+            if g.reagent == "file" {
+                for key in ["root", "under"] {
+                    if let Some(raw) = g.on.get(key) {
+                        if let Some(prot) = self.overlaps_summonr_protected_dir(Path::new(raw)) {
+                            return Err(RpcErr::invalid(format!(
+                                "grant on `{raw}` overlaps Summonr's protected directory `{}` and is refused",
+                                prot.display()
+                            )));
+                        }
+                    }
+                }
+            } else if g.reagent == "cmd" && (g.action == "write" || g.action == "*") {
+                if let Some(cmd_name) = g.on.get("command") {
+                    if let Some(cmd_cfg) = self.cfg.commands.get(cmd_name) {
+                        if let Some(prot) = self.overlaps_summonr_protected_dir(Path::new(&cmd_cfg.cwd)) {
+                            return Err(RpcErr::invalid(format!(
+                                "cmd.write grant on `{cmd_name}` (cwd `{}`) overlaps Summonr's protected directory `{}` and is refused",
+                                cmd_cfg.cwd,
+                                prot.display()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
         let (hash, open_steps) = self.db.tx(|tx| {
             let (_, hash, def) = Store::ritual_in(tx, ritual, None)?
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")))?;

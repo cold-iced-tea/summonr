@@ -877,7 +877,7 @@ fn setup_boundary_demo(
     // The reagent uses this repository's settings when applying the petition.
     for (key, value) in [
         ("user.name", "Summonr Demo"), ("user.email", "demo@summonr.local"),
-        ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null"),
+        ("commit.gpgsign", "false"),
     ] {
         demo_git(&repo, &["config", "--local", key, value])?;
     }

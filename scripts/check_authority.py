@@ -42,7 +42,9 @@ ALLOWLIST = [
     ("crates/summonr-core/src/core/server.rs", "handle_unsigned_request", "current_actor", 1, "audit attribution: propagate ActorGuard into cancel-on-drop tether thread"),
     ("crates/summonr-core/src/core/petitions.rs", "petition_decide_as", "current_actor", 1, "audit attribution: decided_by field on petition decision"),
     ("crates/summonr-core/src/core.rs", "record_run_principals", "familiar_allowed", 1, "schema migration 16: backfill pinned child rituals into legacy familiars.allowed"),
-    ("crates/summonr-core/src/core/storage.rs", "write_host_export", "host_write", 1, "authorized atomic host-export primitive (Act::WritePath + 0o600 staging)"),
+    ("crates/summonr-core/src/core/storage.rs", "write_host_export", "host_write", 1, "authorized atomic host-export primitive (Act::WritePath + 0o600 staging through a pinned directory handle)"),
+    ("crates/summonr-core/src/core/runs.rs", "authorize_cassette_write_path", "host_write", 1, "pins a host cassette directory after Act::WritePath, then authorizes its canonical target"),
+    ("crates/summonr-core/src/core/runs.rs", "invoke_spec", "host_write", 1, "pins the core-owned named-cassette directory for recording"),
     ("crates/summonr-core/src/core/org.rs", "org_init", "host_write", 1, "core config/root.pub pin creation"),
 ]
 
@@ -249,6 +251,10 @@ def scan_source(rel, text):
                 [("IDENT", "OpenOptions"), ("PUNCT", ":"), ("PUNCT", ":"), ("IDENT", "new"), ("PUNCT", "(")],
                 [("IDENT", "File"), ("PUNCT", ":"), ("PUNCT", ":"), ("IDENT", "create"), ("PUNCT", "(")],
                 [("IDENT", "File"), ("PUNCT", ":"), ("PUNCT", ":"), ("IDENT", "create_new"), ("PUNCT", "(")],
+                # Opening a host directory by handle is the gateway to writing in it.
+                [("IDENT", "PinnedDir"), ("PUNCT", ":"), ("PUNCT", ":"), ("IDENT", "parent_of"), ("PUNCT", "(")],
+                [("IDENT", "PinnedDir"), ("PUNCT", ":"), ("PUNCT", ":"), ("IDENT", "open"), ("PUNCT", "(")],
+                [("IDENT", "PinnedDir"), ("PUNCT", ":"), ("PUNCT", ":"), ("IDENT", "open_canonicalized"), ("PUNCT", "(")],
             )
         ):
             hits.append((rel, cur_fn, "host_write", line))
@@ -323,6 +329,7 @@ SELF_TEST_BANNED = [
     ("check_model_authority", "src/core/h.rs", "impl Core { fn handle(&self) { self.check_model_authority(m); } }"),
     ("host_write", "src/core/h.rs", "impl Core { fn handle(&self) { let _ = self.operator_role_by_name(n); } }"),
     ("host_write", "src/core/h.rs", 'fn handle(p: &str) { let _ = std::fs::write(p, b"x"); }'),
+    ("host_write", "src/core/h.rs", "fn handle(p: &Path) { let _ = crate::pinned_dir::PinnedDir::parent_of(p); }"),
 ]
 
 SELF_TEST_SAFE = """

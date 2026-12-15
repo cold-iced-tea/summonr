@@ -164,41 +164,25 @@ impl Gated {
         Self { policy: Gate::Sealed, inner }
     }
 
-    fn is_remote_git(operation: &str) -> bool {
-        matches!(
-            operation,
-            "git.push" | "git.delete_remote_branch" | "git.fetch" | "git.remote_head"
-        )
-    }
-
-    fn local(operation: &str) -> bool {
-        match operation.split_once('.') {
-            Some(("git", op)) => matches!(
-                op,
-                "repos"
-                    | "log"
-                    | "status"
-                    | "ahead_behind"
-                    | "merged"
-                    | "head"
-                    | "worktrees"
-                    | "branches"
-                    | "info"
-                    | "worktree_for"
-                    | "branch_exists"
-                    | "cleanup_plan"
-                    | "merge_ff"
-                    | "delete_branch"
-                    | "remove_worktree"
-                    | "worktree_add"
-                    | "commit"
-                    | "hash_paths"
-                    | "diff"
-                    | "apply_patch"
-            ),
-            Some(("file" | "trial" | "cmd", _)) => true,
-            _ => false,
-        }
+    /// The ONLY operations permitted to execute in a sandboxed drill until
+    /// OS-level confinement lands (see `summonr-team briefs/sandbox-os-confinement.md`).
+    /// `data.*` are pure built-ins; `file.*` are descriptor-relative and confined
+    /// to the sandbox's disposable copies (and refuse `.git` admin paths).
+    /// Every other operation (`cmd.*`, `trial.*`, `git.*`, external reagents, etc.)
+    /// is refused fail-closed.
+    pub fn sandbox_admits(operation: &str) -> bool {
+        Self::sealed_admits(operation)
+            || matches!(
+                operation,
+                "file.walk"
+                    | "file.read_text"
+                    | "file.read_json"
+                    | "file.stat"
+                    | "file.list"
+                    | "file.write_text"
+                    | "file.append_jsonl"
+                    | "file.delete"
+            )
     }
 
     /// Only the built-in `data` reagent's pure tools; never a configured
@@ -224,11 +208,7 @@ impl Io for Gated {
     fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
         match self.policy {
             Gate::Simulate => is_write(cfg, operation),
-            Gate::Sandboxed => {
-                ((is_write(cfg, operation) || Self::is_remote_git(operation))
-                    && !Self::local(operation))
-                    || (self.offline() && is_exec(cfg, operation))
-            }
+            Gate::Sandboxed => !Self::sandbox_admits(operation),
             // Every operation but a pure `data` one is suppressed, so the
             // executor files no petition, takes no fence and charges no price.
             Gate::Sealed => !Self::sealed_admits(operation),
@@ -257,6 +237,11 @@ impl Io for Gated {
         args: &Value,
         auth: &reagent::Authority,
     ) -> Result<Value, reagent::Fail> {
+        if self.policy == Gate::Sandboxed && !Self::sandbox_admits(operation) {
+            return Err(reagent::Fail::Denied(format!(
+                "sandboxed drill: `{operation}` is refused; a sandboxed drill only allows pure `data.*` and sandbox-confined `file.*` operations until OS-level confinement lands (see summonr-team briefs/sandbox-os-confinement.md)"
+            )));
+        }
         if !self.simulates(operation, auth.config) {
             return self.inner.call(root, operation, args, auth);
         }
@@ -425,47 +410,59 @@ fn effect(cfg: Option<&crate::util::Config>, operation: &str) -> Option<&'static
 /// leaves a usable file.
 pub struct Recording {
     inner: Arc<dyn Io>,
-    path: PathBuf,
+    /// The cassette's directory, resolved once when recording began; every
+    /// save is relative to this handle.
+    dir: crate::pinned_dir::PinnedDir,
+    name: std::ffi::OsString,
     cassette: Mutex<Cassette>,
     record_error: Mutex<Option<String>>,
 }
 
 impl Recording {
+    /// Pin `path`'s parent directory, then [`Recording::new_in`].
+    pub fn new(inner: Arc<dyn Io>, path: PathBuf) -> Result<Self, String> {
+        let (dir, name) = crate::pinned_dir::PinnedDir::parent_of(&path)
+            .map_err(|e| format!("cannot record to {}: {e}", path.display()))?;
+        Self::new_in(inner, dir, name)
+    }
+
     /// Saves the empty cassette at once, so an unwritable path fails before
     /// any step runs. An existing file is replaced only if it is a regular
-    /// cassette file (never a symlink or non-regular file).
-    pub fn new(inner: Arc<dyn Io>, path: PathBuf) -> Result<Self, String> {
+    /// cassette file (never a symlink or non-regular file). Every later save
+    /// goes through `dir`'s handle, never back through its path.
+    pub fn new_in(
+        inner: Arc<dyn Io>,
+        dir: crate::pinned_dir::PinnedDir,
+        name: std::ffi::OsString,
+    ) -> Result<Self, String> {
+        use crate::pinned_dir::EntryKind;
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         let cassette = Cassette::default();
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(format!(
-                        "will not record over a symlink or non-regular file: {}",
-                        path.display()
-                    ));
-                }
-                cassette::load(&path).map_err(|e| {
+        let path = dir.display_path(&name);
+        match dir.entry_kind(&name) {
+            Ok(Some(EntryKind::File)) => {
+                cassette::load_in(&dir, &name).map_err(|e| {
                     format!("will not record over a file that is not a cassette: {e}")
                 })?;
-                cassette::save(&path, &cassette).map_err(|e| format!("cannot record to {e}"))?;
+                cassette::save_in(&dir, &name, &cassette).map_err(|e| format!("cannot record to {e}"))?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Atomically create the new cassette file with O_CREAT | O_EXCL | O_NOFOLLOW
-                // to prevent symlink TOCTOU overwrite between check and creation.
+            Ok(Some(_)) => {
+                return Err(format!(
+                    "will not record over a symlink or non-regular file: {}",
+                    path.display()
+                ));
+            }
+            Ok(None) => {
+                // Create the new cassette with O_CREAT | O_EXCL | O_NOFOLLOW
+                // relative to the pinned directory.
                 let body = serde_json::to_vec_pretty(&cassette).map_err(|e| e.to_string())?;
-                let mut opts = std::fs::OpenOptions::new();
-                opts.write(true).create_new(true).mode(0o600);
-                #[cfg(unix)]
-                opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-                let mut f = opts
-                    .open(&path)
+                let mut f = dir
+                    .create_new(&name, 0o600)
                     .map_err(|e| format!("cannot record to {}: {e}", path.display()))?;
                 f.write_all(&body)
                     .and_then(|()| f.sync_all())
                     .map_err(|e| {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = dir.unlink(&name);
                         format!("cannot record to {}: {e}", path.display())
                     })?;
             }
@@ -475,7 +472,8 @@ impl Recording {
         }
         Ok(Recording {
             inner,
-            path,
+            dir,
+            name,
             cassette: Mutex::new(cassette),
             record_error: Mutex::new(None),
         })
@@ -496,7 +494,7 @@ impl Recording {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         c.entries.push(entry);
-        cassette::save(&self.path, &c).map_err(|e| format!("cassette could not be saved: {e}"))
+        cassette::save_in(&self.dir, &self.name, &c).map_err(|e| format!("cassette could not be saved: {e}"))
     }
 }
 
@@ -861,6 +859,38 @@ mod tests {
         assert_eq!(n, json!(2));
         assert_eq!(crate::cassette::load(&path).unwrap().entries.len(), 2);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn p1_recording_keeps_writing_its_pinned_directory_after_a_parent_symlink_swap() {
+        let t = summonr_test_support::TempDir::new("rec-swap");
+        let base = std::fs::canonicalize(&*t).unwrap();
+        let (lab, victim) = (base.join("lab"), base.join("victim"));
+        std::fs::create_dir_all(lab.join("out")).unwrap();
+        std::fs::create_dir_all(victim.join("out")).unwrap();
+        // A file the core's user can write, outside the scoped directory.
+        std::fs::write(victim.join("out/c.json"), "owner data").unwrap();
+
+        // Recording is set up (and its path checked) against lab/out ...
+        let rec = Recording::new(Arc::new(Live), lab.join("out/c.json")).unwrap();
+        // ... then a parent is swapped for a symlink to the victim mid-run.
+        std::fs::rename(&lab, base.join("lab-moved")).unwrap();
+        std::os::unix::fs::symlink(&victim, &lab).unwrap();
+
+        let schema = json!({"type":"object"});
+        let settings = BTreeMap::new();
+        rec.chat("u", "mock/keyword", "a", chat_req("one", &schema, &settings))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(victim.join("out/c.json")).unwrap(),
+            "owner data",
+            "the next cassette save followed the swapped-in symlink"
+        );
+        assert_eq!(
+            crate::cassette::load(&base.join("lab-moved/out/c.json")).unwrap().entries.len(),
+            1,
+            "the save lands in the directory that was checked"
+        );
     }
 
     #[test]
@@ -1437,15 +1467,36 @@ mod tests {
     fn r22_0002_sandboxed_simulates_remote_git_and_allows_local_git() {
         let gated = Gated::sandboxed(Arc::new(Live));
         assert!(!gated.offline());
-        // Remote git mutations and remote reads must be simulated under Gate::Sandboxed
-        assert!(gated.simulates("git.push", None));
-        assert!(gated.simulates("git.delete_remote_branch", None));
-        assert!(gated.simulates("git.fetch", None));
-        assert!(gated.simulates("git.remote_head", None));
-        // Local git mutations remain local under Gate::Sandboxed
-        assert!(!gated.simulates("git.commit", None));
-        assert!(!gated.simulates("git.apply_patch", None));
-        assert!(!gated.simulates("git.merge_ff", None));
+        // Only pure `data.*` and sandbox-confined `file.*` are admitted under Gate::Sandboxed.
+        assert!(!gated.simulates("data.count", None));
+        assert!(!gated.simulates("file.read_text", None));
+        assert!(!gated.simulates("file.write_text", None));
+        assert!(!gated.simulates("file.delete", None));
+        // Every non-allowlisted op (`git.*`, `trial.*`, `cmd.*`, external) is refused fail-closed.
+        let selected = Mutex::new(HashSet::new());
+        let auth = auth_with(&[], &selected);
+        for refused_op in [
+            "git.push",
+            "git.delete_remote_branch",
+            "git.fetch",
+            "git.remote_head",
+            "git.status",
+            "git.commit",
+            "git.apply_patch",
+            "git.merge_ff",
+            "trial.run",
+            "cmd.read",
+            "cmd.write",
+            "ext.send",
+        ] {
+            assert!(gated.simulates(refused_op, None), "{refused_op} must not be admitted");
+            let err = gated.call(None, refused_op, &json!({}), &auth).unwrap_err();
+            assert!(
+                err.message().contains("briefs/sandbox-os-confinement.md"),
+                "{refused_op} refusal must name the confinement brief: {}",
+                err.message()
+            );
+        }
     }
 
     #[test]

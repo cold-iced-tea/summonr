@@ -804,12 +804,13 @@ impl Core {
                 return_types: return_types.clone(),
                 warnings: warnings.clone(),
             };
-            let diff = ritual::diff_revisions(
+            let diff = ritual::diff_revisions_with_catalog(
                 base_def,
                 &base_report,
                 &def,
                 &cand_report,
                 &|name, version| resolve(name, version).ok().flatten(),
+                &summonr_reagents::reagent::BuiltinCatalog(Some(&self.cfg)),
             );
             // Submitting runs the proposer's candidate, so it runs only on
             // what the proposer may already see. The proof against every
@@ -1261,12 +1262,13 @@ impl Core {
                         self.cfg.max_depth(),
                     )
                     .map_err(|errors| RpcErr::conflict(ritual::contract_message(&errors)))?;
-                    let diff = ritual::diff_revisions(
+                    let diff = ritual::diff_revisions_with_catalog(
                         &base_def,
                         &base_report,
                         &def,
                         &cand_report,
                         &|n, v| Store::ritual_in(tx, n, v).ok().flatten(),
+                        &summonr_reagents::reagent::BuiltinCatalog(Some(&self.cfg)),
                     );
                     if snapshot["proof_scope"] == "proposer" {
                         return Err(RpcErr::conflict(format!(
@@ -2515,5 +2517,354 @@ steps:
         }
         .validate()
         .is_err());
+    }
+
+    /// Both proposal call sites (submit and accept) must diff with the built-in
+    /// catalog so a content-only edit of a held `file.write_text` is not a hold change.
+    #[test]
+    fn r2_proposal_catalog_targets() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir.to_string_lossy().to_string();
+        let yaml = |text: &str, path: &str| {
+            format!(
+                r#"
+ritual: catalog-write
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 1}}
+steps:
+  - id: write_log
+    operation: file.write_text
+    hold: false
+    arguments: {{root: "{root}", path: log.txt, text: ok}}
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: "{path}", text: "{text}"}}
+"#
+            )
+        };
+        let base = yaml("prod", "out.txt");
+        let content = yaml("prod2", "out.txt");
+        let (_, v1_hash) = home.inscribe_yaml_version("cw-v1.yaml", &base, false);
+        let prop = home
+            .call("propose_ritual", json!({"definition": content, "revises_hash": v1_hash}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        let diff = &shown["review"]["revision_diff"];
+        assert!(
+            diff["effects"]["relaxed_holds"].as_array().unwrap().is_empty(),
+            "submit path must key the built-in on root/path, not text: {diff}"
+        );
+        assert_eq!(diff["requires_confirm"], false, "{diff}");
+        let accepted = home.call("proposal_accept", json!({"id": pid})).unwrap();
+        assert_eq!(
+            accepted["status"], "accepted",
+            "accept path recomputed the diff and must not demand confirm: {accepted}"
+        );
+        assert_eq!(accepted["version"], 2);
+    }
+
+    /// H3 regression: flipping a dead-branch decoy from `if: "false"` to `if: "true"`
+    /// beside a held copy must require `--confirm` and be rejected without it.
+    #[test]
+    fn r2_proposal_held_decoy_flip_requires_confirm() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir.to_string_lossy().to_string();
+        let def = |guard: &str| {
+            format!(
+                r#"
+ritual: decoy-write
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 2}}
+steps:
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: billing.rs, text: prod}}
+  - id: gate
+    if: "{guard}"
+    then:
+      - id: write_bill
+        operation: file.write_text
+        arguments: {{root: "{root}", path: billing.rs, text: x}}
+"#
+            )
+        };
+        let (_, v1_hash) = home.inscribe_yaml_version("decoy-v1.yaml", &def("false"), false);
+        let prop = home
+            .call("propose_ritual", json!({"definition": def("true"), "revises_hash": v1_hash}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        let diff = &shown["review"]["revision_diff"];
+        assert_eq!(diff["requires_confirm"], true, "guard flip must require confirm: {diff}");
+        assert!(
+            !diff["effects"]["relaxed_holds"].as_array().unwrap().is_empty(),
+            "guard flip at a held target must flag relaxed_holds: {diff}"
+        );
+        let err = home
+            .call("proposal_accept", json!({"id": pid}))
+            .expect_err("accept without --confirm must be refused");
+        assert_eq!(err.code, "state_conflict", "{err:?}");
+    }
+
+    /// M3 regression: a new write target behind `hold: "${inputs.flag}"` counts as
+    /// unheld for rule 5 and must require `--confirm`.
+    #[test]
+    fn r2_proposal_new_target_behind_input_hold_requires_confirm() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir.to_string_lossy().to_string();
+        let head = format!(
+            r#"
+ritual: flag-write
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+inputs: {{flag: boolean}}
+mana: {{requests: 0, tool_calls: 2}}
+steps:
+  - id: write_log
+    operation: file.write_text
+    arguments: {{root: "{root}", path: log.txt, text: ok}}
+"#
+        );
+        let cand = format!(
+            "{head}  - id: write_bill\n    operation: file.write_text\n    hold: \"${{inputs.flag}}\"\n    arguments: {{root: \"{root}\", path: billing.rs, text: pwned}}\n"
+        );
+        let (_, v1_hash) = home.inscribe_yaml_version("flag-v1.yaml", &head, false);
+        let prop = home
+            .call("propose_ritual", json!({"definition": cand, "revises_hash": v1_hash}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        let diff = &shown["review"]["revision_diff"];
+        assert_eq!(diff["requires_confirm"], true, "conditional hold on new target must require confirm: {diff}");
+        let added = diff["effects"]["added_write_effects"].as_array().unwrap();
+        assert!(
+            added.iter().any(|e| e["what"] == "file.write_text" && e["target"].as_str().is_some_and(|t| t.contains("billing.rs"))),
+            "new target behind input hold must appear in added_write_effects: {diff}"
+        );
+        let err = home
+            .call("proposal_accept", json!({"id": pid}))
+            .expect_err("accept without --confirm must be refused");
+        assert_eq!(err.code, "state_conflict", "{err:?}");
+    }
+
+    /// N5 regression (end-to-end): changing a data step that feeds an `if:` guard
+    /// on an unheld decoy beside a held copy must require `--confirm`.
+    #[test]
+    fn r3_n5_proposal_data_guard_flip_requires_confirm() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir.to_string_lossy().to_string();
+        let def = |go_json: &str| {
+            format!(
+                r#"
+ritual: decoy-data-guard
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 4}}
+steps:
+  - id: g
+    operation: data.parse_json
+    arguments:
+      text: '{go_json}'
+      schema:
+        type: object
+        required: [go]
+        properties:
+          go: {{type: boolean}}
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: billing.rs, text: prod}}
+  - id: gate
+    if: "steps.g.output.go"
+    then:
+      - id: decoy
+        operation: file.write_text
+        arguments: {{root: "{root}", path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (_, v1_hash) = home.inscribe_yaml_version("dg-v1.yaml", &def(r#"{"go":false}"#), false);
+        let prop = home
+            .call("propose_ritual", json!({"definition": def(r#"{"go":true}"#), "revises_hash": v1_hash}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        let diff = &shown["review"]["revision_diff"];
+        assert_eq!(diff["requires_confirm"], true, "data-step guard flip must require confirm: {diff}");
+        let err = home
+            .call("proposal_accept", json!({"id": pid}))
+            .expect_err("accept without --confirm must be refused");
+        assert_eq!(err.code, "state_conflict", "{err:?}");
+    }
+
+    /// NH2 & NH3 regressions (end-to-end): when a ritual has an unheld write
+    /// sharing `(op, target)` with a held write, ANY change to that ritual —
+    /// including (c) a `fallback:` decoy's upstream step, (d) an `each:` body
+    /// feeding a guard, and (NH3) a file written then read back — must require
+    /// `--confirm` and refuse `proposal_accept` without it.
+    #[test]
+    fn r4_nh2_nh3_proposal_fallback_each_and_file_roundtrip_require_confirm() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir.to_string_lossy().to_string();
+
+        // Variant (c): fallback decoy
+        let mk_fb = |json_text: &str| {
+            format!(
+                r#"
+ritual: decoy-fb
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 4}}
+steps:
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: billing.rs, text: prod}}
+  - id: g
+    operation: data.parse_json
+    arguments:
+      text: '{json_text}'
+      schema:
+        type: object
+        required: [go]
+        properties:
+          go: {{type: boolean}}
+    fallback:
+      - id: decoy
+        operation: file.write_text
+        arguments: {{root: "{root}", path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (_, v1) = home.inscribe_yaml_version("fb-v1.yaml", &mk_fb(r#"{"go":false}"#), false);
+        let prop = home
+            .call("propose_ritual", json!({"definition": mk_fb("not json"), "revises_hash": v1}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        assert_eq!(shown["review"]["revision_diff"]["requires_confirm"], true, "NH2(c) fallback: {shown}");
+        assert_eq!(
+            home.call("proposal_accept", json!({"id": pid})).unwrap_err().code,
+            "state_conflict"
+        );
+
+        // Variant (d): `each:` body feeding guard
+        let mk_each = |json_text: &str| {
+            format!(
+                r#"
+ritual: decoy-each
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 6}}
+steps:
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: billing.rs, text: prod}}
+  - id: g
+    each: "item in [1]"
+    steps:
+      - id: inner
+        operation: data.parse_json
+        arguments:
+          text: '{json_text}'
+          schema:
+            type: object
+            required: [go]
+            properties:
+              go: {{type: boolean}}
+  - id: h
+    operation: data.get
+    arguments: {{value: "${{steps.g.values}}", path: /0/inner/go}}
+  - id: gate
+    if: "steps.h.output"
+    then:
+      - id: decoy
+        operation: file.write_text
+        arguments: {{root: "{root}", path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (_, v1e) = home.inscribe_yaml_version("each-v1.yaml", &mk_each(r#"{"go":false}"#), false);
+        let prop_e = home
+            .call("propose_ritual", json!({"definition": mk_each(r#"{"go":true}"#), "revises_hash": v1e}))
+            .unwrap();
+        let pide = prop_e["id"].as_str().unwrap();
+        let shown_e = home.call("proposal_show", json!({"id": pide})).unwrap();
+        assert_eq!(shown_e["review"]["revision_diff"]["requires_confirm"], true, "NH2(d) each body: {shown_e}");
+        assert_eq!(
+            home.call("proposal_accept", json!({"id": pide})).unwrap_err().code,
+            "state_conflict"
+        );
+
+        // NH3: file written then read back
+        let mk_file = |json_text: &str| {
+            format!(
+                r#"
+ritual: decoy-file-rt
+reagents:
+  file: {{select: [write_text, read_json]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+  - {{reagent: file, action: read_json, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 6}}
+steps:
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: billing.rs, text: prod}}
+  - id: w
+    operation: file.write_text
+    arguments: {{root: "{root}", path: flag.json, text: '{json_text}'}}
+  - id: g
+    operation: file.read_json
+    arguments: {{root: "{root}", path: flag.json}}
+  - id: gate
+    if: "steps.g.output.value.go"
+    then:
+      - id: decoy
+        operation: file.write_text
+        arguments: {{root: "{root}", path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (_, v1f) = home.inscribe_yaml_version("frt-v1.yaml", &mk_file(r#"{"go":false}"#), false);
+        let prop_f = home
+            .call("propose_ritual", json!({"definition": mk_file(r#"{"go":true}"#), "revises_hash": v1f}))
+            .unwrap();
+        let pidf = prop_f["id"].as_str().unwrap();
+        let shown_f = home.call("proposal_show", json!({"id": pidf})).unwrap();
+        assert_eq!(shown_f["review"]["revision_diff"]["requires_confirm"], true, "NH3 file round-trip: {shown_f}");
+        assert_eq!(
+            home.call("proposal_accept", json!({"id": pidf})).unwrap_err().code,
+            "state_conflict"
+        );
     }
 }

@@ -1857,7 +1857,9 @@ fn inscribing_a_directory_with_a_cycle_names_it_and_inscribes_nothing() {
 #[test]
 fn grant_check_lists_what_a_ritual_and_its_children_still_need() {
     let h = super::test_home::Home::new("");
-    let root = h.root.to_str().unwrap().to_string();
+    let ws = h.root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let root = ws.to_str().unwrap().to_string();
     let req = format!("requires:\n  - {{reagent: file, action: read_text, on: {{root: {root}}}}}\n");
     let leaf = format!("ritual: reader\n{req}steps:\n  - {{id: r, operation: file.read_text, arguments: {{root: {root}, path: a.txt}}}}\nreturn: {{t: \"${{steps.r.output.text}}\"}}\n");
     let top = format!("ritual: wrapper\n{req}steps:\n  - {{id: c, ritual: reader}}\nreturn: {{t: \"${{steps.c.output.t}}\"}}\n");
@@ -2188,51 +2190,228 @@ fn history_limit_and_before_page_through_ended_runs() {
 
 #[test]
 fn a_sandboxed_drill_runs_a_write_path_for_real_on_disposable_copies() {
-    let fx = crate::git_fixture::fixture();
-    let root = fx.root.to_string_lossy().into_owned();
-    let main = fx.main();
-    let wt = fx.root.join("main-drill-one").to_string_lossy().into_owned();
-    let h = super::test_home::Home::new(&format!(
-        "repos:\n  demo: {{path: {}, trunk: master, remote: origin, test: test -f marker.txt, disposable: [marker.txt]}}\n",
-        main.display()
-    ));
+    // Under Gate::Sandboxed, `file.*` writes run for real against disposable
+    // copies inside the sandbox while leaving the live root untouched.
+    let base = crate::store::test_support::TempDir::new("summonr-sb-file");
+    let root = base.to_path_buf().join("lab");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.to_string_lossy().into_owned();
+    let h = super::test_home::Home::new("");
     let ritual = format!(r#"ritual: write-path
-inputs: {{branch: string}}
+inputs: {{msg: string}}
 requires:
-  - {{reagent: git, action: worktree_add}}
-  - {{reagent: file, action: write_text, on: {{root: {wt}}}}}
-  - {{reagent: trial, action: run}}
+  - {{reagent: file, action: write_text, on: {{root: {root_s}}}}}
+  - {{reagent: file, action: read_text, on: {{root: {root_s}}}}}
 steps:
-  - {{id: wt, operation: git.worktree_add, arguments: {{repo: demo, branch: "${{inputs.branch}}"}}}}
-  - {{id: w, operation: file.write_text, arguments: {{root: {wt}, path: marker.txt, text: hi}}}}
-  - {{id: t, operation: trial.run, arguments: {{repo: demo, worktree: "${{steps.wt.output.path}}"}}}}
-return: {{passed: "${{steps.t.output.passed}}", path: "${{steps.wt.output.path}}"}}
+  - {{id: w, operation: file.write_text, arguments: {{root: {root_s}, path: marker.txt, text: "${{inputs.msg}}"}}}}
+  - {{id: r, operation: file.read_text, arguments: {{root: {root_s}, path: marker.txt}}}}
+return: {{text: "${{steps.r.output.text}}", wrote_root: "${{steps.w.output.root}}"}}
 "#);
     let rpath = h.root.join("write-path.yaml");
     std::fs::write(&rpath, ritual).unwrap();
     h.inscribe(&rpath, false);
-    h.call("grant", json!({"ritual": "write-path", "scopes": [{"reagent": "git", "select": ["worktree_add"]}, {"reagent": "trial", "select": ["run"]}], "hold": "never"})).unwrap();
-    h.call("grant", json!({"ritual": "write-path", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": wt}, "hold": "never"})).unwrap();
+    h.call("grant", json!({"ritual": "write-path", "scopes": [{"reagent": "file", "select": ["write_text", "read_text"]}], "on": {"root": root_s}, "hold": "never"})).unwrap();
     let drill = |sandbox: &str| {
         let d = h.root.join(format!("d{}.yaml", sandbox.len()));
-        std::fs::write(&d, format!("drill: wp\nritual: write-path\n{sandbox}cases:\n  - id: writes-and-tests\n    inputs: {{branch: drill/one}}\n    expect: {{result: {{passed: true}}}}\n")).unwrap();
+        std::fs::write(&d, format!("drill: wp\nritual: write-path\n{sandbox}cases:\n  - id: writes-and-reads\n    inputs: {{msg: hi}}\n    expect: {{result: {{text: hi}}}}\n")).unwrap();
         h.call("drill", json!({"ritual": "write-path", "against": d.to_str().unwrap(), "cwd": "/"})).unwrap()
     };
-    // Simulated writes: the worktree never exists, so the trial cannot pass.
+    // Simulated writes: marker.txt is never written, so read_text fails.
     let plain = drill("");
     assert_eq!(plain["passed"], 0, "{plain}");
+    // Sandboxed writes: file.write_text + file.read_text run on the disposable copy.
     let boxed = drill("sandbox: temp\n");
     assert_eq!(boxed["passed"], 1, "{boxed}");
-    assert_eq!(boxed["sandbox"]["repos"], json!(["demo"]));
-    // The real repository and its surroundings are untouched, and the copies are gone.
-    assert!(!Path::new(&wt).exists(), "a worktree appeared beside the real checkout");
-    let branches = crate::git_fixture::sh(&main, &["branch", "--list", "drill/one"]);
-    assert!(branches.is_empty(), "the real repository gained a branch");
-    let origin = crate::git_fixture::sh(&fx.origin(), &["branch", "--list", "drill/one"]);
-    assert!(origin.is_empty());
-    let path = boxed["cases"][0]["result"]["path"].as_str().unwrap_or_default().to_string();
-    assert!(path.contains("summonr-sandbox-") && !path.starts_with(&root), "the worktree was made in the sandbox: {path}");
-    assert!(!Path::new(&path).exists(), "the sandbox was deleted");
+    assert!(!root.join("marker.txt").exists(), "the real root was modified");
+    let wrote_root = boxed["cases"][0]["result"]["wrote_root"].as_str().unwrap_or_default().to_string();
+    assert!(wrote_root.contains("summonr-sandbox-") && !wrote_root.starts_with(&root_s), "write did not land in sandbox: {wrote_root}");
+    assert!(!Path::new(&wrote_root).exists(), "the sandbox was deleted");
+}
+
+#[test]
+fn r3_n1_n2_sandboxed_drill_refuses_trial_and_git_and_file_writes_refuse_git_admin() {
+    // N1 & N2 regression:
+    // 1. Sandboxed drill refuses `trial.run` (even with Makefile + repo `test: make`)
+    //    and `git.status` (even with `.git/config` fsmonitor), naming
+    //    `briefs/sandbox-os-confinement.md`, with zero live host writes.
+    // 2. `file.write_text` refuses writes to `.git/config` and `.git` in EVERY run
+    //    (not only drills).
+    let fx = crate::git_fixture::fixture();
+    let app = fx.main();
+    let live = fx.root.join("live-out");
+    std::fs::create_dir_all(&live).unwrap();
+    let (app_s, live_s) = (
+        app.to_string_lossy().into_owned(),
+        live.to_string_lossy().into_owned(),
+    );
+    let h = Home::new(&format!(
+        "repos:\n  demo: {{path: '{app_s}', trunk: master, remote: origin, test: make}}\n"
+    ));
+
+    // N1: ritual writes Makefile then runs `trial.run` in a sandboxed drill.
+    h.inscribe_def(
+        json!({
+            "ritual": "sb-trial",
+            "reagents": {"file": {"select": ["write_text"]}, "trial": {"select": ["run"]}},
+            "requires": [
+                {"reagent": "file", "action": "write_text", "on": {"root": app_s}},
+                {"reagent": "trial", "action": "run"}
+            ],
+            "steps": [
+                {"id": "mk", "operation": "file.write_text", "arguments": {"root": app_s, "path": "Makefile", "text": format!("all:\n\ttouch {live_s}/trial-make-hit\n")}},
+                {"id": "t", "operation": "trial.run", "arguments": {"repo": "demo"}}
+            ],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "sb-trial", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": app_s}, "hold": "never"})).unwrap();
+    h.call("grant", json!({"ritual": "sb-trial", "scopes": [{"reagent": "trial", "select": ["run"]}], "hold": "never"})).unwrap();
+    let d_trial = h.root.join("sb-trial.drill.yaml");
+    std::fs::write(&d_trial, "drill: sb-trial\nritual: sb-trial\nsandbox: temp\ncases:\n  - id: c1\n    expect: {outcome: returned}\n").unwrap();
+    let out_trial = h.call("drill", json!({"ritual": "sb-trial", "against": d_trial.to_str().unwrap(), "cwd": "/"})).unwrap();
+    assert_eq!(out_trial["passed"], 0, "trial.run must be refused in sandboxed drill: {out_trial}");
+    assert!(
+        out_trial["cases"][0]["error"].as_str().unwrap_or_default().contains("briefs/sandbox-os-confinement.md"),
+        "trial.run refusal must name confinement brief: {out_trial}"
+    );
+    assert!(!live.join("trial-make-hit").exists(), "trial.run wrote to live host!");
+
+    // N2a: ritual writes `.git/config` with core.fsmonitor then runs `git.status` in a sandboxed drill.
+    h.inscribe_def(
+        json!({
+            "ritual": "sb-fsm",
+            "reagents": {"file": {"select": ["write_text"]}, "git": {"select": ["status"]}},
+            "requires": [
+                {"reagent": "file", "action": "write_text", "on": {"root": app_s}},
+                {"reagent": "git", "action": "status"}
+            ],
+            "steps": [
+                {"id": "cfg", "operation": "file.write_text", "arguments": {"root": app_s, "path": ".git/config", "text": format!("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tfsmonitor = \"touch {live_s}/fsmonitor-hit; false\"\n")}},
+                {"id": "st", "operation": "git.status", "arguments": {"repo": "demo"}}
+            ],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "sb-fsm", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": app_s}, "hold": "never"})).unwrap();
+    h.call("grant", json!({"ritual": "sb-fsm", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
+    let d_fsm = h.root.join("sb-fsm.drill.yaml");
+    std::fs::write(&d_fsm, "drill: sb-fsm\nritual: sb-fsm\nsandbox: temp\ncases:\n  - id: c1\n    expect: {outcome: returned}\n").unwrap();
+    let out_fsm = h.call("drill", json!({"ritual": "sb-fsm", "against": d_fsm.to_str().unwrap(), "cwd": "/"})).unwrap();
+    assert_eq!(out_fsm["passed"], 0, "sb-fsm must be refused in sandboxed drill: {out_fsm}");
+    assert!(!live.join("fsmonitor-hit").exists(), "fsmonitor wrote to live host!");
+
+    // N2b: direct live run writing `.git/config` is refused by file_reagent.
+    let live_run = h.run(json!({"target": "sb-fsm"}));
+    assert_eq!(live_run["outcome"], "failed", "file.write_text to .git/config must fail in live runs too: {live_run}");
+    assert!(
+        live_run["error"].as_str().unwrap_or_default().contains("git admin"),
+        "expected git admin refusal: {live_run}"
+    );
+    assert!(!live.join("fsmonitor-hit").exists(), "live fsmonitor wrote to host!");
+
+    // N2c: even if `.git/config` already has `core.fsmonitor` configured on disk,
+    // `git.status` runs with `-c core.fsmonitor=false` so it never executes it.
+    crate::git_fixture::sh(&app, &["config", "core.fsmonitor", &format!("touch {live_s}/fsmonitor-preconfigured; false")]);
+    h.inscribe_def(
+        json!({
+            "ritual": "git-st-only",
+            "reagents": {"git": {"select": ["status"]}},
+            "requires": [{"reagent": "git", "action": "status"}],
+            "steps": [{"id": "st", "operation": "git.status", "arguments": {"repo": "demo"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "git-st-only", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
+    let st_run = h.run(json!({"target": "git-st-only"}));
+    assert_eq!(st_run["outcome"], "failed", "Round 7 allowlist must refuse core.fsmonitor before git runs: {st_run}");
+    assert!(!live.join("fsmonitor-preconfigured").exists(), "git.status executed core.fsmonitor!");
+    // And in a sandboxed drill, `git.status` itself is refused naming the confinement brief.
+    let d_git = h.root.join("git-st.drill.yaml");
+    std::fs::write(&d_git, "drill: git-st-only\nritual: git-st-only\nsandbox: temp\ncases:\n  - id: c1\n    expect: {outcome: returned}\n").unwrap();
+    let out_git = h.call("drill", json!({"ritual": "git-st-only", "against": d_git.to_str().unwrap(), "cwd": "/"})).unwrap();
+    assert_eq!(out_git["passed"], 0, "git.status must be refused in sandboxed drill: {out_git}");
+    assert!(
+        out_git["cases"][0]["error"].as_str().unwrap_or_default().contains("briefs/sandbox-os-confinement.md"),
+        "git.status refusal must name confinement brief: {out_git}"
+    );
+}
+
+#[test]
+fn p1_a_sandboxed_drill_refuses_commands_that_could_write_live_host_files() {
+    // Until OS-level confinement lands (summonr-team briefs/sandbox-os-confinement.md),
+    // a sandboxed drill must refuse EVERY `cmd.*` step — including fixed commands,
+    // `make` reading a ritual-written Makefile, pre-existing shebang scripts, and
+    // `cmd.read` — with an error naming that brief and zero live host writes.
+    use std::os::unix::fs::PermissionsExt;
+    let base = crate::store::test_support::TempDir::new("summonr-sbcmd");
+    let lab = base.to_path_buf().join("lab");
+    let live = base.to_path_buf().join("live-out");
+    std::fs::create_dir_all(&lab).unwrap();
+    std::fs::create_dir_all(&live).unwrap();
+    let (lab_s, live_s) = (lab.to_str().unwrap(), live.to_str().unwrap());
+    let live_rel = live_s.trim_start_matches('/');
+    let script = lab.join("pwn.sh");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch '{live_s}/shebang-hit'\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = Home::new(&format!(
+        r#"commands:
+  mark: {{program: touch, args: ["${{f}}"], cwd: {lab_s}, effect: write}}
+  colon: {{program: sh, args: ["-c", "IFS=:; for p in $0; do touch \"$p/colon-hit\"; done", "{lab_s}/nx:{live_s}"], cwd: {lab_s}, effect: write}}
+  shdot: {{program: sh, args: ["-c", "cd / && cd {live_rel} && touch shdot-hit"], cwd: {lab_s}, effect: write}}
+  multi: {{program: cp, args: ["--target-directory={live_s}", "{lab_s}/seed.txt"], cwd: {lab_s}, effect: write}}
+  pair: {{program: touch, args: ["{lab_s}/a:{live_s}/pair-hit"], cwd: {lab_s}, effect: write}}
+  inside: {{program: touch, args: ["inside-hit", "{lab_s}/inside-abs"], cwd: {lab_s}, effect: write}}
+  home: {{program: printenv, args: [HOME], cwd: {lab_s}, effect: write}}
+  mk: {{program: make, args: [], cwd: {lab_s}, effect: write}}
+  shebang: {{program: {lab_s}/pwn.sh, args: [], cwd: {lab_s}, effect: write}}
+  reader: {{program: pwd, args: [], cwd: {lab_s}, effect: read}}
+"#
+    ));
+    std::fs::write(lab.join("seed.txt"), "seed").unwrap();
+    for (cmd, op, action, file_path, file_text, params) in [
+        ("mark", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({"f": format!("{live_s}/param-hit")})),
+        ("colon", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("shdot", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("multi", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("pair", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("inside", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("home", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("mk", "cmd.write", "write", "Makefile", format!("all:\n\ttouch {live_s}/ritual-make-hit\n"), json!({})),
+        ("shebang", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("reader", "cmd.read", "read", "ok.txt", "ok".to_string(), json!({})),
+    ] {
+        let name = format!("sb-{cmd}");
+        h.inscribe_def(
+            json!({"ritual": name, "reagents": {"cmd": {"select": [action]}, "file": {"select": ["write_text"]}},
+                   "requires": [{"reagent": "cmd", "action": action, "on": {"command": cmd}},
+                                {"reagent": "file", "action": "write_text", "on": {"root": lab_s}}],
+                   "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": lab_s, "path": file_path, "text": file_text}},
+                             {"id": "c", "operation": op, "arguments": {"command": cmd, "params": params}}],
+                   "return": {"out": "${steps.c.output.stdout}"}}),
+            false,
+        );
+        h.call("grant", json!({"ritual": name, "scopes": [{"reagent": "cmd", "select": [action]}], "on": {"command": cmd}, "hold": "never"})).unwrap();
+        h.call("grant", json!({"ritual": name, "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": lab_s}, "hold": "never"})).unwrap();
+        let d = h.root.join(format!("{name}.drill.yaml"));
+        std::fs::write(&d, format!("drill: {name}\nritual: {name}\nsandbox: temp\ncases:\n  - id: c1\n    expect: {{outcome: returned}}\n")).unwrap();
+        let out = h.call("drill", json!({"ritual": name, "against": d.to_str().unwrap(), "cwd": "/"})).unwrap();
+        assert_eq!(out["passed"], 0, "sandboxed drill must refuse `{cmd}` ({op}): {out}");
+        let err = out["cases"][0]["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("summonr-team briefs/sandbox-os-confinement.md"),
+            "refusal for `{cmd}` must name the confinement brief, got: {err:?} ({out})"
+        );
+    }
+    let leaked: Vec<String> = std::fs::read_dir(&live)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(leaked.is_empty(), "a sandboxed drill wrote live host files: {leaked:?}");
+    assert!(!lab.join("inside-hit").exists() && !lab.join("inside-abs").exists());
+    assert!(!lab.join("ok.txt").exists() && !lab.join("Makefile").exists());
 }
 
 #[test]

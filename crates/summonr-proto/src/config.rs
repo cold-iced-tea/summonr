@@ -855,6 +855,11 @@ pub struct CommandConfig {
     /// Optional per-command timeout in milliseconds (1..=14_400_000, up to 4 hours).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Variables set to fixed values for the command, after any passed
+    /// through. Never read from config.yaml: only a drill sandbox sets them,
+    /// to point `HOME`, `TMPDIR` and the XDG directories into the sandbox.
+    #[serde(skip)]
+    pub env_set: Vec<(String, String)>,
 }
 
 /// Constraints on one parameter of a configured `cmd` command.

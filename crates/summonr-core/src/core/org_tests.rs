@@ -627,6 +627,7 @@ fn narrowed_parent_stops_running_familiar() {
         selected: Arc::new(Mutex::new(HashSet::from(["001".to_string()]))),
         cancel: Arc::new(AtomicBool::new(false)),
         grants: Arc::new(grants),
+        writable_roots: Arc::new(Vec::new()),
         depth: 0,
         io,
         models_used: Arc::new(Mutex::new(BTreeSet::new())),

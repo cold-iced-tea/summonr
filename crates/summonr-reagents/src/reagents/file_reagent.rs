@@ -8,7 +8,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     time::Instant,
 };
 pub struct Files;
@@ -123,6 +123,223 @@ pub(crate) fn open_parent_and_leaf<'a>(root: &str, path: &'a str) -> Result<(Fil
         fd = open_at(&fd, part, true)?;
     }
     Ok((fd, leaf))
+}
+
+fn lexical_abs_file(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for c in path.components() {
+        match c {
+            Component::Normal(n) => out.push(n),
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Collect include targets from `cfg_file` using git's own config reader
+/// (`git config --file`), skipping the subprocess when `cfg_file` does not
+/// exist or contains no `include` directive at all (RL1 / SH2).
+fn config_includes_via_git(
+    cfg: Option<&crate::util::Config>,
+    cfg_file: &Path,
+    deadline: Option<Instant>,
+) -> Result<Vec<PathBuf>, Fail> {
+    let Ok(bytes) = std::fs::read(cfg_file) else {
+        return Ok(Vec::new());
+    };
+    let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    if !lower.contains("include") {
+        return Ok(Vec::new());
+    }
+    let default_cfg;
+    let effective_cfg = match cfg {
+        Some(c) => c,
+        None => {
+            default_cfg = crate::util::Config::default();
+            &default_cfg
+        }
+    };
+    crate::reagents::git_reagent::git_config_includes_via_git(effective_cfg, cfg_file, deadline)
+}
+
+/// Resolve a `.git` file's `gitdir: <path>` directly without spawning git (RL1).
+fn parse_dot_git_file(repo_path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(repo_path.join(".git")).ok()?;
+    let raw = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = Path::new(raw);
+    let abs = if p.is_absolute() { p.to_path_buf() } else { repo_path.join(p) };
+    Some(std::fs::canonicalize(&abs).unwrap_or_else(|_| lexical_abs_file(&abs)))
+}
+
+/// Refuse any `file.*` write targeting a `.git` file/directory, `$HOME/.gitconfig`,
+/// `$XDG_CONFIG_HOME/git/**`, any `include.path` / `includeIf.*.path` target
+/// reported by git's own reader, or any configured repo's git admin directory.
+fn refuse_git_admin_write(
+    root: &str,
+    path: &str,
+    cfg: Option<&crate::util::Config>,
+    deadline: Option<Instant>,
+) -> Result<(), Fail> {
+    let has_git_component = |p: &Path| {
+        p.components().any(|c| match c {
+            Component::Normal(n) => n.to_string_lossy().eq_ignore_ascii_case(".git"),
+            _ => false,
+        })
+    };
+    if has_git_component(Path::new(root)) || has_git_component(Path::new(path)) {
+        return Err(Fail::Denied(format!(
+            "refusing file write to git admin path `{path}` under `{root}`"
+        )));
+    }
+    let target = std::fs::canonicalize(root)
+        .map(|r| r.join(path))
+        .unwrap_or_else(|_| Path::new(root).join(path));
+    let target_lex = lexical_abs_file(&target);
+    let target_canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target_lex.clone());
+    let matches_file = |bf: &Path| {
+        let bf_l = lexical_abs_file(bf);
+        let bf_c = std::fs::canonicalize(bf).unwrap_or_else(|_| bf_l.clone());
+        target_lex == bf_l || target_canon == bf_c || target_lex == bf_c || target_canon == bf_l
+    };
+    let cap = Instant::now() + std::time::Duration::from_secs(15);
+    let bounded = Some(deadline.map_or(cap, |d| d.min(cap)));
+    let mut blocked_files: Vec<PathBuf> = Vec::new();
+    let mut blocked_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let home_canon = std::fs::canonicalize(&home).unwrap_or(home);
+        let gitconfig = home_canon.join(".gitconfig");
+        blocked_files.extend(config_includes_via_git(cfg, &gitconfig, bounded)?);
+        blocked_files.push(gitconfig);
+        let default_xdg = home_canon.join(".config/git");
+        blocked_files.extend(config_includes_via_git(cfg, &default_xdg.join("config"), bounded)?);
+        blocked_dirs.push(default_xdg);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        if !xdg.as_os_str().is_empty() {
+            let xdg_canon = std::fs::canonicalize(&xdg).unwrap_or(xdg);
+            let xdg_git = xdg_canon.join("git");
+            blocked_files.extend(config_includes_via_git(cfg, &xdg_git.join("config"), bounded)?);
+            blocked_dirs.push(xdg_git);
+        }
+    }
+    for bf in &blocked_files {
+        if matches_file(bf) {
+            return Err(Fail::Denied(format!(
+                "refusing file write to git config path `{}`",
+                target.display()
+            )));
+        }
+    }
+    for bd in &blocked_dirs {
+        let bd_c = std::fs::canonicalize(bd).unwrap_or_else(|_| lexical_abs_file(bd));
+        if target_lex == bd_c || target_lex.starts_with(&bd_c) || target_canon.starts_with(&bd_c) {
+            return Err(Fail::Denied(format!(
+                "refusing file write inside git config directory `{}`",
+                bd.display()
+            )));
+        }
+    }
+    if let Some(cfg) = cfg {
+        if !cfg.repos.is_empty() {
+            for repo in cfg.repos.values() {
+                let repo_path = Path::new(&repo.path);
+                let dot_git = repo_path.join(".git");
+                // Fast path (0 subprocesses): `.git` dir or parseable `.git` file.
+                let admin_dir = if dot_git.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    Some(std::fs::canonicalize(&dot_git).unwrap_or_else(|_| lexical_abs_file(&dot_git)))
+                } else if dot_git.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    parse_dot_git_file(repo_path)
+                } else {
+                    None
+                };
+                if let Some(admin) = admin_dir {
+                    if target_lex == admin || target_lex.starts_with(&admin) || target_canon.starts_with(&admin) {
+                        return Err(Fail::Denied(format!(
+                            "refusing file write inside git admin directory `{}`",
+                            admin.display()
+                        )));
+                    }
+                    for inc in config_includes_via_git(Some(cfg), &admin.join("config"), bounded)? {
+                        if matches_file(&inc) {
+                            return Err(Fail::Denied(format!(
+                                "refusing file write to git config include `{}`",
+                                inc.display()
+                            )));
+                        }
+                    }
+                    // TH1: also scan `<admin>/worktrees/*/config.worktree` for worktree-scoped includes.
+                    if let Ok(wt_entries) = std::fs::read_dir(admin.join("worktrees")) {
+                        for entry in wt_entries.flatten() {
+                            let wt_cfg = entry.path().join("config.worktree");
+                            for inc in config_includes_via_git(Some(cfg), &wt_cfg, bounded)? {
+                                if matches_file(&inc) {
+                                    return Err(Fail::Denied(format!(
+                                        "refusing file write to git worktree config include `{}`",
+                                        inc.display()
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    // Also check git's own live origin files when the repo
+                    // config uses `includeIf` (handles conditional includes).
+                    let cfg_text = std::fs::read_to_string(admin.join("config")).unwrap_or_default();
+                    if cfg_text.to_ascii_lowercase().contains("includeif") {
+                        for orig in crate::reagents::git_reagent::repo_config_origin_files(cfg, repo_path, bounded) {
+                            if matches_file(&orig) {
+                                return Err(Fail::Denied(format!(
+                                    "refusing file write to git config include `{}`",
+                                    orig.display()
+                                )));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Non-standard layout: resolve via git with bounded deadline.
+                let Some(common) = crate::reagents::git_reagent::git_common_dir(cfg, repo_path, bounded) else {
+                    return Err(Fail::Denied(format!(
+                        "refusing file write: could not verify git admin directory for `{}` within deadline",
+                        repo_path.display()
+                    )));
+                };
+                if target_lex == common || target_lex.starts_with(&common) || target_canon.starts_with(&common) {
+                    return Err(Fail::Denied(format!(
+                        "refusing file write inside git admin directory `{}`",
+                        common.display()
+                    )));
+                }
+                for inc in config_includes_via_git(Some(cfg), &common.join("config"), bounded)? {
+                    if matches_file(&inc) {
+                        return Err(Fail::Denied(format!(
+                            "refusing file write to git config include `{}`",
+                            inc.display()
+                        )));
+                    }
+                }
+                if let Ok(wt_entries) = std::fs::read_dir(common.join("worktrees")) {
+                    for entry in wt_entries.flatten() {
+                        let wt_cfg = entry.path().join("config.worktree");
+                        for inc in config_includes_via_git(Some(cfg), &wt_cfg, bounded)? {
+                            if matches_file(&inc) {
+                                return Err(Fail::Denied(format!(
+                                    "refusing file write to git worktree config include `{}`",
+                                    inc.display()
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 fn open(root: &str, path: &str, directory: bool) -> Result<File, Fail> {
     let mut fd = open_root_dir(root)?;
@@ -1137,6 +1354,7 @@ impl Reagent for Files {
                 if text.len() > 1048576 {
                     return Err(Fail::Invalid("write_text exceeds 1 MiB".into()));
                 }
+                refuse_git_admin_write(root, path, auth.config, auth.deadline)?;
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
                 let target = verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
@@ -1156,6 +1374,7 @@ impl Reagent for Files {
                 if line.len() > 1048576 {
                     return Err(Fail::Invalid("append_jsonl record exceeds 1 MiB".into()));
                 }
+                refuse_git_admin_write(root, path, auth.config, auth.deadline)?;
                 let rec_hash = crate::util::sha256_hex(line.trim_end_matches('\n').as_bytes());
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
@@ -1182,6 +1401,7 @@ impl Reagent for Files {
                 }))
             }
             "delete" => {
+                refuse_git_admin_write(root, path, auth.config, auth.deadline)?;
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
                 let target = verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
@@ -1628,6 +1848,63 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("fresh.txt")).unwrap(),
             "raced"
+        );
+    }
+
+    #[test]
+    fn r8_tl2_mi_home_gitconfig_write_refused() {
+        // Kills MI: `refuse_git_admin_write` must refuse writes targeting `$HOME/.gitconfig`
+        // (tested directly without touching disk).
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        let home_str = home.to_string_lossy();
+        let err = refuse_git_admin_write(&home_str, ".gitconfig", None, None)
+            .expect_err("MI: writing $HOME/.gitconfig must be refused");
+        assert!(
+            matches!(err, Fail::Denied(_)),
+            "MI: expected Denied for $HOME/.gitconfig, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn r8_tl2_ml_file_reagent_honors_deadline() {
+        // Kills ML: `refuse_git_admin_write` must bound its git include probe by `deadline`.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = summonr_test_support::TempDir::new("summonr-ml");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            "[core]\n\tbare = false\n[include]\n\tpath = extra.cfg\n",
+        )
+        .unwrap();
+        let slow_git = dir.join("slow-git.sh");
+        std::fs::write(&slow_git, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = crate::util::Config {
+            git: Some(slow_git.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        cfg.repos.insert(
+            "app".into(),
+            summonr_proto::config::RepoConfig {
+                path: repo.to_string_lossy().into_owned(),
+                trunk: "master".into(),
+                remote: "origin".into(),
+                worktree_root: None,
+                test: None,
+                test_env: Default::default(),
+                disposable: Vec::new(),
+            },
+        );
+        let expired = Some(Instant::now() - std::time::Duration::from_secs(1));
+        let err = refuse_git_admin_write(repo.to_str().unwrap(), "README.md", Some(&cfg), expired)
+            .expect_err("ML: expired deadline must fail closed");
+        assert!(
+            matches!(err, Fail::Exhausted(_)),
+            "ML: expected Exhausted, got {err:?}"
         );
     }
 }

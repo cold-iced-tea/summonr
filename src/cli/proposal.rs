@@ -519,6 +519,33 @@ fn transmutation_review_lines(d: &Value) -> Vec<String> {
             .collect();
         out.push(format_row("risk_flags", &list.join(", ")));
     }
+    if let Some(added) = diff["effects"]["added_write_effects"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        let list: Vec<String> = added
+            .iter()
+            .map(|e| {
+                let what = escape_for_terminal(e["what"].as_str().unwrap_or("?"));
+                match e["target"].as_str() {
+                    Some(t) => format!("{what} {}", escape_for_terminal(t)),
+                    None => what,
+                }
+            })
+            .collect();
+        out.push(format_row("added_writes", &list.join(", ")));
+    }
+    if let Some(relaxed) = diff["effects"]["relaxed_holds"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        let list: Vec<String> = relaxed
+            .iter()
+            .filter_map(Value::as_str)
+            .map(escape_for_terminal)
+            .collect();
+        out.push(format_row("relaxed_holds", &list.join(", ")));
+    }
     let reactivated = grants["reactivated_grants"].as_u64().unwrap_or(0);
     if review["proof_scope"] == "proposer" {
         out.push(format_row(
@@ -1050,5 +1077,35 @@ mod tests {
         let trans = unpainted(&transmutation_review_lines(&d));
         assert!(!trans.contains('\x1b'), "unsanitized ESC in: {trans}");
         assert!(trans.contains("tight⟦U+001B⟧[31m"), "{trans}");
+    }
+
+    #[test]
+    fn r2_proposal_show_renders_escaped_added_write_targets_and_relaxed_holds() {
+        let d = json!({
+            "id": "pr-targets",
+            "name": "r",
+            "hash": "h",
+            "status": "pending",
+            "revises": {"version": 1, "hash": "base"},
+            "review": {
+                "revision_diff": {
+                    "kind": "widening",
+                    "risk_flags": ["adds_write_effects", "relaxes_step_hold"],
+                    "requires_confirm": true,
+                    "effects": {
+                        "added_write_effects": [
+                            {"kind": "operation", "what": "file.write_text", "effect": "write", "target": "{\"path\":\"billing.rs\x1b[31m\"}"}
+                        ],
+                        "relaxed_holds": ["decoy (file.write_text)\u{202E}"]
+                    }
+                }
+            }
+        });
+        let text = unpainted(&transmutation_review_lines(&d));
+        assert!(text.contains("added_writes"), "{text}");
+        assert!(text.contains("billing.rs⟦U+001B⟧[31m"), "{text}");
+        assert!(text.contains("relaxed_holds"), "{text}");
+        assert!(text.contains("decoy (file.write_text)⟦U+202E⟧"), "{text}");
+        assert!(!text.contains('\x1b') && !text.contains('\u{202E}'), "{text}");
     }
 }

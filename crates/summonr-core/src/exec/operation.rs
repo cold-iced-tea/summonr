@@ -240,11 +240,51 @@ impl Run {
         } else {
             (false, false)
         };
-        // Pitch #6: Any inward write targeting a protected `cloister` path outside
-        // an open, non-expired `apert` window escalates deterministically to
-        // `Outcome::Held` (`held_by: "cloister_apert"`) and queues a batched `offering`.
+        // R8H4: Summonr's own config, state, and runtime paths are never
+        // writable by any ritual, even if a grant was already present.
+        if is_write && !simulated_io {
+            self.core.refuse_summonr_protected_write(op, &args)?;
+        }
+        // R8H1 + TH2 + TH3: register the root run's full writable set (computed
+        // once from the unnarrowed grants of the root ritual and every ritual it
+        // can transitively call) and the private 0700 ro-index dir under Summonr's
+        // state dir for git operations (skipping pure/non-git ops).
+        let _git_run_ctx = if op.starts_with("git.") {
+            let mut ritual_file_roots: Vec<std::path::PathBuf> = (*self.writable_roots).clone();
+            for g in &grants {
+                if g.reagent == "file" {
+                    for key in ["root", "under"] {
+                        if let Some(p) = g.on.get(key) {
+                            let pb = std::path::PathBuf::from(p);
+                            if !ritual_file_roots.contains(&pb) {
+                                ritual_file_roots.push(pb);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(crate::git_reagent::enter_git_run_context(
+                ritual_file_roots,
+                Some(self.core.paths.state.join("ro-index")),
+            ))
+        } else {
+            None
+        };
+        // Pitch #6 + SL1/TL1/L1: share ONE 15s step budget (or tighter explicit
+        // `mana.time`) across cloister admission and petition digesting so a slow
+        // git never doubles the timeout, and report an internal git timeout as a
+        // timeout failure rather than mana exhaustion when the ritual set no
+        // explicit `mana.time`.
+        let cap_15s = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mana_deadline = self.min_deadline();
+        let has_explicit_mana_deadline = self
+            .meters
+            .iter()
+            .any(|m| m.deadline.is_some() && !m.deadline_is_default);
+        let step_git_deadline = mana_deadline.map_or(cap_15s, |d| d.min(cap_15s));
         let cloister_crossing = if is_write && !floor_denied_in_sim {
-            self.core.check_cloister_apert_hold(op, &args)
+            self.core
+                .check_cloister_apert_hold_with_deadline(op, &args, Some(step_git_deadline))
         } else {
             None
         };
@@ -304,6 +344,8 @@ impl Run {
                 tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
                 &held_by,
                 scope,
+                Some(step_git_deadline),
+                has_explicit_mana_deadline,
             )?;
             if let Some((cloisters, target_paths)) = cloister_crossing {
                 if let Some(pid) = held_res["petition"].as_str() {
@@ -409,14 +451,26 @@ impl Run {
                 json!({"step":sid,"operation":op,"arguments":preview_args,"effect":effect,"fence_key":fence_key}),
             );
         }
-        match reagent::perform(
+        let res = reagent::perform(
             self.core.cfg.mail_root.as_deref(),
             op,
             &args,
             check.as_ref(),
             &auth,
             &self.io.as_ref(),
-        ) {
+        );
+        // L3: surface any git config vetting warnings (e.g. an included
+        // `credential.helper` that was skipped) in the run's evidence stream.
+        if op.starts_with("git.") {
+            for w in crate::git_reagent::take_git_run_warnings() {
+                self.emit_light(
+                    "warning",
+                    w.clone(),
+                    json!({"step": sid, "operation": op, "warning": w}),
+                );
+            }
+        }
+        match res {
             Ok((out, evidence)) => self
                 .record_operation_ok(
                     sid, op, tool, effect, &args, &preview_args, op_secret, check.as_ref(), would_hold,
@@ -455,9 +509,24 @@ impl Run {
         tag: Option<(&crate::core::pacts::PactTag, bool, bool)>,
         held_by: &[&str],
         scope: &mut Scope,
+        shared_deadline: Option<std::time::Instant>,
+        has_mana_deadline: bool,
     ) -> Result<Value, Fail> {
         let auth = self.authority(grants);
-        let deadline = auth.deadline;
+        let deadline = shared_deadline.or(auth.deadline);
+        // TL1: if the shared step budget has already expired during admission,
+        // fail closed immediately instead of starting another slow digest call.
+        if let Some(dl) = deadline {
+            if std::time::Instant::now() >= dl {
+                return Err(if has_mana_deadline {
+                    Fail::Exhausted(format!("{op} ran past the time limit"))
+                } else {
+                    Fail::Failed(format!(
+                        "{op} was not held: timed out recording the current state of its target"
+                    ))
+                });
+            }
+        }
         reagent::authorize(self.core.cfg.mail_root.as_deref(), op, args, &auth)?;
         self.check_live()?;
         self.charge_price(sid, op, args)?;
@@ -469,7 +538,11 @@ impl Run {
             deadline,
         )
         .map_err(|e| match e {
-            Fail::Exhausted(_) | Fail::Cancelled => e,
+            Fail::Exhausted(_) if has_mana_deadline => e,
+            Fail::Exhausted(msg) => Fail::Failed(format!(
+                "{op} was not held: timed out recording the current state of its target ({msg})"
+            )),
+            Fail::Cancelled => e,
             other => Fail::Failed(format!(
                 "{op} was not held: cannot record the current state of its target ({})",
                 other.message()

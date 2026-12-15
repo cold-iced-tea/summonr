@@ -5,8 +5,11 @@ use super::test_home::Home;
 use super::*;
 
 fn priced_home(extra: &str) -> Home {
+    let cwd = std::env::temp_dir().join("summonr-test-priced-cwd");
+    let _ = std::fs::create_dir_all(&cwd);
     let h = Home::new(&format!(
-        "commands:\n  poke: {{program: /bin/true, cwd: /tmp, effect: write}}\n  other: {{program: /bin/true, cwd: /tmp, effect: write}}\ncosts:\n  \"cmd:poke\": \"$0.30\"\n  \"cmd:other\": \"$0.30\"\n{extra}"
+        "commands:\n  poke: {{program: /bin/true, cwd: '{0}', effect: write}}\n  other: {{program: /bin/true, cwd: '{0}', effect: write}}\ncosts:\n  \"cmd:poke\": \"$0.30\"\n  \"cmd:other\": \"$0.30\"\n{extra}",
+        cwd.display()
     ));
     h
 }

@@ -18,9 +18,11 @@ impl Env {
         let bare = home.join("origin.git");
         let main_repo = home.join("demo");
         let worktree_root = home.join("worktrees");
+        let worker_cwd = home.join("worker-run");
         std::fs::create_dir_all(&bare).unwrap();
         std::fs::create_dir_all(&main_repo).unwrap();
         std::fs::create_dir_all(&worktree_root).unwrap();
+        std::fs::create_dir_all(&worker_cwd).unwrap();
 
         run_git(&bare, &["init", "--bare", "-b", "master"]);
         run_git(&main_repo, &["init", "-b", "master"]);
@@ -50,7 +52,7 @@ impl Env {
   colab-worker:
     effect: write
     program: "{stub_worker}"
-    cwd: "{wt_root}"
+    cwd: "{worker_cwd}"
     allow_nonzero: true
     timeout_ms: 60000
     env: [SUMMONR_STUB_CASE]
@@ -98,6 +100,7 @@ impl Env {
                 stub_worker = stub_worker.display(),
                 worker_check = worker_check.display(),
                 wt_root = worktree_root.display(),
+                worker_cwd = worker_cwd.display(),
                 stub_sudo = stub_sudo.display(),
             )
         } else {
@@ -189,6 +192,9 @@ impl Env {
             "command=worker-check",
             "--json",
         ]);
+        // `colab-worker` is a `cmd.write` with `stdin: brief`, which is
+        // unboundable under RM1 and crosses the built-in inward cloister.
+        self.ok_json(&["apert", "open", "--cloister", "inner-authority", "--json"]);
     }
 
     fn run_delegate(&self, branch: &str, gpu: &str, check_json: &str) -> std::process::Output {

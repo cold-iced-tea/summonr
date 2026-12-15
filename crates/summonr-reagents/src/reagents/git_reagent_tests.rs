@@ -180,9 +180,11 @@
         let f = fixture();
         let hook = f.origin().join("hooks/pre-receive");
         crate::util::write_executable(&hook, "#!/bin/sh\necho 'protected branch' >&2\nexit 1\n");
-        call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        let e = call(&f, "push", json!({"repo": "demo", "branch": "master"})).unwrap_err();
-        assert!(matches!(e, Fail::Failed(_)), "{e:?}");
+        // Round 7 Local-path remotes ruling: a local bare origin with ANY
+        // executable hook refuses before push/merge runs the remote hook.
+        let e = call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
+        assert!(matches!(e, Fail::Invalid(_) | Fail::Failed(_)), "{e:?}");
+        assert!(e.message().contains("pre-receive"), "{e:?}");
     }
 
     #[test]
@@ -714,9 +716,10 @@
     #[test]
     fn a_failed_commit_says_the_changes_are_staged() {
         let f = fixture();
-        let hooks = f.main().join(".git/hooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        crate::util::write_executable(&hooks.join("pre-commit"), "#!/bin/sh\necho hook says no >&2\nexit 1\n");
+        // Trigger a commit-tree failure after staging by setting empty local
+        // user.name/user.email (overrides vetted global identity).
+        sh(&f.main(), &["config", "user.name", ""]);
+        sh(&f.main(), &["config", "user.email", ""]);
         std::fs::write(f.feature().join("ok.txt"), "fine").unwrap();
         let e = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err();
         assert!(e.message().contains("staged") && e.message().contains("nothing was committed"), "{}", e.message());
@@ -1175,6 +1178,182 @@
         assert_eq!(
             change_summary(&["a.txt".to_string(), "b.txt".to_string()]),
             "2 paths: a.txt, b.txt"
+        );
+    }
+
+    #[test]
+    fn r8_push_validate_explicit_refspec() {
+        // Explicit refspecs and --delete refs/heads/* are allowed.
+        assert!(validate_push_args(&[
+            "push",
+            "--quiet",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "origin",
+            "0123456789abcdef0123456789abcdef01234567:refs/heads/feat",
+        ])
+        .is_ok());
+        assert!(validate_push_args(&[
+            "push",
+            "--quiet",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--force-with-lease=refs/heads/feat:0123456789abcdef0123456789abcdef01234567",
+            "origin",
+            "--delete",
+            "refs/heads/feat",
+        ])
+        .is_ok());
+
+        // Missing refspec, implicit refspec, --mirror, --all, --force, and empty-source delete are refused.
+        for bad in [
+            &["push", "origin"][..],
+            &["push", "origin", "feat"][..],
+            &["push", "--mirror", "origin"][..],
+            &["push", "--all", "origin"][..],
+            &["push", "--force", "origin", "HEAD:refs/heads/feat"][..],
+            &["push", "origin", ":refs/heads/feat"][..],
+            &["push", "origin", "--delete", "feat"][..],
+        ] {
+            assert!(
+                validate_push_args(bad).is_err(),
+                "push args {bad:?} without valid explicit refspec must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn r8_tl2_mu_leading_dash_remote_url_refused() {
+        // Kills MU: leading `-` URL guard in `is_https_or_ssh_url`.
+        assert!(!is_https_or_ssh_url("-oProxyCommand=id:repo", true));
+        assert!(!is_https_or_ssh_url("--upload-pack=id:repo", true));
+        assert!(is_https_or_ssh_url("git@example.com:org/repo.git", true));
+        assert!(is_https_or_ssh_url("https://example.com/org/repo.git", false));
+        // Also verifies MV2 helper predicate: owner ~/.gitconfig vs non-owner include path.
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            assert!(is_owner_global_config_file(&home.join(".gitconfig")));
+            assert!(!is_owner_global_config_file(&home.join("included-not-owner.cfg")));
+        }
+    }
+
+    #[test]
+    fn r8_tl2_mdl_commit_digest_honors_deadline() {
+        if !git_available() {
+            return;
+        }
+        let f = fixture();
+        let expired = Some(Instant::now() - std::time::Duration::from_secs(1));
+        let err = commit_digest(
+            Some(&f.cfg),
+            &json!({"repo": "demo", "branch": "feature"}),
+            expired,
+        )
+        .expect_err("commit_digest with expired deadline must fail closed");
+        assert!(
+            matches!(err, Fail::Exhausted(_)),
+            "expected Exhausted on expired deadline, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn r8_tl2_mc_digest_and_admission_inspect_repo_config() {
+        if !git_available() {
+            return;
+        }
+        // Kills MC2, MC3, MC5, MC6, MC7: direct digest and admission calls must
+        // refuse disallowed repo/worktree config keys.
+        let f = fixture();
+        sh(&f.main(), &["config", "hook.mc.event", "post-index-change"]);
+        sh(&f.main(), &["config", "hook.mc.command", "true"]);
+
+        assert!(
+            commit_digest(Some(&f.cfg), &json!({"repo": "demo", "branch": "feature"}), None).is_err(),
+            "MC2: commit_digest must refuse disallowed main config"
+        );
+        assert!(
+            write_changed_paths(&f.cfg, "merge_ff", &json!({"repo": "demo", "branch": "feature"}), None).is_err(),
+            "MC5: merge_ff admission must refuse disallowed main config"
+        );
+        assert!(
+            target_digest(Some(&f.cfg), &json!({"repo": "demo", "branch": "feature"}), None).is_err(),
+            "MC6: target_digest must refuse disallowed main config"
+        );
+        assert!(
+            merge_digest(Some(&f.cfg), &json!({"repo": "demo", "branch": "feature"}), None).is_err(),
+            "MC7: merge_digest must refuse disallowed main config"
+        );
+
+        // MC3: clean main config, disallowed worktree config -> commit_digest refuses.
+        sh(&f.main(), &["config", "--remove-section", "hook.mc"]);
+        sh(&f.main(), &["config", "extensions.worktreeConfig", "true"]);
+        sh(&f.feature(), &["config", "--worktree", "hook.wt.event", "post-index-change"]);
+        sh(&f.feature(), &["config", "--worktree", "hook.wt.command", "true"]);
+        assert!(
+            commit_digest(Some(&f.cfg), &json!({"repo": "demo", "branch": "feature"}), None).is_err(),
+            "MC3: commit_digest must refuse disallowed worktree config"
+        );
+    }
+
+    #[test]
+    fn r9_l2_f12_run_git_proc_enforces_push_refspec() {
+        if !git_available() {
+            return;
+        }
+        // Kills F12: `run_git_proc` itself must call `validate_push_args` and
+        // refuse a push without an explicit refspec before spawning git.
+        let f = fixture();
+        let err = run_git_proc(
+            &f.cfg,
+            &["push", "origin"],
+            &f.main(),
+            None,
+            proc::OutputPolicy::Unbounded,
+            None,
+            None,
+        )
+        .expect_err("F12: run_git_proc must refuse `git push origin` without refspec");
+        assert!(
+            matches!(err, Fail::Invalid(ref m) if m.contains("refspec")),
+            "F12: expected Fail::Invalid mentioning refspec, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn r9_l2_mdl_commit_digest_none_deadline_bounded() {
+        if !git_available() {
+            return;
+        }
+        // Kills MDL: `commit_digest(..., None)` must apply its internal 15s cap
+        // rather than hanging when a slow git wrapper sleeps > 15s on `write-tree`.
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        std::fs::write(f.feature().join("mdl.txt"), "staged\n").unwrap();
+        sh(&f.feature(), &["add", "mdl.txt"]);
+        let slow_git = f.root.join("slow-mdl-git.sh");
+        std::fs::write(
+            &slow_git,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"write-tree\" ]; then\n    sleep 22\n  fi\ndone\nexec git \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = f.cfg.clone();
+        cfg.git = Some(slow_git.to_string_lossy().into_owned());
+        let start = Instant::now();
+        let err = commit_digest(
+            Some(&cfg),
+            &json!({"repo": "demo", "branch": "feature"}),
+            None,
+        )
+        .expect_err("MDL: commit_digest with None deadline must time out under 15s internal cap");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "MDL: commit_digest took {elapsed:?}, expected ~15s internal cap"
+        );
+        assert!(
+            format!("{err:?}").to_ascii_lowercase().contains("timeout")
+                || matches!(err, Fail::Failed(_) | Fail::Exhausted(_)),
+            "MDL: unexpected error: {err:?}"
         );
     }
 

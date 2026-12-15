@@ -96,6 +96,19 @@ impl Prepared<'_> {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        if let Some((canon, arg0)) = resolve_allowlisted_token_binding_program(&self.cfg.program) {
+            let canon_str = canon.to_string_lossy();
+            return crate::reagents::proc::run_bounded_launch_arg0(
+                &canon_str,
+                Some(arg0),
+                &arg_refs,
+                Path::new(&self.cfg.cwd),
+                effective,
+                KEEP_BYTES,
+                Some(cfg),
+                &self.launch,
+            );
+        }
         run_bounded_launch(
             &self.cfg.program,
             &arg_refs,
@@ -140,6 +153,35 @@ pub fn resolve_env(
         out.push((name.clone(), value.to_string_lossy().into_owned()));
     }
     Ok(out)
+}
+
+/// Runtime hardening for an allowlisted `cmd.write` (MS2 + MS3):
+/// refuses any symlink in `cwd` or bound tokens and scrubs the child env.
+fn finalize_allowlisted_write(prepared: &mut Prepared) -> Result<(), Fail> {
+    let cwd_path = Path::new(&prepared.cfg.cwd);
+    if path_has_symlink_component(cwd_path, ".") {
+        return Err(Fail::Denied(format!(
+            "refusing cmd.write `{}`: cwd `{}` traverses a symlink",
+            prepared.name, prepared.cfg.cwd
+        )));
+    }
+    for tok in &prepared.args {
+        let candidate = if let Some((_, rhs)) = tok.split_once('=') {
+            if tok.starts_with('-') { rhs } else { tok.as_str() }
+        } else if tok.starts_with('-') {
+            continue;
+        } else {
+            tok.as_str()
+        };
+        if !candidate.is_empty() && path_has_symlink_component(cwd_path, candidate) {
+            return Err(Fail::Denied(format!(
+                "refusing cmd.write `{}`: bound token `{candidate}` traverses a symlink",
+                prepared.name
+            )));
+        }
+    }
+    prepared.launch.env = Some(scrub_allowlisted_env(prepared.launch.env.take()));
+    Ok(())
 }
 
 fn prepare_command<'a>(
@@ -298,7 +340,7 @@ fn prepare_command<'a>(
         }
     }
 
-    let env = match (&cmd_cfg.env, cmd_cfg.env_optional.is_empty()) {
+    let mut env = match (&cmd_cfg.env, cmd_cfg.env_optional.is_empty()) {
         (None, true) => None,
         (names, _) => Some(resolve_env(
             cmd_name,
@@ -307,6 +349,15 @@ fn prepare_command<'a>(
             cfg,
         )?),
     };
+    if !cmd_cfg.env_set.is_empty() {
+        let mut vars = match env {
+            Some(vars) => vars,
+            None => crate::reagents::proc::allowlisted_env(&[], cfg)?,
+        };
+        vars.retain(|(k, _)| !cmd_cfg.env_set.iter().any(|(s, _)| s == k));
+        vars.extend(cmd_cfg.env_set.iter().cloned());
+        env = Some(vars);
+    }
     let stdin = stdin_param.map(|p| validated[p].clone());
     Ok(Prepared {
         name: cmd_name,
@@ -314,6 +365,193 @@ fn prepare_command<'a>(
         args: rendered_args,
         launch: Launch { env, stdin },
     })
+}
+
+/// Programs that neither interpret code nor exec child processes nor create
+/// symlinks/redirections, and whose argv tokens can therefore be bound to
+/// filesystem paths (briefs/stage4/summonr-pr171-r7.md SM1 + Addendum).
+/// `sort` (`--compress-program`, `-o`), `ln` (symlink redirection), and
+/// `cargo`/`rustc` (build.rs, proc macros, linker) are excluded.
+const TOKEN_BINDING_PROGRAM_ALLOWLIST: &[&str] = &[
+    "touch",
+    "cp",
+    "mv",
+    "mkdir",
+    "rm",
+    "rmdir",
+    "tee",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "diff",
+    "cmp",
+    "sha256sum",
+];
+
+/// True when every existing component of `path` is root-owned (`uid == 0`)
+/// and neither group- nor world-writable (`mode & 0o022 == 0`).
+#[cfg(unix)]
+fn all_components_root_immutable(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mut prefix = std::path::PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp);
+        let Ok(meta) = std::fs::symlink_metadata(&prefix) else {
+            return false;
+        };
+        if meta.uid() != 0 {
+            return false;
+        }
+        if !meta.file_type().is_symlink() && (meta.mode() & 0o022 != 0) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn all_components_root_immutable(_path: &Path) -> bool {
+    true
+}
+
+fn is_forbidden_multicall_basename(canon_base: &str) -> bool {
+    let cb_l = canon_base.to_ascii_lowercase();
+    cb_l == "busybox" || cb_l == "toybox" || cb_l.contains("busybox") || cb_l.contains("toybox")
+}
+
+/// Resolve `prog` to `(canonical_path, allowlisted_arg0)` iff it satisfies
+/// Round 8 TM1:
+/// - `basename(configured)` MUST equal an allowlisted non-interpreting name.
+/// - Bare names resolve ONLY via fixed `/usr/bin` or `/bin`.
+/// - Configured paths MUST be absolute, NOT directly inside `/usr/lib` or
+///   `/lib`, and have every component root-owned and not group/world-writable.
+/// - Canonical target MUST be a root-owned non-writable regular file (every
+///   component root-owned & non-writable) and MUST NOT be `busybox` or `toybox`.
+/// - Callers exec `canonical_path` with `argv[0]` forced to `allowlisted_arg0`,
+///   so multicall binaries (e.g. Ubuntu rust-coreutils / GNU single-binary)
+///   dispatch strictly on the allowlisted applet name.
+pub fn resolve_allowlisted_token_binding_program(
+    prog: &str,
+) -> Option<(std::path::PathBuf, &'static str)> {
+    let configured_base = Path::new(prog).file_name()?.to_str()?;
+    let &allowlisted = TOKEN_BINDING_PROGRAM_ALLOWLIST
+        .iter()
+        .find(|&&a| a == configured_base)?;
+    let candidates: Vec<std::path::PathBuf> = if prog.contains('/') {
+        let p = Path::new(prog);
+        if !p.is_absolute() || p.starts_with("/usr/lib") || p.starts_with("/lib") {
+            return None;
+        }
+        if !all_components_root_immutable(p) {
+            return None;
+        }
+        vec![p.to_path_buf()]
+    } else {
+        vec![
+            std::path::Path::new("/usr/bin").join(allowlisted),
+            std::path::Path::new("/bin").join(allowlisted),
+        ]
+    };
+    for cand in candidates {
+        if !all_components_root_immutable(&cand) {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&cand) else {
+            continue;
+        };
+        if !all_components_root_immutable(&canon) {
+            continue;
+        }
+        let Some(canon_base) = canon.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_forbidden_multicall_basename(canon_base) {
+            return None;
+        }
+        let Ok(meta) = std::fs::metadata(&canon) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        return Some((canon, allowlisted));
+    }
+    None
+}
+
+/// Whether `prog` is on the TM1 token-binding allowlist.
+pub fn is_allowlisted_token_binding_program(prog: &str) -> bool {
+    resolve_allowlisted_token_binding_program(prog).is_some()
+}
+
+/// True if `path` (joined onto `cwd` when relative) or any of its existing
+/// ancestor components is a symbolic link (Addendum: runtime realpath check).
+pub fn path_has_symlink_component(cwd: &Path, raw: &str) -> bool {
+    let full = if Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        cwd.join(raw)
+    };
+    let mut prefix = std::path::PathBuf::new();
+    for comp in full.components() {
+        prefix.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&prefix) {
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_loader_or_locale_env(key: &str) -> bool {
+    let u = key.to_ascii_uppercase();
+    u.starts_with("LD_")
+        || matches!(
+            u.as_str(),
+            "GCONV_PATH"
+                | "LOCPATH"
+                | "NLSPATH"
+                | "HOSTALIASES"
+                | "RES_OPTIONS"
+                | "LOCALDOMAIN"
+                | "ENV"
+                | "BASH_ENV"
+                | "CDPATH"
+                | "GLOBIGNORE"
+                | "IFS"
+                | "PYTHONPATH"
+                | "PERL5LIB"
+                | "NODE_OPTIONS"
+                | "RUBYOPT"
+        )
+}
+
+fn scrub_allowlisted_env(env: Option<Vec<(String, String)>>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = env
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| !is_loader_or_locale_env(k) && k != "PATH" && k != "LANG" && k != "LC_ALL")
+        .collect();
+    out.push(("PATH".into(), "/usr/bin:/bin".into()));
+    out.push(("LANG".into(), "C".into()));
+    out.push(("LC_ALL".into(), "C".into()));
+    out
+}
+
+/// The working directory, rendered argv (program first), and optional rendered
+/// stdin a `cmd.write` with `args` would run, exactly as prepared. Used to
+/// check built-in and repo cloisters before the write.
+pub fn rendered_write(
+    cfg: &Config,
+    args: &Value,
+) -> Result<(String, Vec<String>, Option<String>), Fail> {
+    let p = prepare_command(cfg, "write", args)?;
+    let mut argv = Vec::with_capacity(p.args.len() + 1);
+    argv.push(p.cfg.program.clone());
+    argv.extend(p.args);
+    Ok((p.cfg.cwd.clone(), argv, p.launch.stdin))
 }
 
 /// Compute a resource digest for a `cmd.write` operation when its configured
@@ -536,12 +774,15 @@ impl Reagent for Cmd {
                 Ok(Value::Array(list))
             }
             "read" | "write" => {
-                let prepared = prepare_command(cfg, name, args)?;
+                let mut prepared = prepare_command(cfg, name, args)?;
                 let (cmd_name, cmd_cfg) = (prepared.name, prepared.cfg);
                 if name == "write" {
                     if let Some(want) = auth.expected_digest {
                         reagent::verify_digest(want, target_digest(Some(cfg), args, auth.deadline),
                             format!("resource state for command `{cmd_name}` changed after its petition was filed"))?;
+                    }
+                    if is_allowlisted_token_binding_program(&cmd_cfg.program) {
+                        finalize_allowlisted_write(&mut prepared)?;
                     }
                 }
                 let started = Instant::now();
@@ -618,6 +859,7 @@ mod tests {
                 env_optional: Vec::new(),
                 stdin: None,
                 timeout_ms: None,
+                env_set: Vec::new(),
             },
         );
         commands.insert(
@@ -635,6 +877,7 @@ mod tests {
                 env_optional: Vec::new(),
                 stdin: None,
                 timeout_ms: None,
+                env_set: Vec::new(),
             },
         );
         commands.insert(
@@ -657,6 +900,7 @@ mod tests {
                 env_optional: Vec::new(),
                 stdin: None,
                 timeout_ms: None,
+                env_set: Vec::new(),
             },
         );
         Config {
@@ -1010,5 +1254,133 @@ commands:
             scalar_param(&json!(u64::MAX), "big").unwrap(),
             u64::MAX.to_string()
         );
+    }
+
+    #[test]
+    fn r8_tl2_ms3_allowlisted_env_scrubbed() {
+        // Kills MS3: allowlisted token-binding programs must strip loader/locale/shell
+        // env vars and force PATH=/usr/bin:/bin, LANG=C, LC_ALL=C.
+        let scrubbed = scrub_allowlisted_env(Some(vec![
+            ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+            ("LD_LIBRARY_PATH".into(), "/tmp/evil".into()),
+            ("BASH_ENV".into(), "/tmp/evil.sh".into()),
+            ("PYTHONPATH".into(), "/tmp/py".into()),
+            ("NODE_OPTIONS".into(), "--require=/tmp/e.js".into()),
+            ("PATH".into(), "/tmp/evil-bin".into()),
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("LC_ALL".into(), "en_US.UTF-8".into()),
+            ("SAFE_VAR".into(), "ok".into()),
+        ]));
+        let map: std::collections::BTreeMap<String, String> = scrubbed.into_iter().collect();
+        for forbidden in ["LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "PYTHONPATH", "NODE_OPTIONS"] {
+            assert!(!map.contains_key(forbidden), "MS3: {forbidden} must be stripped");
+        }
+        assert_eq!(map.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(map.get("LANG").map(String::as_str), Some("C"));
+        assert_eq!(map.get("LC_ALL").map(String::as_str), Some("C"));
+        assert_eq!(map.get("SAFE_VAR").map(String::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn r8_tl2_ms2_runtime_cmd_write_refuses_symlink_token() {
+        // Kills MS2: runtime `Cmd::call("write", ...)` refuses symlink tokens even
+        // if admission was bypassed.
+        let tmp = summonr_test_support::TempDir::new("summonr-ms2-rt");
+        let plain = tmp.join("plain");
+        let target = tmp.join("target.txt");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(&target, "orig\n").unwrap();
+        std::os::unix::fs::symlink(&target, plain.join("lnk.txt")).unwrap();
+        let yaml = format!(
+            "commands:\n  tp:\n    program: touch\n    args: ['${{f}}']\n    params:\n      f:\n        max_length: 128\n    cwd: '{}'\n    effect: write\n",
+            plain.display()
+        );
+        let cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+        let grants = vec![reagent::need("cmd", "write", &[("command", "tp")], &[])];
+        let selected = Mutex::new(HashSet::new());
+        let auth = Authority {
+            grants: &grants,
+            deadline: None,
+            on_item: None,
+            selected: &selected,
+            expected_digest: None,
+            config: Some(&cfg),
+            summon_id: None,
+            floor: None,
+        };
+        let err = Cmd
+            .call(
+                None,
+                "write",
+                &json!({"command": "tp", "params": {"f": "lnk.txt"}}),
+                &auth,
+            )
+            .expect_err("MS2: runtime cmd.write must refuse symlink token");
+        assert!(
+            format!("{err:?}").to_ascii_lowercase().contains("symlink"),
+            "MS2: expected symlink refusal, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn r9_l2_ms3_f7_f8_call_site_scrub_arg0_and_busybox() {
+        // Kills F8: busybox and toybox basenames are forbidden.
+        assert!(is_forbidden_multicall_basename("busybox"));
+        assert!(is_forbidden_multicall_basename("toybox"));
+        assert!(is_forbidden_multicall_basename("busybox-static"));
+        assert!(!is_forbidden_multicall_basename("coreutils"));
+        assert!(!is_forbidden_multicall_basename("touch"));
+
+        // Kills F7: `Prepared::run` forces `argv[0]` to the allowlisted name
+        // even when the configured path is `/usr/bin/../bin/cat`.
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/usr/bin/../bin/cat").exists() {
+            let tmp = summonr_test_support::TempDir::new("summonr-f7");
+            let yaml = format!(
+                "commands:\n  c:\n    program: /usr/bin/../bin/cat\n    args: ['/proc/self/cmdline']\n    cwd: '{}'\n    effect: read\n",
+                tmp.display()
+            );
+            let cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+            let grants = vec![reagent::need("cmd", "read", &[("command", "c")], &[])];
+            let selected = Mutex::new(HashSet::new());
+            let auth = Authority {
+                grants: &grants,
+                deadline: None,
+                on_item: None,
+                selected: &selected,
+                expected_digest: None,
+                config: Some(&cfg),
+                summon_id: None,
+                floor: None,
+            };
+            let out = Cmd
+                .call(None, "read", &json!({"command": "c"}), &auth)
+                .expect("F7: /usr/bin/../bin/cat must succeed");
+            let stdout = out["stdout"].as_str().unwrap_or_default();
+            let argv0 = stdout.split('\0').next().unwrap_or_default();
+            assert_eq!(argv0, "cat", "F7: argv[0] must be forced to `cat`, got `{argv0}`");
+        }
+
+        // Kills MS3 call site: `finalize_allowlisted_write` (invoked by `Cmd::call`
+        // for every allowlisted `cmd.write`) scrubs `prepared.launch.env`.
+        let tmp = summonr_test_support::TempDir::new("summonr-ms3-call");
+        let yaml_ms3 = format!(
+            "commands:\n  tp:\n    program: touch\n    args: ['out.txt']\n    cwd: '{}'\n    effect: write\n",
+            tmp.display()
+        );
+        let cfg_ms3: Config = serde_yaml::from_str(&yaml_ms3).unwrap();
+        let args_ms3 = json!({"command": "tp"});
+        let mut prepared = prepare_command(&cfg_ms3, "write", &args_ms3).unwrap();
+        prepared.launch.env = Some(vec![
+            ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+            ("PATH".into(), "/tmp/evil-bin".into()),
+        ]);
+        finalize_allowlisted_write(&mut prepared).unwrap();
+        let scrubbed = prepared.launch.env.expect("MS3: scrubbed env must be Some");
+        let map: std::collections::BTreeMap<String, String> = scrubbed.into_iter().collect();
+        assert!(!map.contains_key("LD_PRELOAD"), "MS3 call site: LD_PRELOAD must be stripped");
+        assert_eq!(map.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(map.get("LANG").map(String::as_str), Some("C"));
+        assert_eq!(map.get("LC_ALL").map(String::as_str), Some("C"));
     }
 }

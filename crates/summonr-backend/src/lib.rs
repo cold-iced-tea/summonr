@@ -17,5 +17,6 @@ pub mod backend;
 pub mod cassette;
 pub mod command_backend;
 pub mod io;
+pub mod pinned_dir;
 pub mod plan;
 pub mod records;

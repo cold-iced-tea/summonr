@@ -43,7 +43,82 @@ pub fn event_bytes(seq: i64, kind: &str, data: &str) -> Vec<u8> {
     format!("{seq}\0{kind}\0{data}").into_bytes()
 }
 
-/// One hash over a run's event fingerprints, in order, with length framing.
+/// The hash scheme new epitaph bodies and evidence bundles declare in their
+/// `hash_scheme` field: length-framed event roots and Merkle nodes, with a
+/// domain-separated empty Merkle root (Wave 3).
+///
+/// A body or bundle without `hash_scheme` was written before the field
+/// existed: either before Wave 3 (scheme 1: unframed roots, an all-zero empty
+/// Merkle root) or by Wave 3 code before it was versioned (scheme 2). Both
+/// rules are accepted for such a record. Every input they hash is a fixed
+/// 64-hex digest, so dropping the length framing makes no two inputs collide.
+/// Any other declared scheme is refused.
+pub const HASH_SCHEME: i64 = 2;
+
+/// The hash schemes a record's `hash_scheme` field allows, or an error.
+fn schemes_for(declared: Option<&Value>) -> Result<&'static [i64], String> {
+    match declared {
+        None | Some(Value::Null) => Ok(&[1, 2]),
+        Some(v) if v.as_i64() == Some(HASH_SCHEME) => Ok(&[2]),
+        Some(v) => Err(format!("unsupported hash_scheme {v}")),
+    }
+}
+
+/// Whether `root` is the events root of `fps` under a scheme `declared`
+/// allows (see [`HASH_SCHEME`]).
+pub fn events_root_matches(declared: Option<&Value>, fps: &[String], root: &str) -> Result<bool, String> {
+    Ok(schemes_for(declared)?.iter().any(|scheme| match scheme {
+        1 => events_root_v1(fps) == root,
+        _ => events_root(fps) == root,
+    }))
+}
+
+/// Whether `root` is the Merkle root of `link_hashes` under a scheme
+/// `declared` allows (see [`HASH_SCHEME`]).
+pub fn merkle_root_matches(declared: Option<&Value>, link_hashes: &[String], root: &str) -> Result<bool, String> {
+    Ok(schemes_for(declared)?.iter().any(|scheme| match scheme {
+        1 => merkle_root_v1(link_hashes) == root,
+        _ => merkle_root(link_hashes) == root,
+    }))
+}
+
+/// Scheme 1 (before Wave 3): the events root without length framing.
+pub fn events_root_v1(fps: &[String]) -> String {
+    let mut m = EVENTS_DOMAIN.to_vec();
+    for fp in fps {
+        m.extend_from_slice(fp.as_bytes());
+    }
+    sha256_hex(&m)
+}
+
+/// Scheme 1 (before Wave 3): Merkle leaves and nodes without length
+/// framing, and an all-zero root for an empty chain.
+pub fn merkle_root_v1(link_hashes: &[String]) -> String {
+    if link_hashes.is_empty() {
+        return ZEROS.to_string();
+    }
+    let leaf = |h: &str| {
+        let mut m = MERKLE_LEAF_DOMAIN.to_vec();
+        m.extend_from_slice(h.as_bytes());
+        sha256_hex(&m)
+    };
+    let node = |l: &str, r: &str| {
+        let mut m = MERKLE_NODE_DOMAIN.to_vec();
+        m.extend_from_slice(l.as_bytes());
+        m.extend_from_slice(r.as_bytes());
+        sha256_hex(&m)
+    };
+    let mut layer: Vec<String> = link_hashes.iter().map(|h| leaf(h)).collect();
+    while layer.len() > 1 {
+        layer = layer
+            .chunks(2)
+            .map(|pair| if pair.len() == 2 { node(&pair[0], &pair[1]) } else { pair[0].clone() })
+            .collect();
+    }
+    layer.pop().unwrap()
+}
+
+/// Scheme 2: one hash over a run's event fingerprints, in order, with length framing.
 pub fn events_root(fps: &[String]) -> String {
     let mut m = EVENTS_DOMAIN.to_vec();
     m.extend_from_slice(&(fps.len() as u64).to_le_bytes());
@@ -280,7 +355,8 @@ pub fn verify_reveal(body: &Value, reveal: &Value) -> Result<(), String> {
         }
         let list: Vec<String> = fps.into_iter().map(|(_, f)| f).collect();
         let events = &body["fingerprints"]["events"];
-        if events["count"].as_u64() != Some(list.len() as u64) || events["root"].as_str() != Some(events_root(&list).as_str()) {
+        let root = events["root"].as_str().unwrap_or("");
+        if events["count"].as_u64() != Some(list.len() as u64) || !events_root_matches(body.get("hash_scheme"), &list, root)? {
             return Err("the event fingerprints do not match the epitaph's root".into());
         }
         return Ok(());
