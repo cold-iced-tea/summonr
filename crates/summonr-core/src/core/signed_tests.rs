@@ -962,3 +962,34 @@ fn r25_0002_handle_signed_rejects_conflicting_key_roles() {
         "expected conflicting key roles refusal, got: {logged:?}"
     );
 }
+
+#[test]
+fn p1_one_key_at_its_nonce_cap_does_not_lock_out_other_keys() {
+    let h = home();
+    let alpha = agent(&h, "alpha", &["total-receipt"]);
+    let beta = agent(&h, "beta", &["total-receipt"]);
+    // Fill alpha's live nonces to the cap, as ~280 frames a second would.
+    {
+        let mut db = h.core.db.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO nonces (key_id, nonce, expires) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for n in 0..super::signed::MAX_ACTIVE_NONCES {
+                ins.execute(params![alpha.key.public().id(), format!("flood-{n}"), i64::MAX]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    // The flooding key is refused fail-closed ...
+    assert!(signed(&h, &alpha, "rituals", json!({})).is_err(), "alpha is at its own cap");
+    // ... but another key's real signed request still goes through.
+    let listed = signed(&h, &beta, "rituals", json!({}))
+        .expect("one key exhausting its nonce cap must not block another key");
+    assert!(listed.to_string().contains("total-receipt"), "{listed}");
+    // A replayed nonce is still refused for beta.
+    let (now, once) = (now_ms(), new_nonce());
+    signed_at(&h, &beta, "rituals", json!({}), now, &once).unwrap();
+    assert!(signed_at(&h, &beta, "rituals", json!({}), now, &once).is_err());
+}

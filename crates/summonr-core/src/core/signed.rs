@@ -13,7 +13,10 @@ pub(super) const SIGNED_METHODS: &[&str] = &[
     "pact_list", "pact_show", "pact_call", "pact_call_status", "attune.probe",
 ];
 
-/// Hard cap on live rows in the `nonces` table to prevent unbounded SQLite growth.
+/// Hard cap on one key's live rows in the `nonces` table, to prevent
+/// unbounded SQLite growth. It is per key: a key at its cap is refused
+/// (fail closed) without touching any other key's traffic. Only keys the
+/// core already knows reach this table, so the total stays bounded too.
 pub(super) const MAX_ACTIVE_NONCES: usize = 100_000;
 
 /// Maximum unauthenticated refusal audit/stderr writes allowed per rate-limit window.
@@ -283,7 +286,7 @@ impl Core {
         let db = self.db.lock().unwrap();
         let _ = db.execute("DELETE FROM nonces WHERE expires < ?1", params![now]);
         let active: i64 = db
-            .query_row("SELECT COUNT(*) FROM nonces", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM nonces WHERE key_id=?1", params![key], |r| r.get(0))
             .unwrap_or(i64::MAX);
         if active >= max_nonces as i64 {
             return true;
