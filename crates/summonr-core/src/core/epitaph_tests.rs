@@ -872,3 +872,177 @@ fn idle_subscription_releases_disconnected_client() {
         "idle subscription still running after peer closed"
     );
 }
+
+// ------------------------------------------- epitaphs written before Wave 3
+
+/// The pre-Wave-3 (scheme 1) events root, exactly as 3330490 computed it:
+/// no length framing.
+fn pre_wave3_events_root(fps: &[String]) -> String {
+    let mut m = b"summonr-events-v1\0".to_vec();
+    for fp in fps {
+        m.extend_from_slice(fp.as_bytes());
+    }
+    crate::util::sha256_hex(&m)
+}
+
+/// The pre-Wave-3 (scheme 1) Merkle root, exactly as 3330490 computed it.
+fn pre_wave3_merkle_root(hashes: &[String]) -> String {
+    if hashes.is_empty() {
+        return ZEROS.to_string();
+    }
+    let h = |parts: &[&str]| {
+        let mut m = Vec::new();
+        for p in parts {
+            m.extend_from_slice(p.as_bytes());
+        }
+        crate::util::sha256_hex(&m)
+    };
+    let mut layer: Vec<String> = hashes.iter().map(|x| h(&["summonr-merkle-leaf-v1\0", x])).collect();
+    while layer.len() > 1 {
+        layer = layer
+            .chunks(2)
+            .map(|p| if p.len() == 2 { h(&["summonr-merkle-node-v1\0", &p[0], &p[1]]) } else { p[0].clone() })
+            .collect();
+    }
+    layer.pop().unwrap()
+}
+
+/// Rewrite every run epitaph the way a pre-Wave-3 core wrote it (no
+/// `hash_scheme`, an unframed events root), re-sealed in order with the
+/// core's own key, as an upgraded database holds them.
+fn rewrite_chain_as_pre_wave3(h: &Home) {
+    let rows = epitaphs(&h.core);
+    let mut prev = ZEROS.to_string();
+    for (seq, run, _, body, _, _) in rows {
+        let mut body: Value = serde_json::from_str(&body).unwrap();
+        body.as_object_mut().unwrap().remove("hash_scheme");
+        let fps: Vec<String> = {
+            let db = h.core.db.lock().unwrap();
+            let mut q = db
+                .prepare("SELECT fp FROM epitaph_salts WHERE run=?1 AND part LIKE 'event:%' ORDER BY CAST(substr(part, 7) AS INTEGER)")
+                .unwrap();
+            let rows = q.query_map(params![run], |r| r.get::<_, String>(0)).unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(body["fingerprints"]["events"]["count"], fps.len());
+        body["fingerprints"]["events"]["root"] = json!(pre_wave3_events_root(&fps));
+        let sealed = crate::epitaph::seal(&h.core.key, seq, &prev, &body);
+        h.core
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE epitaphs SET link=?2, body=?3, sig=?4, hash=?5 WHERE seq=?1",
+                params![seq, sealed.link, sealed.body, sealed.sig, sealed.hash],
+            )
+            .unwrap();
+        prev = sealed.hash;
+    }
+}
+
+#[test]
+fn p1_pre_wave3_epitaph_chain_still_verifies_and_tampering_is_caught() {
+    let (h, ids) = four_runs();
+    // An old evidence bundle (no hash_scheme, old Merkle root over the same
+    // links) still verifies. It is exported before the chain is rewritten so
+    // the audit log's anchors to epitaph hashes stay as they were written.
+    let dir = summonr_test_support::TempDir::new("pre-wave3-bundle");
+    let file = dir.join("old.bundle.json");
+    h.call("audit_export", json!({"file": file.to_str().unwrap()})).unwrap();
+    let mut env: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let hashes: Vec<String> = env["bundle"]["epitaphs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["hash"].as_str().unwrap().to_string())
+        .collect();
+    env["bundle"].as_object_mut().unwrap().remove("hash_scheme");
+    env["bundle"]["epitaph_merkle_root"] = json!(pre_wave3_merkle_root(&hashes));
+    let canonical = crate::util::canonical_json(&env["bundle"]);
+    env["bundle_hash"] = json!(crate::util::sha256_hex(canonical.as_bytes()));
+    env["signature"] = json!(base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        h.core.key.sign(super::audit::BUNDLE_DOMAIN, canonical.as_bytes())
+    ));
+    std::fs::write(&file, serde_json::to_string(&env).unwrap()).unwrap();
+    super::audit::verify_evidence_bundle(file.to_str().unwrap(), &h.core.key.public())
+        .expect("a pre-Wave-3 evidence bundle verifies");
+
+    rewrite_chain_as_pre_wave3(&h);
+    let body: Value = serde_json::from_str(&epitaphs(&h.core)[1].3).unwrap();
+    assert!(body.get("hash_scheme").is_none());
+
+    // The upgraded core verifies the old chain with the old rule.
+    let v = h.call("chain_verify", json!({})).unwrap();
+    assert_eq!(v["ok"], true, "a pre-Wave-3 chain must not read as tampered: {v}");
+    assert_eq!(v["checked"], 4);
+
+    // An old elegy reveal of an event still checks against its old epitaph.
+    let (kind, data, salt): (String, String, String) = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT e.kind, COALESCE(e.data, ''), s.salt FROM events e JOIN epitaph_salts s
+             ON s.run = e.summon AND s.part = 'event:1' WHERE e.summon=?1 AND e.seq=1",
+            params![ids[1]],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let fps: Vec<Value> = {
+        let db = h.core.db.lock().unwrap();
+        let mut q = db
+            .prepare("SELECT CAST(substr(part, 7) AS INTEGER), fp FROM epitaph_salts WHERE run=?1 AND part LIKE 'event:%' ORDER BY 1")
+            .unwrap();
+        let rows = q.query_map(params![ids[1]], |r| Ok(json!({"seq": r.get::<_, i64>(0)?, "fp": r.get::<_, String>(1)?}))).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let bytes = String::from_utf8(crate::epitaph::event_bytes(1, &kind, &data)).unwrap();
+    let reveal = json!({"run": ids[1], "part": "event:1", "salt": salt, "bytes": bytes, "fps": fps});
+    crate::epitaph::verify_reveal(&body, &reveal).expect("old reveal verifies");
+
+    // Tampering with an old run's events is still caught.
+    exec(&h, &format!("UPDATE events SET data = '{{\"edited\":true}}' WHERE summon = '{}' AND seq = 1", ids[1]));
+    assert_eq!(problem_seq(&h), 2);
+}
+
+#[test]
+fn p1_new_epitaphs_declare_their_hash_scheme_and_unknown_schemes_fail() {
+    let (h, _) = four_runs();
+    let body: Value = serde_json::from_str(&epitaphs(&h.core)[0].3).unwrap();
+    assert_eq!(body["hash_scheme"], crate::epitaph::HASH_SCHEME);
+    // A body declaring the current scheme is held to it: the unframed root fails.
+    let (h2, _) = four_runs();
+    let rows = epitaphs(&h2.core);
+    let mut prev = ZEROS.to_string();
+    for (seq, run, _, body, _, _) in rows {
+        let mut body: Value = serde_json::from_str(&body).unwrap();
+        if seq == 3 {
+            let fps: Vec<String> = {
+                let db = h2.core.db.lock().unwrap();
+                let mut q = db.prepare("SELECT fp FROM epitaph_salts WHERE run=?1 AND part LIKE 'event:%' ORDER BY CAST(substr(part, 7) AS INTEGER)").unwrap();
+                let rows = q.query_map(params![run], |r| r.get::<_, String>(0)).unwrap();
+                rows.collect::<Result<Vec<_>, _>>().unwrap()
+            };
+            body["fingerprints"]["events"]["root"] = json!(pre_wave3_events_root(&fps));
+        }
+        if seq == 4 {
+            body["hash_scheme"] = json!(99);
+        }
+        let sealed = crate::epitaph::seal(&h2.core.key, seq, &prev, &body);
+        h2.core
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE epitaphs SET link=?2, body=?3, sig=?4, hash=?5 WHERE seq=?1",
+                params![seq, sealed.link, sealed.body, sealed.sig, sealed.hash],
+            )
+            .unwrap();
+        prev = sealed.hash;
+    }
+    assert_eq!(problem_seq(&h2), 3, "scheme 2 bodies must use the framed root");
+    let reason = h2.call("chain_verify", json!({})).unwrap()["problem"]["reason"].to_string();
+    assert!(reason.contains("events differ"), "{reason}");
+}

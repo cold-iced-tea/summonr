@@ -114,7 +114,7 @@ pub(super) fn write_epitaph(tx: &rusqlite::Transaction, core: &crate::keys::Keyp
     let root = root_caller(tx, run)?;
     let audit_head = audit_head_in(tx)?;
     let body = json!({
-        "v": 2, "run": run, "parent": parent,
+        "v": 2, "hash_scheme": epitaph::HASH_SCHEME, "run": run, "parent": parent,
         "ritual": {"name": ritual, "version": version, "hash": hash},
         "caller": root, "started": started, "ended": ended, "outcome": outcome,
         "usage": {"requests": requests, "tokens": tokens, "cost_microusd": cost_microusd},
@@ -455,7 +455,12 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck
             Some(Some(salt)) => fps.push(epitaph::fingerprint(&salt, &epitaph::event_bytes(*seq, kind, data.as_deref().unwrap_or("")))),
         }
     }
-    if fps.len() as u64 != count || body["fingerprints"]["events"]["root"].as_str() != Some(epitaph::events_root(&fps).as_str()) {
+    let root = body["fingerprints"]["events"]["root"].as_str().unwrap_or("");
+    let root_ok = match epitaph::events_root_matches(body.get("hash_scheme"), &fps, root) {
+        Ok(ok) => ok,
+        Err(why) => return Ok(Recheck::Changed(format!("run {run}: {why}"))),
+    };
+    if fps.len() as u64 != count || !root_ok {
         return Ok(Recheck::Changed(format!("run {run}: its events differ from their fingerprints")));
     }
     Ok(Recheck::Matches)
