@@ -242,21 +242,25 @@ impl Run {
         };
         // TH2 + TH3: register all ritual-writable grant roots (including file
         // roots from this ritual's grants) and the private 0700 ro-index dir
-        // under Summonr's state dir for every git call in this step.
-        let mut ritual_file_roots: Vec<std::path::PathBuf> = Vec::new();
-        for g in &grants {
-            if g.reagent == "file" {
-                for key in ["root", "under"] {
-                    if let Some(p) = g.on.get(key) {
-                        ritual_file_roots.push(std::path::PathBuf::from(p));
+        // under Summonr's state dir for git operations (skipping pure/non-git ops).
+        let _git_run_ctx = if op.starts_with("git.") {
+            let mut ritual_file_roots: Vec<std::path::PathBuf> = Vec::new();
+            for g in &grants {
+                if g.reagent == "file" {
+                    for key in ["root", "under"] {
+                        if let Some(p) = g.on.get(key) {
+                            ritual_file_roots.push(std::path::PathBuf::from(p));
+                        }
                     }
                 }
             }
-        }
-        let _git_run_ctx = crate::git_reagent::enter_git_run_context(
-            ritual_file_roots,
-            Some(self.core.paths.state.join("ro-index")),
-        );
+            Some(crate::git_reagent::enter_git_run_context(
+                ritual_file_roots,
+                Some(self.core.paths.state.join("ro-index")),
+            ))
+        } else {
+            None
+        };
         // Pitch #6 + SL1/TL1: share one deadline budget across cloister admission
         // and petition digesting so a slow git never doubles the timeout, and
         // report an internal git timeout as a timeout failure rather than mana
