@@ -1879,8 +1879,10 @@ mod tests {
         std::fs::write(&slow_git, "#!/bin/sh\nsleep 5\n").unwrap();
         std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut cfg = crate::util::Config::default();
-        cfg.git = Some(slow_git.to_string_lossy().into_owned());
+        let mut cfg = crate::util::Config {
+            git: Some(slow_git.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         cfg.repos.insert(
             "app".into(),
             summonr_proto::config::RepoConfig {
