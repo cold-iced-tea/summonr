@@ -174,8 +174,34 @@ pub(crate) fn validate_staged_env_path(path: &str) -> Result<(), RpcErr> {
     Ok(())
 }
 
-/// Build the exact `sudo -n -u USER -- /usr/bin/env -i K=V... -- CMD...` argv.
-pub(crate) fn build_argv(user: &str, env: &[(String, String)], cmd: &[String]) -> Vec<String> {
+/// Refuse a command `env` would not run as the program: an empty command, a
+/// `cmd[0]` containing `=` (env reads it as another assignment, even after
+/// `--`), or one starting with `-` (an option to whatever parses it next).
+pub(crate) fn validate_possessed_cmd(cmd: &[String]) -> Result<(), RpcErr> {
+    let Some(cmd0) = cmd.first() else {
+        return Err(RpcErr::invalid("name the command to run"));
+    };
+    if cmd0.is_empty() || cmd0.contains('=') || cmd0.starts_with('-') {
+        return Err(RpcErr::invalid(format!(
+            "refusing command `{}`: a command name must not be empty, contain `=`, or start with `-`",
+            super::output::sanitize_terminal_strict(cmd0)
+        )));
+    }
+    Ok(())
+}
+
+/// Build the exact `sudo -n -u USER -- /usr/bin/env -i -- K=V... CMD...` argv.
+///
+/// `--` ends env's options only before its first operand, so it goes straight
+/// after `-i`; after the assignments env would run a program named `--`.
+/// env reads every leading `NAME=VALUE` operand as an assignment, so `cmd[0]`
+/// is validated by [`validate_possessed_cmd`] rather than delimited.
+pub(crate) fn build_argv(
+    user: &str,
+    env: &[(String, String)],
+    cmd: &[String],
+) -> Result<Vec<String>, RpcErr> {
+    validate_possessed_cmd(cmd)?;
     let mut out = vec![
         "sudo".to_string(),
         "-n".to_string(),
@@ -184,13 +210,19 @@ pub(crate) fn build_argv(user: &str, env: &[(String, String)], cmd: &[String]) -
         "--".to_string(),
         "/usr/bin/env".to_string(),
         "-i".to_string(),
+        "--".to_string(),
     ];
     for (k, v) in env {
+        if !is_valid_env_name(k) {
+            return Err(RpcErr::invalid(format!(
+                "`{}` is not a valid environment variable name",
+                super::output::sanitize_terminal_strict(k)
+            )));
+        }
         out.push(format!("{k}={v}"));
     }
-    out.push("--".to_string());
     out.extend(cmd.iter().cloned());
-    out
+    Ok(out)
 }
 
 /// Shell wrapper script that loads a private staged env file, immediately
@@ -206,7 +238,8 @@ pub(crate) fn build_argv_with_env_file(
     base_env: &[(String, String)],
     env_file: &str,
     cmd: &[String],
-) -> Vec<String> {
+) -> Result<Vec<String>, RpcErr> {
+    validate_possessed_cmd(cmd)?;
     let mut wrapped = vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
@@ -436,6 +469,15 @@ pub(crate) fn run_possession(
         let argv = match staged_env_file.as_deref() {
             Some(path) => build_argv_with_env_file(&os_user, &base_env, path, cmd),
             None => build_argv(&os_user, &base_env, cmd),
+        };
+        let argv = match argv {
+            Ok(argv) => argv,
+            Err(e) => {
+                if let Some(path) = staged_env_file.as_deref() {
+                    runner.cleanup_env_file(&os_user, path);
+                }
+                return Err(e);
+            }
         };
         let cmd0 = cmd.first().map(String::as_str).unwrap_or("");
 
@@ -774,15 +816,12 @@ mod tests {
             &[],
         )
         .unwrap();
-        let argv = build_argv("summonr-agent", &env, &["claude".into(), "-c".into()]);
+        let argv = build_argv("summonr-agent", &env, &["claude".into(), "-c".into()]).unwrap();
         assert!(
-            argv.windows(2).any(|w| w == ["/usr/bin/env", "-i"]),
-            "{argv:?}"
+            argv.windows(3).any(|w| w == ["/usr/bin/env", "-i", "--"]),
+            "env options must end straight after -i: {argv:?}"
         );
-        assert!(
-            argv.windows(3).any(|w| w == ["--", "claude", "-c"]),
-            "cmd must follow `--` delimiter: {argv:?}"
-        );
+        assert_eq!(argv[argv.len() - 2..], ["claude", "-c"], "{argv:?}");
         assert!(
             argv.contains(&"SUMMONR_SOCKET=/run/summonr-agents/agent.sock".to_string()),
             "{argv:?}"
@@ -994,14 +1033,23 @@ mod tests {
     #[test]
     fn bb_r16_0002_possess_argv_delimiter_abs_env_pgid_and_staged_path() {
         let env = vec![("USER".into(), "summonr-agent".into())];
-        // 1. build_argv uses absolute /usr/bin/env and inserts `--` before cmd so
-        // `LD_PRELOAD=...` or `-S` cannot be interpreted by env.
-        for evil_cmd0 in ["LD_PRELOAD=/work/lib.so", "-S", "--chdir=/tmp"] {
-            let argv = build_argv("summonr-agent", &env, &[evil_cmd0.into(), "arg".into()]);
-            assert_eq!(argv[5], "/usr/bin/env", "{argv:?}");
-            let sep_idx = argv.iter().rposition(|a| a == "--").unwrap();
-            assert_eq!(argv[sep_idx + 1], evil_cmd0, "{argv:?}");
+        // 1. build_argv uses absolute /usr/bin/env, ends env's options right
+        // after `-i`, and refuses a cmd[0] env would read as an assignment or
+        // option (`--` does not stop env reading `NAME=VALUE`).
+        for evil_cmd0 in ["LD_PRELOAD=/work/lib.so", "-S", "--chdir=/tmp", ""] {
+            assert!(
+                build_argv("summonr-agent", &env, &[evil_cmd0.into(), "arg".into()]).is_err(),
+                "{evil_cmd0:?} must be refused"
+            );
+            assert!(
+                build_argv_with_env_file("summonr-agent", &env, "/tmp/.summonr-env.x", &[evil_cmd0.into()])
+                    .is_err(),
+                "{evil_cmd0:?} must be refused with a staged env file"
+            );
         }
+        assert!(build_argv("summonr-agent", &env, &[]).is_err());
+        let argv = build_argv("summonr-agent", &env, &["claude".into()]).unwrap();
+        assert_eq!(argv[5..8], ["/usr/bin/env", "-i", "--"], "{argv:?}");
 
         // 2. build_terminate_argv refuses pgid <= 1 (never broadcasts kill -TERM -- -1).
         for bad_pgid in [-5, -1, 0, 1] {
@@ -1026,6 +1074,68 @@ mod tests {
                 "must reject bad staged path: {bad_path:?}"
             );
         }
+    }
+
+    /// Run the part of a possession argv after `sudo -n -u USER --` for real,
+    /// as the current user: the exact `/usr/bin/env ...` command sudo would exec.
+    fn run_env_tail(argv: &[String]) -> std::process::Output {
+        assert_eq!(argv[..5], ["sudo", "-n", "-u", "summonr-agent", "--"], "{argv:?}");
+        std::process::Command::new(&argv[5])
+            .args(&argv[6..])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run /usr/bin/env")
+    }
+
+    #[test]
+    fn p1_possess_argv_runs_the_command_under_real_env() {
+        let env: EnvPairs = vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), "/nonexistent-home".into()),
+            ("USER".into(), "summonr-agent".into()),
+            ("SUMMONR_SOCKET".into(), "/run/summonr-agents/agent.sock".into()),
+        ];
+        // SAFETY: test-local sentinel env var; env -i must clear it.
+        unsafe { std::env::set_var("POSSESS_REAL_ENV_LEAK", "leaked") };
+        let script = "printf '%s|%s|%s' \"$SUMMONR_SOCKET\" \"$USER\" \"${POSSESS_REAL_ENV_LEAK:-}\"";
+        let cmd: Vec<String> = vec!["/bin/sh".into(), "-c".into(), script.into()];
+
+        let argv = build_argv("summonr-agent", &env, &cmd).unwrap();
+        let out = run_env_tail(&argv);
+        assert!(
+            out.status.success(),
+            "env must exec the command, not `--`: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "/run/summonr-agents/agent.sock|summonr-agent|"
+        );
+
+        // The staged-env-file path loads, unlinks, and execs through the same env.
+        let dir = summonr_test_support::TempDir::new("possess-env");
+        let staged = dir.join("staged.env");
+        std::fs::write(&staged, format_env_script(&[("FORWARDED_TOKEN".into(), "it's $(fwd)".into())]).unwrap())
+            .unwrap();
+        let fwd_cmd: Vec<String> = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf '%s|%s' \"$FORWARDED_TOKEN\" \"$SUMMONR_SOCKET\"".into(),
+        ];
+        let argv = build_argv_with_env_file("summonr-agent", &env, staged.to_str().unwrap(), &fwd_cmd).unwrap();
+        let out = run_env_tail(&argv);
+        assert!(
+            out.status.success(),
+            "staged env path must run: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "it's $(fwd)|/run/summonr-agents/agent.sock"
+        );
+        assert!(!staged.exists(), "the staged env file is unlinked before exec");
     }
 
     #[test]
