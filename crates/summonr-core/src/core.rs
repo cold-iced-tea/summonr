@@ -10,6 +10,7 @@ pub mod audit;
 mod cantrips;
 mod chancery;
 mod drills;
+pub(crate) mod efference;
 mod dataset;
 mod foqa;
 mod immunity;
@@ -443,6 +444,7 @@ impl Core {
         core.verify_integrity_on_startup();
         if core.storage_health().is_ok() {
             core.anchor_config_on_boot();
+            core.record_efference_mode_on_boot();
         }
         Ok(core)
     }
@@ -1708,6 +1710,8 @@ fn relaxed<T>(
     out
 }
 
+#[cfg(test)]
+mod efference_tests;
 #[cfg(test)]
 mod pool_tests;
 #[cfg(test)]

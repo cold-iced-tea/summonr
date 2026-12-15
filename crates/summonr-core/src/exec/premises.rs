@@ -93,6 +93,9 @@ impl Flow {
                 if let Some(h) = &x.hold {
                     next.value(h);
                 }
+                if let Some(f) = &x.forecast {
+                    next.value(f);
+                }
                 if let Some(v) = &x.verify {
                     next.value(&json!(v));
                 }
@@ -555,6 +558,7 @@ fn bb_r19_0003_premises_normalization_absent_sha_abstain_if_and_anonymous_finish
         unbound: false,
         open_target: false,
         petition_ttl: None,
+        forecast: None,
         retry: 0,
         fallback: vec![],
         forbid_hearsay: false,

@@ -53,6 +53,8 @@ pub struct Operation {
     pub open_target: bool,
     /// The step's own petition expiry in milliseconds, if set.
     pub petition_ttl: Option<u64>,
+    /// The write's `efference-forecast/1` (unrendered), if any.
+    pub forecast: Option<Value>,
     pub retry: u32,
     pub fallback: Vec<Step>,
     pub forbid_hearsay: bool,
@@ -388,6 +390,7 @@ fn step_try_from_depth(s: &RawStep, depth: usize) -> Result<Step, String> {
                 .map(crate::util::parse_step_petition_ttl)
                 .transpose()
                 .map_err(|e| format!("petition_ttl: {e}"))?,
+            forecast: s.forecast.clone(),
             retry: s.retry.unwrap_or(0),
             fallback: match &s.fallback {
                 Some(fb) => compile_depth(fb, depth + 1)?,

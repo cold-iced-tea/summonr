@@ -1,0 +1,21 @@
+{
+  "schema_version": "efference-residual/1",
+  "verdict": "flagged",
+  "exit_code": 1,
+  "mode": "head",
+  "base": "c5abafac544c7e4a6f59758bee4df4dbe506ad26",
+  "head": "0a2c50ae898788a2f56e9f6241e386233dbb560f",
+  "vacuous": true,
+  "vacuous_reason": "forecast reach covers 5 of 6 indexed nodes (more than 50%)",
+  "surprise": [],
+  "surprise_total": 0,
+  "slack": ["README.md", "assets/fonts/OFL.txt", "docs/research-frontiers.md", "examples/petition-brief.json"],
+  "slack_total": 4,
+  "invariants": [],
+  "forecast_reach": ["(root)", "assets", "docs", "examples", "scry", "scry-core"],
+  "observed_reach": ["scry", "scry-core"],
+  "observed_files": 1,
+  "indexed_nodes": 6,
+  "unknown_reasons": [],
+  "timing_ms": { "forecast_reach": 39.871, "observed_reach": 6.420, "total": 47.555 }
+}

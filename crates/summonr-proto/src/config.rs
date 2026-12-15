@@ -150,6 +150,58 @@ pub struct Config {
     /// for file roots, keyed by absolute directory path.
     #[serde(default)]
     pub file_roots: BTreeMap<String, FileRootConfig>,
+    /// The predicted-effects check (`efference.mode`, `efference.scry`).
+    #[serde(default)]
+    pub efference: EfferenceConfig,
+}
+
+/// How the predicted-effects check treats a write's forecast and surprise.
+#[derive(Deserialize, Serialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EfferenceMode {
+    /// No residual is computed; every write it would have checked records a skip.
+    Off,
+    /// Record the residual and show a flag on the petition or run (default).
+    #[default]
+    Observe,
+    /// Also hold the run's next write when a residual is flagged or unknown.
+    Escalate,
+}
+
+impl EfferenceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Observe => "observe",
+            Self::Escalate => "escalate",
+        }
+    }
+}
+
+/// `efference:` in `config.yaml`: the predicted-effects check.
+#[derive(Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EfferenceConfig {
+    /// `off`, `observe` (default) or `escalate`.
+    #[serde(default)]
+    pub mode: EfferenceMode,
+    /// The `scry` program that computes the residual (default: `scry` on PATH).
+    pub scry: Option<String>,
+    /// How long `scry residual` may take before the residual is unknown
+    /// (default 30000 ms, at most 120000 ms).
+    pub timeout_ms: Option<u64>,
+}
+
+/// Default and ceiling for `efference.timeout_ms`.
+pub const DEFAULT_EFFERENCE_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_EFFERENCE_TIMEOUT_MS: u64 = 120_000;
+
+impl EfferenceConfig {
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+            .unwrap_or(DEFAULT_EFFERENCE_TIMEOUT_MS)
+            .clamp(1, MAX_EFFERENCE_TIMEOUT_MS)
+    }
 }
 
 /// Two-level IFC classification for file roots (`public` default, or `secret`).

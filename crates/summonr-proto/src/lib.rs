@@ -3,6 +3,7 @@
 
 pub mod cancel;
 pub mod config;
+pub mod efference;
 pub mod ipc_frame;
 pub mod outcome;
 pub mod schema;

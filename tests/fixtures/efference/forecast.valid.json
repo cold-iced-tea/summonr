@@ -1,0 +1,13 @@
+{
+  "schema_version": "efference-forecast/1",
+  "base": "c5abafac544c7e4a6f59758bee4df4dbe506ad26",
+  "files": [
+    "scry-core/src/petition.rs",
+    "scry-core/tests/repo.rs"
+  ],
+  "invariants": [
+    { "kind": "untouched", "arg": "docs" },
+    { "kind": "no_new_deps" },
+    { "kind": "schema_unchanged" }
+  ]
+}

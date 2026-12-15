@@ -1,0 +1,31 @@
+{
+  "schema_version": "efference-residual/1",
+  "verdict": "flagged",
+  "exit_code": 1,
+  "mode": "head",
+  "base": "c5abafac544c7e4a6f59758bee4df4dbe506ad26",
+  "head": "0a2c50ae898788a2f56e9f6241e386233dbb560f",
+  "vacuous": false,
+  "vacuous_reason": null,
+  "surprise": [
+    { "kind": "unforecast_file", "label": "Cargo.lock" },
+    { "kind": "unforecast_file", "label": "docs/research-frontiers.md" },
+    { "kind": "unforecast_reach", "label": "docs" },
+    { "kind": "invariant_failed", "label": "untouched:docs" },
+    { "kind": "invariant_failed", "label": "no_new_deps" }
+  ],
+  "surprise_total": 5,
+  "slack": [],
+  "slack_total": 0,
+  "invariants": [
+    { "kind": "untouched", "arg": "docs", "status": "fail", "evidence": ["docs/research-frontiers.md"] },
+    { "kind": "no_new_deps", "arg": null, "status": "fail", "evidence": ["Cargo.lock"] },
+    { "kind": "schema_unchanged", "arg": null, "status": "pass", "evidence": [] }
+  ],
+  "forecast_reach": ["scry", "scry-core"],
+  "observed_reach": ["(root)", "docs", "scry", "scry-core"],
+  "observed_files": 4,
+  "indexed_nodes": 6,
+  "unknown_reasons": [],
+  "timing_ms": { "forecast_reach": 40.118, "observed_reach": 7.002, "total": 49.377 }
+}

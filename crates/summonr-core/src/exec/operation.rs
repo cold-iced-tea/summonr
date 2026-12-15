@@ -45,6 +45,18 @@ impl Run {
             self.mark_impure();
         }
         reagent::check_job_effect(self.job_claim.is_some(), effect)?;
+        // A write's forecast is read strictly before anything is dispatched
+        // or held; a forecast the schema refuses fails the step (exit 2).
+        let forecast = match &s.forecast {
+            None => None,
+            Some(_) if matches!(effect, "read" | "pure") => {
+                return Err(Fail::Invalid(format!("step {sid}: `forecast` applies to writes")));
+            }
+            Some(raw) => Some(
+                summonr_proto::efference::Forecast::from_value(&render(raw.clone(), scope)?)
+                    .map_err(|e| Fail::Invalid(format!("step {sid} forecast: {e}")))?,
+            ),
+        };
         let grants = self.guard_reagent_rbac(sid, op, effect)?;
         if !matches!(effect, "read" | "pure") && scope.is_under_abstention() {
             return Err(Fail::Denied(
@@ -249,6 +261,14 @@ impl Run {
             None
         };
         let cloister_apert_hold = cloister_crossing.is_some();
+        // `efference.mode: escalate`: a flagged or unknown residual earlier in
+        // this run tree holds every later write for the owner.
+        let efference_escalation = if is_write && !floor_denied_in_sim && !simulated_io {
+            self.core.efference_escalation(&self.root_id)
+        } else {
+            None
+        };
+        let efference_hold = efference_escalation.is_some();
         let mut held_by: Vec<&'static str> = Vec::new();
         if floor_hold {
             held_by.push("floor");
@@ -268,6 +288,9 @@ impl Run {
         if cloister_apert_hold {
             held_by.push("cloister_apert");
         }
+        if efference_hold {
+            held_by.push("efference");
+        }
         if step_hold {
             held_by.push("step");
         }
@@ -280,7 +303,8 @@ impl Run {
             || partial_failure_hold
             || taint_ward_hold
             || blast_radius_ward_hold
-            || cloister_apert_hold;
+            || cloister_apert_hold
+            || efference_hold;
         let tag = pact
             .filter(|_| callee_hold || caller_hold)
             .map(|(tag, _)| (tag, callee_hold, caller_hold));
@@ -303,6 +327,8 @@ impl Run {
                 &grants,
                 tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
                 &held_by,
+                forecast.as_ref(),
+                efference_escalation.as_ref(),
                 scope,
             )?;
             if let Some((cloisters, target_paths)) = cloister_crossing {
@@ -409,14 +435,42 @@ impl Run {
                 json!({"step":sid,"operation":op,"arguments":preview_args,"effect":effect,"fence_key":fence_key}),
             );
         }
-        match reagent::perform(
+        // Seal the forecast before dispatch; the residual after the write is
+        // computed against this sealed copy only.
+        let efference_state = match forecast {
+            Some(f) if is_write && !simulated_io => {
+                self.core.seal_forecast(&self.id, &self.root_ritual, sid, op, &f);
+                Some(crate::core::efference::ForecastState::Sealed(f))
+            }
+            None if is_write && !simulated_io => Some(crate::core::efference::ForecastState::None),
+            _ => None,
+        };
+        let performed = reagent::perform(
             self.core.cfg.mail_root.as_deref(),
             op,
             &args,
             check.as_ref(),
             &auth,
             &self.io.as_ref(),
-        ) {
+        );
+        if let Some(state) = efference_state {
+            let site = crate::core::efference::EfferenceSite {
+                summon: &self.id,
+                root: &self.root_id,
+                ritual: &self.root_ritual,
+                step: sid,
+                operation: op,
+                petition: None,
+            };
+            if let Some(report) = self.core.efference_after(&site, state, &args) {
+                self.emit(
+                    "efference",
+                    format!("{op} {sid}: efference {}", report["efference"].as_str().unwrap_or("unknown")),
+                    report,
+                );
+            }
+        }
+        match performed {
             Ok((out, evidence)) => self
                 .record_operation_ok(
                     sid, op, tool, effect, &args, &preview_args, op_secret, check.as_ref(), would_hold,
@@ -454,6 +508,8 @@ impl Run {
         grants: &[Grant],
         tag: Option<(&crate::core::pacts::PactTag, bool, bool)>,
         held_by: &[&str],
+        forecast: Option<&summonr_proto::efference::Forecast>,
+        efference_escalation: Option<&Value>,
         scope: &mut Scope,
     ) -> Result<Value, Fail> {
         let auth = self.authority(grants);
@@ -482,7 +538,8 @@ impl Run {
             || held_by.contains(&"partial_failure")
             || held_by.contains(&"taint_ward")
             || held_by.contains(&"blast_radius_ward")
-            || held_by.contains(&"cloister_apert");
+            || held_by.contains(&"cloister_apert")
+            || held_by.contains(&"efference");
         if unbound && !s.unbound && !floor_held {
             return Err(Fail::Invalid(format!(
                 "step {sid} hold: `{op}` has no target binding. Explicitly set `unbound: true` to allow an unbound petition."
@@ -545,6 +602,23 @@ impl Run {
             Some(d) if target_is_secret && d != "missing" => (Some(REDACTED_SENTINEL), Some(d)),
             other => (other, None),
         };
+        // A held write's forecast is sealed now, before the owner decides,
+        // and stored with its arguments so the approval digest covers it.
+        let (stored_preview, stored_sealed, forecast_digest) = match forecast {
+            Some(f) => {
+                let sealed = self.core.seal_forecast(&self.id, &self.root_ritual, sid, op, f);
+                let digest = sealed["digest"].clone();
+                let with = |v: &Value| {
+                    let mut v = v.clone();
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(crate::core::efference::SEALED_KEY.into(), sealed.clone());
+                    }
+                    v
+                };
+                (with(preview_args), any_redacted.then(|| with(args)), Some(digest))
+            }
+            None => (preview_args.clone(), any_redacted.then(|| args.clone()), None),
+        };
         let pid = self
             .core
             .propose_with_evidence_and_sealed(
@@ -553,8 +627,8 @@ impl Run {
                 sid,
                 op,
                 effect,
-                preview_args,
-                any_redacted.then_some(args),
+                &stored_preview,
+                stored_sealed.as_ref(),
                 if verify_redacted { preview_check } else { check },
                 if verify_redacted { check } else { None },
                 &selection,
@@ -575,6 +649,19 @@ impl Run {
         let mut held_data = json!({"step": sid, "petition": pid, "operation": op, "arguments": preview_args, "state": "held", "unbound": unbound, "held_by": held_by});
         if !evidence_pins.is_empty() {
             held_data["evidence_pins"] = json!(evidence_pins.len());
+        }
+        if let Some(d) = forecast_digest {
+            held_data["forecast_digest"] = d;
+        }
+        if let Some(e) = efference_escalation {
+            // What the owner is shown: the surprise that held this write.
+            held_data["efference"] = json!({
+                "efference": e["efference"],
+                "step": e["step"],
+                "forecast_digest": e["forecast_digest"],
+                "surprise": e["surprise"],
+                "reason": e["reason"],
+            });
         }
         self.emit(
             "held",

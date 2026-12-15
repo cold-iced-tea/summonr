@@ -1,0 +1,25 @@
+{
+  "schema_version": "efference-residual/1",
+  "verdict": "clear",
+  "exit_code": 0,
+  "mode": "head",
+  "base": "c5abafac544c7e4a6f59758bee4df4dbe506ad26",
+  "head": "0a2c50ae898788a2f56e9f6241e386233dbb560f",
+  "vacuous": false,
+  "vacuous_reason": null,
+  "surprise": [],
+  "surprise_total": 0,
+  "slack": ["scry-core/tests/repo.rs"],
+  "slack_total": 1,
+  "invariants": [
+    { "kind": "untouched", "arg": "docs", "status": "pass", "evidence": [] },
+    { "kind": "no_new_deps", "arg": null, "status": "pass", "evidence": [] },
+    { "kind": "schema_unchanged", "arg": null, "status": "pass", "evidence": [] }
+  ],
+  "forecast_reach": ["scry", "scry-core"],
+  "observed_reach": ["scry", "scry-core"],
+  "observed_files": 1,
+  "indexed_nodes": 6,
+  "unknown_reasons": [],
+  "timing_ms": { "forecast_reach": 41.207, "observed_reach": 6.513, "total": 48.902 }
+}

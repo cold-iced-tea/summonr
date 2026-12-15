@@ -605,6 +605,23 @@ pub fn build_layer0(
     cfg: &Config,
     extra_secrets: &[String],
 ) -> Layer0FactSheet {
+    // A sealed forecast never reaches a panel prompt: only its digest does.
+    let stripped;
+    let pet = match pet.arguments.get(super::efference::SEALED_KEY) {
+        Some(sealed) => {
+            let mut p = pet.clone();
+            let digest = sealed.get("digest").cloned().unwrap_or(Value::Null);
+            if let Some(obj) = p.arguments.as_object_mut() {
+                obj.insert(
+                    super::efference::SEALED_KEY.into(),
+                    json!({"forecast_digest": digest}),
+                );
+            }
+            stripped = p;
+            &stripped
+        }
+        None => pet,
+    };
     let (reagent, action) = pet
         .operation
         .split_once('.')

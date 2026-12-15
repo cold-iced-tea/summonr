@@ -1675,6 +1675,22 @@ impl V<'_, '_> {
                 "step {at}: `open_target` / `unwarded_target` applies to writes"
             ));
         }
+        if let Some(f) = &s.forecast {
+            if matches!(effect, "read" | "pure") {
+                self.errors.push(format!("step {at}: `forecast` applies to writes"));
+            } else if value_has_template_ref(f) {
+                self.value_type(f, &format!("step {at} forecast"));
+                notes.push("forecast given at run time; sealed before dispatch, checked after".into());
+            } else {
+                match summonr_proto::efference::Forecast::from_value(f) {
+                    Ok(fc) => notes.push(format!(
+                        "forecast {} sealed before dispatch, checked after",
+                        &fc.digest()[..12]
+                    )),
+                    Err(e) => self.errors.push(format!("step {at} forecast: {e}")),
+                }
+            }
+        }
         if !matches!(effect, "read" | "pure") {
             if s.open_target {
                 notes.push("unwarded write target (open_target: true): target may depend on model output".into());

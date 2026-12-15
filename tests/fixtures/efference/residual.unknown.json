@@ -1,0 +1,21 @@
+{
+  "schema_version": "efference-residual/1",
+  "verdict": "unknown",
+  "exit_code": 3,
+  "mode": "head",
+  "base": null,
+  "head": null,
+  "vacuous": false,
+  "vacuous_reason": null,
+  "surprise": [],
+  "surprise_total": 0,
+  "slack": [],
+  "slack_total": 0,
+  "invariants": [],
+  "forecast_reach": [],
+  "observed_reach": [],
+  "observed_files": 0,
+  "indexed_nodes": 0,
+  "unknown_reasons": ["base rev does not resolve to a commit in this repository"],
+  "timing_ms": { "forecast_reach": 0.0, "observed_reach": 0.0, "total": 3.114 }
+}

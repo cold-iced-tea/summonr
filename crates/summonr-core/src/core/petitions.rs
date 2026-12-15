@@ -1001,6 +1001,10 @@ impl Core {
                 }),
             );
         }
+        // The sealed forecast this write carries, opened against its seal,
+        // and the arguments actually dispatched (once dispatch is reached).
+        let mut efference_state = super::efference::ForecastState::None;
+        let mut dispatched: Option<Value> = None;
         let applied = (|| {
             let current = self.held_grants(pet).map_err(|e| Fail::Failed(e.message))?;
             let snapshot = pet.authority.as_ref().ok_or_else(|| {
@@ -1063,6 +1067,11 @@ impl Core {
                 &approval,
             )
             .map_err(|e| Fail::Denied(e.to_string()))?;
+            // The approval digest above covers the sealed forecast; the
+            // reagent is dispatched without it.
+            let mut dispatch_args = dispatch_args;
+            let sealed_forecast = super::efference::take_sealed(&mut dispatch_args);
+            efference_state = self.open_sealed(&pet.summon, &pet.step, &pet.operation, sealed_forecast.as_ref());
             let dispatch_verify: Option<reagent::Check> = match sealed_verify_raw {
                 Some(raw) => Some(
                     serde_json::from_str(&raw)
@@ -1352,9 +1361,33 @@ impl Core {
             }
             // The adapter checks the recorded digest exactly once, immediately
             // before its write. Failures carry the observed digest back here.
+            dispatched = Some(dispatch_args.clone());
             reagent::perform(root, &pet.operation, &dispatch_args, dispatch_verify.as_ref(), &auth, &crate::io::Live)
         })();
-        match applied {
+        // The residual of a write that was dispatched, shown on the petition.
+        // A write refused as stale before it ran changed nothing to check.
+        let efference = match (&dispatched, &applied) {
+            (Some(args), Ok(_) | Err(Fail::Unverified(_) | Fail::Failed(_))) => {
+                let root = self.root_summon(&pet.summon);
+                let site = super::efference::EfferenceSite {
+                    summon: &pet.summon,
+                    root: &root,
+                    ritual: &pet.ritual,
+                    step: &pet.step,
+                    operation: &pet.operation,
+                    petition: Some(pet.id.as_str()),
+                };
+                self.efference_after(&site, std::mem::replace(&mut efference_state, super::efference::ForecastState::None), args)
+            }
+            _ => None,
+        };
+        let with_efference = |mut v: Value| {
+            if let Some(e) = &efference {
+                v["efference"] = e.clone();
+            }
+            v
+        };
+        let (state, result) = match applied {
             Ok((mut output, evidence)) => {
                 let evidence = if sealed_dispatch {
                     if let Some(obj) = output.as_object_mut() {
@@ -1396,7 +1429,8 @@ impl Core {
                 (PetitionState::Unverified, json!({"error": msg}))
             }
             Err(f) => (PetitionState::Failed, json!({"error": f.message()})),
-        }
+        };
+        (state, with_efference(result))
     }
 
     fn held_grants(&self, petition: &Petition) -> Result<Vec<Grant>, RpcErr> {

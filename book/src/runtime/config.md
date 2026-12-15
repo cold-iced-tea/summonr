@@ -33,6 +33,7 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | `egress` | none | HTTP egress policy (`allow_hosts`, `deny_hosts`, `block_private_ips`) |
 | `http_auth` | none | Named HTTP credential bindings (`NAME: {origin, header, prefix, token_env}`) |
 | `petition_ttl` | none | Optional default TTL for pending petitions (for example `"24h"`). It is also the ceiling for a held step's own [`petition_ttl`](../language/ritual-format.md#1-operation): a ritual whose step value exceeds it fails to compile |
+| `efference` | `{mode: observe}` | Predicted-effects check for writes to a repository (see the [`forecast`](../language/ritual-format.md#1-operation) step field): `mode` is `off`, `observe` (record the residual and show a flag on the petition or run) or `escalate` (also hold every later write in the run tree after a flagged or unknown residual, showing the surprise); `scry` is the program that computes the residual (default `SUMMONR_SCRY_BIN`, then `scry` on `PATH`); `timeout_ms` (default `30000`, at most `120000`). A scry error, timeout, exit 3, unparseable output or a missing binary is `unknown`, never `clear`. `off` records `efference.skipped` for each write it would have checked, and every change of mode is audited at startup |
 | `tls` | none | Optional PEM `{cert, key}` paths for TLS on `summonr listen` and `summonr mcp http` |
 | `mcp_auth` | none | Optional OAuth 2.1 Bearer JWT verification for `summonr mcp http` |
 | `mcp_allowed_hosts` | `[]` | Additional allowed `Host` headers for `summonr mcp http` |

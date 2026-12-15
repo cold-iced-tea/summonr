@@ -1,0 +1,7 @@
+{
+  "schema_version": "efference-forecast/1",
+  "base": "c5abafac544c7e4a6f59758bee4df4dbe506ad26",
+  "files": ["README.md"],
+  "files": ["scry-core/src/lib.rs"],
+  "invariants": []
+}
