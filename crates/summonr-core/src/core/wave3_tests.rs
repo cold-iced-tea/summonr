@@ -2639,7 +2639,7 @@ fn stage4_f5_actuarial_replay_blot_petition_and_dangling_symlink_refusal() {
 }
 
 /// Finding #6 [High]: `detect_foil_marker_value` fails closed past depth 32, `write_epitaph`
-/// rejects foil markers in `summons.inputs`/`result`/`body`, and `apply_held_write` rejects
+/// seals runs whatever their `inputs`/`result` say (Wave 3 review P1 #5), and `apply_held_write` rejects
 /// foil markers in `pet.because` and `pet.correction`.
 #[test]
 fn stage4_f6_foil_depth_exceeded_epitaph_fields_and_held_write_because_correction() {
@@ -2658,8 +2658,9 @@ fn stage4_f6_foil_depth_exceeded_epitaph_fields_and_held_write_because_correctio
 
     let h = Home::new("");
 
-    // 2. `write_epitaph` rejects structured foil envelopes in `summons.inputs` and `summons.result`,
-    //    while allowing inert user text strings mentioning `sim=true` or `@foil`.
+    // 2. `write_epitaph` seals a run whatever its `inputs`/`result` carry:
+    //    a structured foil envelope there is caller data, not run state, and
+    //    must never suppress the epitaph of a run that may have written.
     for (run_id, inputs, result) in [
         ("s-f6-foil-inputs", Some(r#"{"foil_id":"foil-hidden","sim":true}"#), Some("{}")),
         ("s-f6-foil-result", Some("{}"), Some(r#"{"sim": true, "out": 1}"#)),
@@ -2672,11 +2673,8 @@ fn stage4_f6_foil_depth_exceeded_epitaph_fields_and_held_write_because_correctio
             params![run_id, inputs, result],
         )
         .unwrap();
-        let err = super::epitaphs::write_epitaph(&tx, &h.core.key, run_id).unwrap_err();
-        assert!(
-            err.to_string().contains(E_FOIL_IN_LIVE_PATH),
-            "write_epitaph must reject foil in `{run_id}`: {err}"
-        );
+        super::epitaphs::write_epitaph(&tx, &h.core.key, run_id)
+            .unwrap_or_else(|e| panic!("`{run_id}` must be sealed: {e}"));
     }
     {
         let mut db = h.core.db.lock().unwrap();
@@ -7620,3 +7618,4 @@ steps:
         )
         .is_none());
 }
+
