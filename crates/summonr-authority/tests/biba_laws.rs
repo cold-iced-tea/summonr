@@ -1248,7 +1248,8 @@ fn r2_m5_ordinary_text_is_not_a_header() {
     for text in [
         "@1\u{3002}0 a",
         "@\u{0661}.0 a",
-        "#t1 \u{0131}eyline_hash a",
+        "#t1 leyl\u{0131}ne_hash a",
+        "@ed\u{0131}t a",
         "@\u{2170}.0 a",
         "@\u{2460}.0 a",
         "@\u{0585}k/0.3",
@@ -1294,4 +1295,62 @@ fn r2_l3_l4_fail_closed_prose_is_recorded() {
     ] {
         flagged_and_refused(text);
     }
+}
+
+// ------------------------------------- Stage 3 round 3 (PR #167 follow-up) regressions
+
+#[test]
+fn r3_m1_confusable_and_combining_tally_kinds_in_any_position() {
+    for text in [
+        format!("#\"t 1\" l\u{0435}yline_hash a {SHA}"),
+        format!("| #t1 | l\u{0435}yline_hash | a | {SHA} |"),
+        format!("#\"x y\" t\u{043e}\u{043e}l_receipt a {SHA} tool=t"),
+        format!("#\"t 1\" ley\u{0301}line_hash a {SHA}"),
+    ] {
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn r3_m2_uts39_confusables_and_math_greek_fail_closed() {
+    for text in [
+        "@\u{2c9f}k/0.3 task=t1".to_string(),
+        "@\u{1d6d0}k/0.3 task=t1".to_string(),
+        "@\u{104ea}k/0.3 task=t1".to_string(),
+        "@cut\u{2c9f}ver a b pending".to_string(),
+        "@ed\u{2373}t a b sig=x body=y".to_string(),
+        format!("#t1 t\u{2c9f}\u{2c9f}l_receipt a {SHA} tool=t"),
+        format!("#t1 leyline_h\u{237a}sh a {SHA}"),
+        format!("#t1 \u{a731}igned_epitaph a {SHA} run_id=r"),
+        format!("#t1 \u{a4f2}eyline_hash a {SHA}"),
+    ] {
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn r3_l1_markdown_highlight_and_insert_around_tally_kind() {
+    for text in [
+        format!("#t1 ==leyline_hash== a {SHA}"),
+        format!("#t1 ++leyline_hash++ a {SHA}"),
+    ] {
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn r3_l2_greek_word_after_issue_ref_is_not_a_header() {
+    let text = "- [x] \u{1f41b} Fix #42: \u{03bb}-calculus parser";
+    assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+    assert!(
+        require_verified_marain_endorsement(
+            text,
+            TextSource::RepoCode,
+            None,
+            IntegritySink::AssertClaim,
+            VERIFIERS
+        )
+        .is_ok(),
+        "{text:?}"
+    );
 }

@@ -42,7 +42,9 @@ use std::fmt;
 
 #[rustfmt::skip]
 mod unicode_tables;
-use unicode_tables::{in_table, MN, ND_NON_ASCII, SM_SO_NON_ASCII};
+use unicode_tables::{
+    confusable_ascii, in_table, MN, ND_NON_ASCII, POSES_AS_ASCII_CONFUSABLES, SM_SO_NON_ASCII,
+};
 
 /// Symbolic error code of every Biba noninterference failure.
 pub const E_INTEGRITY_VIOLATION: &str = "E_INTEGRITY_VIOLATION";
@@ -659,11 +661,11 @@ fn is_combining_mark(c: char) -> bool {
     !c.is_ascii() && in_table(MN, c)
 }
 
-/// Compatibility fold of the forms that NFKC maps onto ASCII and that matter
-/// to phrase and header matching: fullwidth ASCII (`U+FF01..U+FF5E`), the
-/// ideographic space, small-form and vertical-form punctuation, the
-/// fullwidth/halfwidth symbol block, mathematical Latin letters and digits,
-/// superscript and subscript digits, the one dot leader, and the UTS #39
+/// Compatibility fold of the forms that NFKC maps onto ASCII (and Greek) and
+/// that matter to phrase and header matching: fullwidth ASCII (`U+FF01..U+FF5E`),
+/// the ideographic space, small-form and vertical-form punctuation, the
+/// fullwidth/halfwidth symbol block, mathematical Latin and Greek letters and
+/// digits, superscript and subscript digits, the one dot leader, and the UTS #39
 /// confusables of `#` (music sharp sign, viewdata square, equal and parallel
 /// to, and triple-horizontal-bar-with-double-vertical-stroke; NFKC folds none
 /// of them). Anything else is kept as is.
@@ -714,6 +716,22 @@ fn fold_compat(c: char) -> char {
         }
         0x1d6a4 => 'i',
         0x1d6a5 => 'j',
+        0x1d6a8..=0x1d7c9 => match (cp - 0x1d6a8) % 58 {
+            i @ (0..=16 | 18..=24) => char::from_u32(0x0391 + i).unwrap_or(c),
+            17 => '\u{0398}',
+            25 => '\u{2207}',
+            i @ 26..=50 => char::from_u32(0x03b1 + (i - 26)).unwrap_or(c),
+            51 => '\u{2202}',
+            52 => '\u{03b5}',
+            53 => '\u{03b8}',
+            54 => '\u{03ba}',
+            55 => '\u{03c6}',
+            56 => '\u{03c1}',
+            57 => '\u{03c0}',
+            _ => c,
+        },
+        0x1d7ca => '\u{03dc}',
+        0x1d7cb => '\u{03dd}',
         0x1d7ce..=0x1d7ff => char::from_u32(0x30 + (cp - 0x1d7ce) % 10).unwrap_or(c),
         0xb9 => '1',
         0xb2 => '2',
@@ -848,13 +866,14 @@ fn marain_version_len(s: &str) -> Option<usize> {
 /// Quotes trimmed from a tally digest field.
 const QUOTES: &[char] = &['"', '\'', '`'];
 
-/// Punctuation a tally line is split on before its words are compared with
-/// [`TALLY_KINDS`]: the edge punctuation markdown, tables, quoting and prose
-/// put around a word. `_` is trimmed from word edges instead, because it is
-/// part of every tally kind.
-const TALLY_SPLIT: &[char] = &[
-    '*', '~', '|', '<', '>', '{', '}', '(', ')', '[', ']', '`', '"', '\'', ',', ':', ';', '.',
-];
+/// Word characters for tally-kind scanning: ASCII alphanumerics, `_`, and
+/// non-ASCII characters. Any other ASCII character (whitespace or punctuation,
+/// including markdown emphasis, tables, highlight `==`, insert `++`, etc.)
+/// splits words; `_` is trimmed from word edges because it is part of every
+/// tally kind.
+fn is_tally_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
+}
 
 /// `text` as the header matcher sees it: [`visible_folded`] (lines kept),
 /// combining marks directly after `@` or `#` dropped, ASCII-lowercased.
@@ -892,14 +911,17 @@ fn sigil_leads(line: &str, at: usize) -> bool {
         .is_none_or(|p| !is_word_char(p))
 }
 
-/// Non-ASCII characters that can pose as an ASCII header character: non-ASCII
-/// decimal digits, nonspacing marks, Greek, Cyrillic, Armenian, Cherokee, IPA
-/// and phonetic letters, Letterlike symbols and Number Forms, Enclosed
+/// Non-ASCII characters that can pose as an ASCII header character: any
+/// non-ASCII character whose UTS #39 confusable prototype is a single ASCII
+/// character in `[a-z0-9._/]` (case-insensitively), plus non-ASCII decimal
+/// digits, nonspacing marks, Greek, Cyrillic, Armenian, Cherokee, IPA and
+/// phonetic letters, Letterlike symbols and Number Forms, Enclosed
 /// Alphanumerics, and the dotless `ı` and `ȷ`. Accented Latin letters, emoji,
 /// dashes, curly quotes, arrows and `±` are not among them.
 fn poses_as_ascii(c: char) -> bool {
     !c.is_ascii()
-        && (in_table(ND_NON_ASCII, c)
+        && (in_table(POSES_AS_ASCII_CONFUSABLES, c)
+            || in_table(ND_NON_ASCII, c)
             || in_table(MN, c)
             || matches!(
                 c as u32,
@@ -975,14 +997,15 @@ impl Signals {
 ///   `/version`, or by a Marain-1 version `major.minor[.patch]` that ends at a
 ///   word boundary;
 /// * structurally, an `@`- or `#`-led token that poses as a header
-///   ([`token_poses_as_header`]), or the token right after a `#`-led token
-///   with an id (a bare run of `#` is a heading or comment marker) that does;
-/// * an A6 tally line: a word equal to a [`TALLY_KINDS`] entry, after a `#`
-///   (or a `#` confusable, or a non-ASCII math or other symbol leading a
-///   token) anywhere earlier on the same line. Words are what is left after
-///   removing `\` escapes, splitting on whitespace and [`TALLY_SPLIT`], and
-///   trimming `_`. The id is not tokenized, so a quoted id holding spaces or
-///   escaped quotes cannot hide the kind.
+///   ([`token_poses_as_header`]);
+/// * an A6 tally line: a word whose skeleton (combining `Mn` marks dropped,
+///   [`fold_compat`] applied, UTS #39 single-character confusables mapped to
+///   their ASCII prototypes, ASCII-lowercased, edge `_` trimmed) equals a
+///   [`TALLY_KINDS`] entry, after a `#` (or a `#` confusable, or a non-ASCII
+///   math or other symbol leading a token) anywhere earlier on the same line.
+///   Words are maximal runs of ASCII alphanumerics, `_`, and non-ASCII
+///   characters after removing `\` escapes. The id is not tokenized, so a
+///   quoted id holding spaces or escaped quotes cannot hide the kind.
 ///
 /// A valid hash pin as the next token (for a tally, two tokens after the
 /// kind) makes the header "pinned"; a pin never clears hearsay.
@@ -1015,11 +1038,10 @@ fn tokens_with_offsets(line: &str) -> Vec<(usize, &str)> {
 
 fn detect_line_headers(line: &str, out: &mut Signals) {
     let tokens = tokens_with_offsets(line);
-    for (ti, &(start, token)) in tokens.iter().enumerate() {
+    for (start, token) in tokens {
         // Leading sigils of this token. Every later sigil's suffix is inside
         // the first one's, so the structural checks run once per token.
         let mut first_sigil: Option<usize> = None;
-        let mut first_hash_with_id: Option<usize> = None;
         for (off, sigil) in token.char_indices() {
             if !matches!(sigil, '@' | '#') || !sigil_leads(line, start + off) {
                 continue;
@@ -1029,10 +1051,6 @@ fn detect_line_headers(line: &str, out: &mut Signals) {
             }
             first_sigil.get_or_insert(off);
             if sigil == '#' {
-                if first_hash_with_id.is_none() && !token[off..].trim_start_matches('#').is_empty()
-                {
-                    first_hash_with_id = Some(off);
-                }
                 continue;
             }
             // The header lies inside this token; its pin may follow on the line.
@@ -1061,18 +1079,51 @@ fn detect_line_headers(line: &str, out: &mut Signals) {
                 out.header(&token[off..], false);
             }
         }
-        if let (Some(off), Some(&(_, next))) = (first_hash_with_id, tokens.get(ti + 1)) {
-            if token_poses_as_header(next) {
-                out.header(
-                    &format!(
-                        "{} {}",
-                        clip(&token[off..], MAX_HEADER_REPORT_BYTES),
-                        clip(next, MAX_HEADER_REPORT_BYTES)
-                    ),
-                    false,
-                );
-            }
+    }
+}
+
+/// Compute the comparison skeleton of a tally-line word into `buf`:
+/// drop `Mn` combining marks, apply [`fold_compat`], map every UTS #39
+/// single-character confusable to its ASCII prototype, and ASCII-lowercase.
+fn tally_skeleton_into(word: &str, buf: &mut String) {
+    buf.clear();
+    for c in word.chars() {
+        if is_combining_mark(c) {
+            continue;
         }
+        let folded = fold_compat(c);
+        let mapped = if folded.is_ascii() {
+            folded
+        } else {
+            confusable_ascii(folded).unwrap_or(folded)
+        };
+        buf.push(mapped.to_ascii_lowercase());
+    }
+}
+
+fn check_tally_word(
+    piece: &str,
+    token_idx: usize,
+    hash_token: Option<usize>,
+    tokens: &[&str],
+    skel: &mut String,
+    out: &mut Signals,
+) {
+    let Some(h) = hash_token else {
+        return;
+    };
+    tally_skeleton_into(piece, skel);
+    let word = skel.trim_matches('_');
+    if let Some(kind) = TALLY_KINDS.iter().find(|k| **k == word) {
+        let header = if h == token_idx {
+            clip(tokens[token_idx], MAX_HEADER_REPORT_BYTES).to_string()
+        } else {
+            format!("{} {kind}", clip(tokens[h], MAX_HEADER_REPORT_BYTES))
+        };
+        let digest = tokens
+            .get(token_idx + 2)
+            .map_or("", |t| t.trim_matches(QUOTES));
+        out.header(&header, is_valid_hash_pin(clip(digest, PIN_SCAN_BYTES)));
     }
 }
 
@@ -1080,30 +1131,32 @@ fn detect_tally_line(line: &str, out: &mut Signals) {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     // The token holding the latest `#` (or `#`-like symbol) seen so far.
     let mut hash_token: Option<usize> = None;
+    let mut skel = String::new();
     for (i, token) in tokens.iter().enumerate() {
         let unescaped = token.replace('\\', "");
         let leads_with_symbol = unescaped
-            .trim_start_matches(TALLY_SPLIT)
+            .trim_start_matches(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric())
             .chars()
             .next()
             .is_some_and(|c| !c.is_ascii() && in_table(SM_SO_NON_ASCII, c));
         if leads_with_symbol {
             hash_token = Some(i);
         }
-        for piece in unescaped.split(TALLY_SPLIT) {
-            let word = piece.trim_matches('_');
-            if let (Some(h), Some(kind)) = (hash_token, TALLY_KINDS.iter().find(|k| **k == word)) {
-                let header = if h == i {
-                    clip(token, MAX_HEADER_REPORT_BYTES).to_string()
-                } else {
-                    format!("{} {kind}", clip(tokens[h], MAX_HEADER_REPORT_BYTES))
-                };
-                let digest = tokens.get(i + 2).map_or("", |t| t.trim_matches(QUOTES));
-                out.header(&header, is_valid_hash_pin(clip(digest, PIN_SCAN_BYTES)));
+        let mut word_start: Option<usize> = None;
+        for (idx, c) in unescaped.char_indices() {
+            if is_tally_word_char(c) {
+                word_start.get_or_insert(idx);
+            } else {
+                if let Some(ws) = word_start.take() {
+                    check_tally_word(&unescaped[ws..idx], i, hash_token, &tokens, &mut skel, out);
+                }
+                if c == '#' {
+                    hash_token = Some(i);
+                }
             }
-            if piece.contains('#') {
-                hash_token = Some(i);
-            }
+        }
+        if let Some(ws) = word_start {
+            check_tally_word(&unescaped[ws..], i, hash_token, &tokens, &mut skel, out);
         }
     }
 }
