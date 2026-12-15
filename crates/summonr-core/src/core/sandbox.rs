@@ -46,7 +46,19 @@ impl Drop for Sandbox {
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, RpcErr> {
     let out = crate::git_reagent::command("git", true, None)
-        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("XDG_CONFIG_HOME", "/dev/null")
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "tag.gpgSign=false",
+        ])
         .args(args)
         .current_dir(cwd)
         .output()

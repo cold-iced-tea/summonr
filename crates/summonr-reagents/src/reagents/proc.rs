@@ -426,8 +426,7 @@ pub struct Launch {
     pub stdin: Option<String>,
 }
 
-/// Run a program in its own process group with no stdin and unbounded output.
-/// When `git` is true, applies `cfg.git_env` (if non-empty) and `LC_ALL=C`.
+#[cfg(test)]
 pub(crate) fn run_bounded_as(
     prog: &str,
     args: &[&str],

@@ -714,10 +714,10 @@
     #[test]
     fn a_failed_commit_says_the_changes_are_staged() {
         let f = fixture();
-        // Trigger a commit failure after staging without relying on git hooks
-        // (git always runs with `-c core.hooksPath=/dev/null`).
-        sh(&f.main(), &["config", "commit.gpgsign", "true"]);
-        sh(&f.main(), &["config", "gpg.program", "/nonexistent/gpg"]);
+        // Trigger a commit-tree failure after staging by clearing user identity
+        // (git runs with GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1).
+        sh(&f.main(), &["config", "--unset", "user.name"]);
+        sh(&f.main(), &["config", "--unset", "user.email"]);
         std::fs::write(f.feature().join("ok.txt"), "fine").unwrap();
         let e = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err();
         assert!(e.message().contains("staged") && e.message().contains("nothing was committed"), "{}", e.message());

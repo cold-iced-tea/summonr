@@ -8,7 +8,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     time::Instant,
 };
 pub struct Files;
@@ -125,12 +125,55 @@ pub(crate) fn open_parent_and_leaf<'a>(root: &str, path: &'a str) -> Result<(Fil
     Ok((fd, leaf))
 }
 
-/// Refuse any `file.*` write targeting a `.git` file, a `.git` directory, or
-/// any git admin path of a configured repository or worktree.
+/// Collect `include.path` / `includeIf.*.path` targets from a git config file.
+fn git_config_include_targets(cfg_file: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(cfg_file) else {
+        return Vec::new();
+    };
+    let base_dir = cfg_file.parent().unwrap_or_else(|| Path::new("/"));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut in_include = false;
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            in_include = sec == "include" || sec.starts_with("includeif ");
+            continue;
+        }
+        if in_include {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("path") {
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if val.is_empty() {
+                        continue;
+                    }
+                    let p = if let Some(rest) = val.strip_prefix("~/") {
+                        home.as_ref().map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(val))
+                    } else if Path::new(val).is_absolute() {
+                        PathBuf::from(val)
+                    } else {
+                        base_dir.join(val)
+                    };
+                    out.push(std::fs::canonicalize(&p).unwrap_or(p));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Refuse any `file.*` write targeting a `.git` file/directory, `$HOME/.gitconfig`,
+/// `$XDG_CONFIG_HOME/git/**`, any `include.path` target, or any configured repo's
+/// git admin directory (bounded by `min(deadline, 15s)` and failing closed on timeout).
 fn refuse_git_admin_write(
     root: &str,
     path: &str,
     cfg: Option<&crate::util::Config>,
+    deadline: Option<Instant>,
 ) -> Result<(), Fail> {
     let has_git_component = |p: &Path| {
         p.components().any(|c| match c {
@@ -143,19 +186,86 @@ fn refuse_git_admin_write(
             "refusing file write to git admin path `{path}` under `{root}`"
         )));
     }
+    let target = std::fs::canonicalize(root)
+        .map(|r| r.join(path))
+        .unwrap_or_else(|_| Path::new(root).join(path));
+    let target_canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    let mut blocked_files: Vec<PathBuf> = Vec::new();
+    let mut blocked_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let home_canon = std::fs::canonicalize(&home).unwrap_or(home);
+        let gitconfig = home_canon.join(".gitconfig");
+        blocked_files.extend(git_config_include_targets(&gitconfig));
+        blocked_files.push(gitconfig);
+        let default_xdg = home_canon.join(".config/git");
+        blocked_files.extend(git_config_include_targets(&default_xdg.join("config")));
+        blocked_dirs.push(default_xdg);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        if !xdg.as_os_str().is_empty() {
+            let xdg_canon = std::fs::canonicalize(&xdg).unwrap_or(xdg);
+            let xdg_git = xdg_canon.join("git");
+            blocked_files.extend(git_config_include_targets(&xdg_git.join("config")));
+            blocked_dirs.push(xdg_git);
+        }
+    }
+    for bf in &blocked_files {
+        let bf_c = std::fs::canonicalize(bf).unwrap_or_else(|_| bf.clone());
+        if target == *bf || target == bf_c || target_canon == bf_c {
+            return Err(Fail::Denied(format!(
+                "refusing file write to git config path `{}`",
+                target.display()
+            )));
+        }
+    }
+    for bd in &blocked_dirs {
+        let bd_c = std::fs::canonicalize(bd).unwrap_or_else(|_| bd.clone());
+        if target == *bd || target.starts_with(bd) || target_canon.starts_with(&bd_c) {
+            return Err(Fail::Denied(format!(
+                "refusing file write inside git config directory `{}`",
+                bd.display()
+            )));
+        }
+    }
     if let Some(cfg) = cfg {
         if !cfg.repos.is_empty() {
-            let target = std::fs::canonicalize(root)
-                .map(|r| r.join(path))
-                .unwrap_or_else(|_| Path::new(root).join(path));
+            let cap = Instant::now() + std::time::Duration::from_secs(15);
+            let bounded = Some(deadline.map_or(cap, |d| d.min(cap)));
             for repo in cfg.repos.values() {
-                if let Some(common) =
-                    crate::reagents::git_reagent::git_common_dir(cfg, Path::new(&repo.path), None)
-                {
-                    if target == common || target.starts_with(&common) {
+                let repo_path = Path::new(&repo.path);
+                let dot_git = repo_path.join(".git");
+                // Fast path: when `.git` is a regular directory, `.git` itself
+                // is already blocked above; only inspect its `config` includes.
+                if dot_git.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    for inc in git_config_include_targets(&dot_git.join("config")) {
+                        if target == inc || target_canon == inc {
+                            return Err(Fail::Denied(format!(
+                                "refusing file write to git config include `{}`",
+                                inc.display()
+                            )));
+                        }
+                    }
+                    continue;
+                }
+                // Separate git-dir or non-standard layout: resolve with bounded
+                // deadline and fail closed if resolution times out or fails.
+                let Some(common) = crate::reagents::git_reagent::git_common_dir(cfg, repo_path, bounded) else {
+                    return Err(Fail::Denied(format!(
+                        "refusing file write: could not verify git admin directory for `{}` within deadline",
+                        repo_path.display()
+                    )));
+                };
+                if target == common || target.starts_with(&common) || target_canon.starts_with(&common) {
+                    return Err(Fail::Denied(format!(
+                        "refusing file write inside git admin directory `{}`",
+                        common.display()
+                    )));
+                }
+                for inc in git_config_include_targets(&common.join("config")) {
+                    if target == inc || target_canon == inc {
                         return Err(Fail::Denied(format!(
-                            "refusing file write inside git admin directory `{}`",
-                            common.display()
+                            "refusing file write to git config include `{}`",
+                            inc.display()
                         )));
                     }
                 }
@@ -1177,7 +1287,7 @@ impl Reagent for Files {
                 if text.len() > 1048576 {
                     return Err(Fail::Invalid("write_text exceeds 1 MiB".into()));
                 }
-                refuse_git_admin_write(root, path, auth.config)?;
+                refuse_git_admin_write(root, path, auth.config, auth.deadline)?;
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
                 let target = verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
@@ -1197,7 +1307,7 @@ impl Reagent for Files {
                 if line.len() > 1048576 {
                     return Err(Fail::Invalid("append_jsonl record exceeds 1 MiB".into()));
                 }
-                refuse_git_admin_write(root, path, auth.config)?;
+                refuse_git_admin_write(root, path, auth.config, auth.deadline)?;
                 let rec_hash = crate::util::sha256_hex(line.trim_end_matches('\n').as_bytes());
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
@@ -1224,7 +1334,7 @@ impl Reagent for Files {
                 }))
             }
             "delete" => {
-                refuse_git_admin_write(root, path, auth.config)?;
+                refuse_git_admin_write(root, path, auth.config, auth.deadline)?;
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
                 let target = verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
