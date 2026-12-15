@@ -346,29 +346,63 @@ impl Sandbox {
         Ok(sb)
     }
 
+    /// Rewrite one configured program or argument token into the sandbox, or
+    /// `None` (drop the command) when it may name a host path outside it.
+    ///
+    /// A token is split into an option prefix and a value: `--name=VALUE`,
+    /// `NAME=VALUE`, a short option with its value joined (`-oVALUE`,
+    /// `-C/dir`), or a bare value. An absolute value is rewritten into the
+    /// mapped roots or dropped. Anything else is accepted only if it is
+    /// plainly relative: no `..` component, and no `/` that could start an
+    /// absolute path after some other prefix (`--out:/x`, `@/x`, `a=b=/x`,
+    /// `file:///x`, `-Wl,-rpath,/x`, `~/x`). A short-option cluster such as `-vo/x`
+    /// may hand `/x` to an option we cannot see, so a `/` anywhere in a
+    /// single-dash token other than straight after `-X` drops the command.
+    /// What cannot be parsed this way fails closed.
     fn rewrite_confined_token(&self, token: &str) -> Option<String> {
         use std::path::Component;
-        if token.starts_with('/') {
-            let rewritten = self.rewrite_str(token);
-            return (rewritten != token).then_some(rewritten);
-        }
-        if let Some((prefix, val)) = token.split_once('=') {
-            if val.starts_with('/') {
-                let rewritten = self.rewrite_str(val);
-                return (rewritten != val).then(|| format!("{prefix}={rewritten}"));
-            }
-            if Path::new(val)
+        let has_parent = |v: &str| {
+            Path::new(v)
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
-            {
-                return None;
+        };
+        let (prefix, value, short_cluster) = if token.starts_with('/') {
+            ("", token, false)
+        } else if let Some(rest) = token.strip_prefix("--") {
+            match rest.split_once('=') {
+                Some((name, _)) => {
+                    let (p, v) = token.split_at(2 + name.len() + 1);
+                    (p, v, false)
+                }
+                None => (token, "", false),
             }
-            return Some(token.to_string());
+        } else if token.starts_with('-') && token.len() > 2 && token.is_char_boundary(2) {
+            let (p, v) = token.split_at(2);
+            (p, v, true)
+        } else if let Some((name, _)) = token.split_once('=') {
+            let (p, v) = token.split_at(name.len() + 1);
+            (p, v, false)
+        } else {
+            ("", token, false)
+        };
+        if prefix.contains('/') {
+            return None;
         }
-        if Path::new(token)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
+        if value.starts_with('/') {
+            let rewritten = self.rewrite_str(value);
+            return (rewritten != value).then(|| format!("{prefix}{rewritten}"));
+        }
+        if short_cluster && value.contains('/') {
+            return None;
+        }
+        let bytes = value.as_bytes();
+        let embedded_abs = bytes.iter().enumerate().any(|(i, &b)| {
+            b == b'/'
+                && i > 0
+                && !(bytes[i - 1].is_ascii_alphanumeric() || b"._-+/".contains(&bytes[i - 1]))
+        });
+        // `~` names a home directory to any program that expands it.
+        if embedded_abs || value.starts_with('~') || has_parent(value) {
             return None;
         }
         Some(token.to_string())
@@ -760,6 +794,53 @@ mod tests {
         assert_eq!(
             fs::read_to_string(mapped_parent.join("existing.txt")).unwrap(),
             "kept"
+        );
+    }
+
+    #[test]
+    fn p1_sandbox_config_rewrites_or_drops_joined_option_host_paths() {
+        let mut sb = test_dir();
+        sb.add_map("/lab".into(), "/tmp/sb/p0".into());
+        let cmd = |args: &[&str]| json!({"program": "tool", "args": args, "cwd": "/lab"});
+        let cfg: Config = serde_json::from_value(json!({
+            "commands": {
+                // Bandit Bob's repro: joined short options.
+                "joined_in": cmd(&["-o/lab/data.txt", "-C/lab/repo"]),
+                "joined_out": cmd(&["-o/outside/host.txt"]),
+                "joined_dir_out": cmd(&["-C/outside/repo"]),
+                // Other prefixes that hide an absolute path.
+                "colon_out": cmd(&["--out:/outside/x"]),
+                "at_out": cmd(&["@/outside/args"]),
+                "double_eq_out": cmd(&["--define=a=/outside/x"]),
+                "url_out": cmd(&["file:///outside/x"]),
+                "comma_out": cmd(&["-Wl,-rpath,/outside/lib"]),
+                "cluster_out": cmd(&["-vo/outside/x"]),
+                "tilde_out": cmd(&["--git-dir=~/other"]),
+                "joined_dotdot": cmd(&["-o../outside"]),
+                "eq_dotdot": cmd(&["--out=sub/../../outside"]),
+                // Plain relative and option forms stay as they are.
+                "relative_ok": cmd(&["test", "src/main.rs", "--include=src/x", "-v", "-", "--", "HEAD..main", "a=b"]),
+            }
+        }))
+        .unwrap();
+        let mapped = sb.config(&cfg);
+        assert_eq!(
+            mapped.commands["joined_in"].args,
+            vec!["-o/tmp/sb/p0/data.txt", "-C/tmp/sb/p0/repo"]
+        );
+        for dropped in [
+            "joined_out", "joined_dir_out", "colon_out", "at_out", "double_eq_out", "url_out",
+            "comma_out", "cluster_out", "tilde_out", "joined_dotdot", "eq_dotdot",
+        ] {
+            assert!(
+                !mapped.commands.contains_key(dropped),
+                "`{dropped}` keeps a live host path in the sandbox: {:?}",
+                mapped.commands.get(dropped).map(|c| &c.args)
+            );
+        }
+        assert_eq!(
+            mapped.commands["relative_ok"].args,
+            vec!["test", "src/main.rs", "--include=src/x", "-v", "-", "--", "HEAD..main", "a=b"]
         );
     }
 
