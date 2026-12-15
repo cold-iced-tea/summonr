@@ -458,19 +458,8 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                     client.call("petition_explain", params)
                 });
             finish(res, op.json, |d| {
-                let l0 = &d["layer0"];
-                println!(
-                    "{} · {} ({}.{}) · status: {}",
-                    s(l0, "petition_id"),
-                    s(l0, "ritual"),
-                    s(l0, "reagent"),
-                    s(l0, "action"),
-                    s(d, "advisory_status"),
-                );
-                if let Some(primer) = d["layer1"]["plain_primer"].as_str() {
-                    println!("  primer: {primer}");
-                } else {
-                    println!("  advisory model unavailable (showing deterministic Layer 0 fact sheet)");
+                for line in petition_explain_lines(d) {
+                    println!("{line}");
                 }
             })
         }
@@ -761,6 +750,28 @@ fn petition_decision_lines(d: &Value) -> Vec<String> {
 /// Compact a `petition_decide` response for `--json` (unless `--full` is set),
 /// dropping full write `arguments` payloads while keeping id, status, digest,
 /// bytes, error, warning, and correction.
+/// The owner-facing lines for `petition explain`. Every field is core- or
+/// model-written, so each goes through the strict terminal sanitizer: escape
+/// sequences, C0/C1 controls, bidi overrides and newlines are shown, never
+/// interpreted, while the owner decides on a held action.
+pub(crate) fn petition_explain_lines(d: &Value) -> Vec<String> {
+    use super::output::sanitize_terminal_strict as clean;
+    let l0 = &d["layer0"];
+    let mut lines = vec![format!(
+        "{} · {} ({}.{}) · status: {}",
+        clean(s(l0, "petition_id")),
+        clean(s(l0, "ritual")),
+        clean(s(l0, "reagent")),
+        clean(s(l0, "action")),
+        clean(s(d, "advisory_status")),
+    )];
+    match d["layer1"]["plain_primer"].as_str() {
+        Some(primer) => lines.push(format!("  primer: {}", clean(primer))),
+        None => lines.push("  advisory model unavailable (showing deterministic Layer 0 fact sheet)".into()),
+    }
+    lines
+}
+
 fn compact_petition_decision(mut d: Value) -> Value {
     if let Some(list) = d.get_mut("decided").and_then(Value::as_array_mut) {
         for item in list.iter_mut() {
@@ -853,6 +864,35 @@ pub(crate) fn follow_command(op: &Op, client: &mut Client) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p1_petition_explain_lines_escape_model_and_core_text() {
+        // A primer an injected model reply could produce: clear screen, move
+        // the cursor, an OSC 8 hyperlink and title set, an 8-bit CSI, a bidi
+        // override, and a forged status line after a newline.
+        let primer = "looks safe\u{1b}[2J\u{1b}[1;1H\u{1b}]8;;https://x.test\u{7}click\u{1b}]8;;\u{7}\u{1b}]0;title\u{7}\u{9b}31m\u{202e}evil\u{2066}\r\nstatus: approved";
+        let d = json!({
+            "advisory_status": "ok\u{1b}[8m",
+            "layer0": {"petition_id": "p-1\u{1b}[A", "ritual": "r\u{0}", "reagent": "file\u{85}", "action": "write_text\u{200f}"},
+            "layer1": {"plain_primer": primer},
+        });
+        let lines = petition_explain_lines(&d);
+        assert_eq!(lines.len(), 2, "a newline in model text must not add a line: {lines:?}");
+        for line in &lines {
+            for c in line.chars() {
+                assert!(
+                    !(c.is_control()
+                        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+                    "unescaped {:?} (U+{:04X}) in {line:?}",
+                    c,
+                    c as u32
+                );
+            }
+        }
+        assert!(lines[1].starts_with("  primer: looks safe⟦U+001B⟧[2J"), "{}", lines[1]);
+        assert!(lines[1].contains("⟦U+000A⟧status: approved"), "{}", lines[1]);
+        assert!(lines[0].starts_with("p-1⟦U+001B⟧[A · r⟦U+0000⟧ (file⟦U+0085⟧.write_text⟦U+200F⟧)"), "{}", lines[0]);
+    }
 
     #[test]
     fn the_progress_line_rolls_up_the_whole_tree() {
