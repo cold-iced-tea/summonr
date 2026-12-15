@@ -171,6 +171,10 @@ impl Gated {
         )
     }
 
+    fn is_cmd(operation: &str) -> bool {
+        operation.split_once('.').is_some_and(|(r, _)| r == "cmd")
+    }
+
     fn local(operation: &str) -> bool {
         match operation.split_once('.') {
             Some(("git", op)) => matches!(
@@ -196,7 +200,7 @@ impl Gated {
                     | "diff"
                     | "apply_patch"
             ),
-            Some(("file" | "trial" | "cmd", _)) => true,
+            Some(("file" | "trial", _)) => true,
             _ => false,
         }
     }
@@ -225,8 +229,9 @@ impl Io for Gated {
         match self.policy {
             Gate::Simulate => is_write(cfg, operation),
             Gate::Sandboxed => {
-                ((is_write(cfg, operation) || Self::is_remote_git(operation))
-                    && !Self::local(operation))
+                Self::is_cmd(operation)
+                    || ((is_write(cfg, operation) || Self::is_remote_git(operation))
+                        && !Self::local(operation))
                     || (self.offline() && is_exec(cfg, operation))
             }
             // Every operation but a pure `data` one is suppressed, so the
@@ -257,6 +262,11 @@ impl Io for Gated {
         args: &Value,
         auth: &reagent::Authority,
     ) -> Result<Value, reagent::Fail> {
+        if self.policy == Gate::Sandboxed && Self::is_cmd(operation) {
+            return Err(reagent::Fail::Denied(format!(
+                "sandboxed drill: `{operation}` is refused; a sandboxed drill cannot run `cmd` steps until OS-level confinement lands (see summonr-team briefs/sandbox-os-confinement.md)"
+            )));
+        }
         if !self.simulates(operation, auth.config) {
             return self.inner.call(root, operation, args, auth);
         }

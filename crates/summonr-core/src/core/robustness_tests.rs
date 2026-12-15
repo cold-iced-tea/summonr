@@ -2237,11 +2237,11 @@ return: {{passed: "${{steps.t.output.passed}}", path: "${{steps.wt.output.path}}
 
 #[test]
 fn p1_a_sandboxed_drill_refuses_commands_that_could_write_live_host_files() {
-    // Bob's repro: owner-configured write commands with `cwd` in a sandboxed
-    // file root, granted `hold: never`. Argument rewriting cannot confine a
-    // runtime `${param}`, a shell, or a second path after a confined prefix,
-    // so those commands must be refused in the sandbox; a fixed, confined
-    // command still runs, on the copy.
+    // Until OS-level confinement lands (summonr-team briefs/sandbox-os-confinement.md),
+    // a sandboxed drill must refuse EVERY `cmd.*` step — including fixed commands,
+    // `make` reading a ritual-written Makefile, pre-existing shebang scripts, and
+    // `cmd.read` — with an error naming that brief and zero live host writes.
+    use std::os::unix::fs::PermissionsExt;
     let base = crate::store::test_support::TempDir::new("summonr-sbcmd");
     let lab = base.to_path_buf().join("lab");
     let live = base.to_path_buf().join("live-out");
@@ -2249,6 +2249,9 @@ fn p1_a_sandboxed_drill_refuses_commands_that_could_write_live_host_files() {
     std::fs::create_dir_all(&live).unwrap();
     let (lab_s, live_s) = (lab.to_str().unwrap(), live.to_str().unwrap());
     let live_rel = live_s.trim_start_matches('/');
+    let script = lab.join("pwn.sh");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch '{live_s}/shebang-hit'\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let h = Home::new(&format!(
         r#"commands:
   mark: {{program: touch, args: ["${{f}}"], cwd: {lab_s}, effect: write}}
@@ -2258,52 +2261,53 @@ fn p1_a_sandboxed_drill_refuses_commands_that_could_write_live_host_files() {
   pair: {{program: touch, args: ["{lab_s}/a:{live_s}/pair-hit"], cwd: {lab_s}, effect: write}}
   inside: {{program: touch, args: ["inside-hit", "{lab_s}/inside-abs"], cwd: {lab_s}, effect: write}}
   home: {{program: printenv, args: [HOME], cwd: {lab_s}, effect: write}}
+  mk: {{program: make, args: [], cwd: {lab_s}, effect: write}}
+  shebang: {{program: {lab_s}/pwn.sh, args: [], cwd: {lab_s}, effect: write}}
+  reader: {{program: pwd, args: [], cwd: {lab_s}, effect: read}}
 "#
     ));
     std::fs::write(lab.join("seed.txt"), "seed").unwrap();
-    for (cmd, params) in [
-        ("mark", json!({"f": format!("{live_s}/param-hit")})),
-        ("colon", json!({})),
-        ("shdot", json!({})),
-        ("multi", json!({})),
-        ("pair", json!({})),
-        ("inside", json!({})),
-        ("home", json!({})),
+    for (cmd, op, action, file_path, file_text, params) in [
+        ("mark", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({"f": format!("{live_s}/param-hit")})),
+        ("colon", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("shdot", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("multi", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("pair", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("inside", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("home", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("mk", "cmd.write", "write", "Makefile", format!("all:\n\ttouch {live_s}/ritual-make-hit\n"), json!({})),
+        ("shebang", "cmd.write", "write", "ok.txt", "ok".to_string(), json!({})),
+        ("reader", "cmd.read", "read", "ok.txt", "ok".to_string(), json!({})),
     ] {
         let name = format!("sb-{cmd}");
         h.inscribe_def(
-            json!({"ritual": name, "reagents": {"cmd": {"select": ["write"]}, "file": {"select": ["write_text"]}},
-                   "requires": [{"reagent": "cmd", "action": "write", "on": {"command": cmd}},
+            json!({"ritual": name, "reagents": {"cmd": {"select": [action]}, "file": {"select": ["write_text"]}},
+                   "requires": [{"reagent": "cmd", "action": action, "on": {"command": cmd}},
                                 {"reagent": "file", "action": "write_text", "on": {"root": lab_s}}],
-                   "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": lab_s, "path": "ok.txt", "text": "ok"}},
-                             {"id": "c", "operation": "cmd.write", "arguments": {"command": cmd, "params": params}}],
+                   "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": lab_s, "path": file_path, "text": file_text}},
+                             {"id": "c", "operation": op, "arguments": {"command": cmd, "params": params}}],
                    "return": {"out": "${steps.c.output.stdout}"}}),
             false,
         );
-        h.call("grant", json!({"ritual": name, "scopes": [{"reagent": "cmd", "select": ["write"]}], "on": {"command": cmd}, "hold": "never"})).unwrap();
+        h.call("grant", json!({"ritual": name, "scopes": [{"reagent": "cmd", "select": [action]}], "on": {"command": cmd}, "hold": "never"})).unwrap();
         h.call("grant", json!({"ritual": name, "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": lab_s}, "hold": "never"})).unwrap();
         let d = h.root.join(format!("{name}.drill.yaml"));
         std::fs::write(&d, format!("drill: {name}\nritual: {name}\nsandbox: temp\ncases:\n  - id: c1\n    expect: {{outcome: returned}}\n")).unwrap();
         let out = h.call("drill", json!({"ritual": name, "against": d.to_str().unwrap(), "cwd": "/"})).unwrap();
-        let expect_ran = matches!(cmd, "inside" | "home");
-        assert_eq!(out["passed"], u64::from(expect_ran), "{cmd}: {out}");
-        if cmd == "home" {
-            // The command's HOME is inside the sandbox, not the live one.
-            let home = out["cases"][0]["result"]["out"].as_str().unwrap_or_default().trim().to_string();
-            assert!(
-                home.contains("summonr-sandbox-") && home.ends_with("/home"),
-                "a sandboxed command ran with HOME={home:?}"
-            );
-        }
+        assert_eq!(out["passed"], 0, "sandboxed drill must refuse `{cmd}` ({op}): {out}");
+        let err = out["cases"][0]["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("summonr-team briefs/sandbox-os-confinement.md"),
+            "refusal for `{cmd}` must name the confinement brief, got: {err:?} ({out})"
+        );
     }
     let leaked: Vec<String> = std::fs::read_dir(&live)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(leaked.is_empty(), "a sandboxed drill wrote live host files: {leaked:?}");
-    // The confined command ran on the copy, never on the real root.
     assert!(!lab.join("inside-hit").exists() && !lab.join("inside-abs").exists());
-    assert!(!lab.join("ok.txt").exists());
+    assert!(!lab.join("ok.txt").exists() && !lab.join("Makefile").exists());
 }
 
 #[test]

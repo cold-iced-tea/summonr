@@ -205,13 +205,6 @@ impl Sandbox {
         };
         let dir = sb.dir.clone();
         fs::create_dir(dir.join("remotes")).map_err(fs_error)?;
-        // A sandboxed command's HOME, TMPDIR and XDG directories.
-        for d in ["home", "tmp"] {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(dir.join(d))
-                .map_err(fs_error)?;
-        }
         sb.repos = repos.to_vec();
         sb.roots = roots.to_vec();
         let mut repo_paths = Vec::new();
@@ -353,138 +346,11 @@ impl Sandbox {
         Ok(sb)
     }
 
-    /// Rewrite one configured program or argument token into the sandbox, or
-    /// `None` (refuse the command) unless the token is exactly one confined
-    /// path or a literal with no path in it.
-    ///
-    /// A token is an optional option prefix (`--name=`, `NAME=`, or a short
-    /// option `-X` with its value joined) and one value. The value must be
-    /// made only of letters, digits and `._+-/`, with no `..` component: so
-    /// no second path after a separator (`:`, `,`, `=`, space), no shell
-    /// text, no `~`, no `$` or `${param}`, no quoting. An absolute value is
-    /// rewritten into the mapped roots or refused; a relative value is
-    /// confined by the command's sandboxed working directory. A short option
-    /// cluster such as `-vo/x` may hand `/x` to an option we cannot see, so
-    /// a relative value after `-X` may not contain `/`.
-    fn rewrite_confined_token(&self, token: &str) -> Option<String> {
-        use std::path::Component;
-        let plain = |v: &str| {
-            v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/".contains(&b))
-                && !Path::new(v).components().any(|c| matches!(c, Component::ParentDir))
-        };
-        let name_ok = |n: &str| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        };
-        let (prefix, value, short) = if token.starts_with('/') {
-            ("", token, false)
-        } else if let Some(rest) = token.strip_prefix("--") {
-            match rest.split_once('=') {
-                Some((name, _)) if name_ok(name) => {
-                    let (p, v) = token.split_at(2 + name.len() + 1);
-                    (p, v, false)
-                }
-                Some(_) => return None,
-                None => return (rest.is_empty() || name_ok(rest)).then(|| token.to_string()),
-            }
-        } else if token.len() > 2
-            && token.as_bytes()[0] == b'-'
-            && token.as_bytes()[1].is_ascii_alphanumeric()
-        {
-            let (p, v) = token.split_at(2);
-            (p, v, true)
-        } else if let Some((name, _)) = token.split_once('=') {
-            if !name_ok(name) {
-                return None;
-            }
-            let (p, v) = token.split_at(name.len() + 1);
-            (p, v, false)
-        } else {
-            ("", token, false)
-        };
-        if !plain(value) {
-            return None;
-        }
-        if value.starts_with('/') {
-            let rewritten = self.rewrite_str(value);
-            return (rewritten != value).then(|| format!("{prefix}{rewritten}"));
-        }
-        if short && value.contains('/') {
-            return None;
-        }
-        Some(token.to_string())
-    }
-
-    /// Programs that read their arguments as code: a sandboxed command may
-    /// not name one anywhere in its argv (`timeout 5 sh -c ...` too).
-    const SHELLS: &'static [&'static str] = &[
-        "sh", "bash", "dash", "zsh", "ksh", "mksh", "yash", "fish", "csh", "tcsh", "busybox",
-        "env",
-    ];
-
-    /// The sandboxed form of one configured command, or `None` to leave it
-    /// out. A rewrite of argument text cannot confine what a program does
-    /// with values chosen at run time, so a command is kept only when its
-    /// whole argv is fixed and confined: no parameters (in arguments or on
-    /// stdin), no shell, and every token passing `rewrite_confined_token`.
-    /// It runs with `HOME`, `TMPDIR` and the XDG directories inside the
-    /// sandbox, and any variable it passes through must be confined too.
-    fn confine_command(&self, cmd: &crate::util::CommandConfig) -> Option<crate::util::CommandConfig> {
-        let cwd = self.rewrite_str(&cmd.cwd);
-        if cwd == cmd.cwd || !cmd.params.is_empty() || cmd.stdin.is_some() {
-            return None;
-        }
-        let program = self.rewrite_confined_token(&cmd.program)?;
-        let args = cmd
-            .args
-            .iter()
-            .map(|a| self.rewrite_confined_token(a))
-            .collect::<Option<Vec<_>>>()?;
-        let is_shell = |t: &str| {
-            Path::new(t)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| Self::SHELLS.contains(&n))
-        };
-        if is_shell(&program) || args.iter().any(|a| is_shell(a)) {
-            return None;
-        }
-        let home = self.dir.join("home");
-        let tmp = self.dir.join("tmp");
-        let home_s = home.to_str()?.to_string();
-        let tmp_s = tmp.to_str()?.to_string();
-        let mut env_set = vec![
-            ("HOME".to_string(), home_s.clone()),
-            ("TMPDIR".to_string(), tmp_s.clone()),
-            ("XDG_RUNTIME_DIR".to_string(), tmp_s),
-            ("XDG_CONFIG_HOME".to_string(), format!("{home_s}/.config")),
-            ("XDG_CACHE_HOME".to_string(), format!("{home_s}/.cache")),
-            ("XDG_DATA_HOME".to_string(), format!("{home_s}/.local/share")),
-            ("XDG_STATE_HOME".to_string(), format!("{home_s}/.local/state")),
-        ];
-        // A variable passed through by name keeps its value from the core's
-        // environment; it must be a confined token too (rewritten into the
-        // sandbox), except `PATH`, which only locates programs.
-        let listed = cmd.env.iter().flatten().chain(cmd.env_optional.iter());
-        for name in listed {
-            if name == "PATH" || env_set.iter().any(|(k, _)| k == name) {
-                continue;
-            }
-            if let Ok(v) = std::env::var(name) {
-                let v = self.rewrite_confined_token(&v)?;
-                env_set.push((name.clone(), v));
-            }
-        }
-        let mut cmd = cmd.clone();
-        cmd.cwd = cwd;
-        cmd.program = program;
-        cmd.args = args;
-        cmd.env_set = env_set;
-        Some(cmd)
-    }
-
     /// The configuration the sandbox's core runs with: only the cloned
-    /// repositories (at their copies), only commands `confine_command`
-    /// keeps, everything else as configured.
+    /// repositories (at their copies), no configured commands (sandboxed
+    /// drills refuse every `cmd.*` step until OS-level confinement lands; see
+    /// `summonr-team briefs/sandbox-os-confinement.md`), everything else as
+    /// configured.
     pub fn config(&self, cfg: &Config) -> Config {
         let mut c = cfg.clone();
         c.repos = cfg
@@ -498,11 +364,7 @@ impl Sandbox {
                 (n.clone(), r)
             })
             .collect();
-        c.commands = cfg
-            .commands
-            .iter()
-            .filter_map(|(n, cmd)| Some((n.clone(), self.confine_command(cmd)?)))
-            .collect();
+        c.commands.clear();
         c
     }
 
@@ -855,131 +717,24 @@ mod tests {
     }
 
     #[test]
-    fn p1_sandbox_config_rewrites_or_drops_joined_option_host_paths() {
+    fn p1_sandbox_config_drops_every_command_until_os_confinement() {
         let mut sb = test_dir();
         sb.add_map("/lab".into(), "/tmp/sb/p0".into());
-        let cmd = |args: &[&str]| json!({"program": "tool", "args": args, "cwd": "/lab"});
         let cfg: Config = serde_json::from_value(json!({
             "commands": {
-                // Bandit Bob's repro: joined short options.
-                "joined_in": cmd(&["-o/lab/data.txt", "-C/lab/repo"]),
-                "joined_out": cmd(&["-o/outside/host.txt"]),
-                "joined_dir_out": cmd(&["-C/outside/repo"]),
-                // Other prefixes that hide an absolute path.
-                "colon_out": cmd(&["--out:/outside/x"]),
-                "at_out": cmd(&["@/outside/args"]),
-                "double_eq_out": cmd(&["--define=a=/outside/x"]),
-                "url_out": cmd(&["file:///outside/x"]),
-                "comma_out": cmd(&["-Wl,-rpath,/outside/lib"]),
-                "cluster_out": cmd(&["-vo/outside/x"]),
-                "tilde_out": cmd(&["--git-dir=~/other"]),
-                "joined_dotdot": cmd(&["-o../outside"]),
-                "eq_dotdot": cmd(&["--out=sub/../../outside"]),
-                // Plain relative and option forms stay as they are.
-                "relative_ok": cmd(&["test", "src/main.rs", "--include=src/x", "-v", "-", "--", "HEAD..main", "a=b"]),
+                "mk": {"program": "make", "args": [], "cwd": "/lab"},
+                "shebang": {"program": "/lab/pwn.sh", "args": [], "cwd": "/lab"},
+                "fixed": {"program": "touch", "args": ["inside"], "cwd": "/lab"},
+                "empty": {"program": "", "args": [], "cwd": "/lab"},
             }
         }))
         .unwrap();
         let mapped = sb.config(&cfg);
-        assert_eq!(
-            mapped.commands["joined_in"].args,
-            vec!["-o/tmp/sb/p0/data.txt", "-C/tmp/sb/p0/repo"]
+        assert!(
+            mapped.commands.is_empty(),
+            "sandbox config must drop every command until OS confinement lands: {:?}",
+            mapped.commands.keys().collect::<Vec<_>>()
         );
-        for dropped in [
-            "joined_out", "joined_dir_out", "colon_out", "at_out", "double_eq_out", "url_out",
-            "comma_out", "cluster_out", "tilde_out", "joined_dotdot", "eq_dotdot",
-        ] {
-            assert!(
-                !mapped.commands.contains_key(dropped),
-                "`{dropped}` keeps a live host path in the sandbox: {:?}",
-                mapped.commands.get(dropped).map(|c| &c.args)
-            );
-        }
-        assert_eq!(
-            mapped.commands["relative_ok"].args,
-            vec!["test", "src/main.rs", "--include=src/x", "-v", "-", "--", "HEAD..main", "a=b"]
-        );
-    }
-
-
-    #[test]
-    fn p1_sandbox_refuses_second_paths_shells_params_and_live_env() {
-        let mut sb = test_dir();
-        sb.add_map("/lab".into(), "/tmp/sb/p0".into());
-        let cmd = |args: &[&str]| json!({"program": "tool", "args": args, "cwd": "/lab"});
-        let cfg: Config = serde_json::from_value(json!({
-            "commands": {
-                // A confined prefix carrying a second, live path.
-                "colon_pair": cmd(&["/lab/a:/etc/passwd"]),
-                "paths_eq": cmd(&["--paths=/lab/a:/outside/b"]),
-                "files_comma": cmd(&["--files=/lab/a,/outside/b"]),
-                "include_pair": cmd(&["-I/lab/inc:/etc"]),
-                "key_eq_eq": cmd(&["key=/lab/a=/outside"]),
-                "space": cmd(&["--x=/lab/a /outside"]),
-                "path_env": cmd(&["PATH=/lab/bin:/usr/bin"]),
-                // Shell text.
-                "cd_up": cmd(&["cd .. && cd .. && touch pwned"]),
-                "redirect": cmd(&["echo", "hi>../x"]),
-                "tilde": cmd(&["cd", "~"]),
-                "home_var": cmd(&["$HOME"]),
-                "home_var_path": cmd(&["$HOME/x"]),
-                "git_dir_var": cmd(&["--git-dir=$HOME/.git"]),
-                // Runtime parameters.
-                "param": cmd(&["${f}"]),
-                "param_joined": cmd(&["--out=${f}"]),
-                // A shell, named as the program or later in argv.
-                "sh_prog": {"program": "sh", "args": ["-c", "true"], "cwd": "/lab"},
-                "bash_abs": {"program": "/usr/bin/bash", "args": [], "cwd": "/lab"},
-                "via_timeout": cmd(&["5", "sh"]),
-                "via_env": {"program": "env", "args": ["touch", "x"], "cwd": "/lab"},
-                // Fixed and confined: kept.
-                "ok": cmd(&["-o/lab/out.txt", "--name=v", "rel/file", "a=b"]),
-            }
-        }))
-        .unwrap();
-        let mut with_params = cfg.clone();
-        let mut p = cfg.commands["ok"].clone();
-        p.params.insert("f".into(), Default::default());
-        with_params.commands.insert("declared_param".into(), p.clone());
-        p.params.clear();
-        p.stdin = Some("body".into());
-        with_params.commands.insert("stdin_param".into(), p);
-        let mapped = sb.config(&with_params);
-        for dropped in [
-            "colon_pair", "paths_eq", "files_comma", "include_pair", "key_eq_eq", "space",
-            "path_env", "cd_up", "redirect", "tilde", "home_var", "home_var_path", "git_dir_var",
-            "param", "param_joined", "sh_prog", "bash_abs", "via_timeout", "via_env",
-            "declared_param", "stdin_param",
-        ] {
-            assert!(
-                !mapped.commands.contains_key(dropped),
-                "`{dropped}` was kept in the sandbox: {:?}",
-                mapped.commands.get(dropped).map(|c| &c.args)
-            );
-        }
-        let ok = &mapped.commands["ok"];
-        assert_eq!(ok.args, vec!["-o/tmp/sb/p0/out.txt", "--name=v", "rel/file", "a=b"]);
-        let env: std::collections::BTreeMap<_, _> = ok.env_set.iter().cloned().collect();
-        let home = sb.dir.join("home");
-        assert_eq!(env.get("HOME").map(String::as_str), home.to_str());
-        assert!(env["TMPDIR"].starts_with(sb.dir.to_str().unwrap()));
-        assert!(env["XDG_CONFIG_HOME"].starts_with(home.to_str().unwrap()));
-
-        // A variable passed through by name must be confined too.
-        std::env::set_var("SUMMONR_SB_TEST_LIVE", "/outside/cache");
-        std::env::set_var("SUMMONR_SB_TEST_LAB", "/lab/cache");
-        let mut env_cfg = Config::default();
-        let mut live = cfg.commands["ok"].clone();
-        live.env = Some(vec!["PATH".into(), "SUMMONR_SB_TEST_LIVE".into()]);
-        env_cfg.commands.insert("live_env".into(), live);
-        let mut lab = cfg.commands["ok"].clone();
-        lab.env_optional = vec!["SUMMONR_SB_TEST_LAB".into()];
-        env_cfg.commands.insert("lab_env".into(), lab);
-        let mapped = sb.config(&env_cfg);
-        assert!(!mapped.commands.contains_key("live_env"));
-        assert!(mapped.commands["lab_env"]
-            .env_set
-            .contains(&("SUMMONR_SB_TEST_LAB".into(), "/tmp/sb/p0/cache".into())));
     }
 
     #[test]
@@ -988,8 +743,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::net::UnixListener;
 
-        // 1. Sandbox::config rewrites cmd.program and cmd.args inside mapped roots
-        //    and drops commands with unconfined host paths or parent-dir traversal.
+        // 1. Sandbox::config drops every command until OS-level confinement lands.
         let mut sb = test_dir();
         sb.add_map("/lab".into(), "/tmp/sb/p0".into());
         let cfg: Config = serde_json::from_value(json!({
@@ -1029,26 +783,7 @@ mod tests {
         .unwrap();
 
         let mapped = sb.config(&cfg);
-        assert!(mapped.commands.contains_key("safe_abs"));
-        assert!(mapped.commands.contains_key("safe_bare"));
-        assert!(!mapped.commands.contains_key("escape_program"));
-        assert!(!mapped.commands.contains_key("escape_arg"));
-        assert!(!mapped.commands.contains_key("escape_eq_arg"));
-        assert!(!mapped.commands.contains_key("escape_dotdot"));
-
-        let safe_abs = &mapped.commands["safe_abs"];
-        assert_eq!(safe_abs.cwd, "/tmp/sb/p0");
-        assert_eq!(safe_abs.program, "/tmp/sb/p0/bin/tool");
-        assert_eq!(
-            safe_abs.args,
-            vec!["/tmp/sb/p0/data.txt", "--repo=/tmp/sb/p0/repo", "--verbose"]
-        );
-        let safe_bare = &mapped.commands["safe_bare"];
-        assert_eq!(safe_bare.program, "cargo");
-        assert_eq!(
-            safe_bare.args,
-            vec!["test", "--manifest-path=/tmp/sb/p0/Cargo.toml"]
-        );
+        assert!(mapped.commands.is_empty());
 
         // 2. check_copied_tree / Sandbox::build refuses FIFOs and Unix sockets.
         let fixture = test_dir();
