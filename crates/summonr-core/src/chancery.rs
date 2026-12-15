@@ -463,8 +463,27 @@ impl Writ {
     }
 }
 
+/// Returns `true` if `s` contains any Unicode control character (`\0`, `\n`,
+/// `\t`, C0/DEL/C1). Aspect digests containing control characters are refused
+/// at record and query time rather than silently stripped (Finding M1).
+pub fn has_control_char(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+/// Returns `true` if S7 redaction modifies `s` or if `s` already contains the
+/// S7 placeholder (`[REDACTED:S7]`). Tainted digests fail closed in precedent
+/// aspect matching so distinct secrets can never collide (Finding H1).
+pub fn is_aspect_digest_s7_tainted(s: &str) -> bool {
+    s.contains("[REDACTED:S7]") || redact_s7_text(s) != s
+}
+
 pub fn save_writ(state_dir: &Path, writ: &Writ) -> Result<PathBuf, RpcErr> {
     validate_record_id(&writ.writ_id, "writ")?;
+    if has_control_char(&writ.aspect_digest) {
+        return Err(RpcErr::invalid(
+            "aspect_digest must not contain control characters",
+        ));
+    }
     let clean = writ.clone().sanitized_for_storage();
     write_atomic_json(state_dir, "writs", &clean.writ_id, &clean)
 }
@@ -487,11 +506,8 @@ pub enum AspectKey {
 }
 
 /// Decode an `@aspect` digest string into an [`AspectKey`] for value-based
-/// comparison, capping input length before invoking the decoder.
-///
-/// Callers comparing untrusted or persisted `aspect_digest` values must apply
-/// [`redact_s7_text`] to both sides first so redacted stored writs and
-/// unredacted queries cannot drift apart.
+/// comparison, capping the raw UTF-8 byte length before trimming or invoking
+/// the decoder (Threat T3 / Finding H2 parity with scry).
 pub fn aspect_key(s: &str) -> AspectKey {
     let trimmed = s.trim();
     if s.len() <= MAX_ASPECT_DECODE_BYTES {
@@ -505,38 +521,51 @@ pub fn aspect_key(s: &str) -> AspectKey {
 /// Deterministic `<10 ms` precedent lookup matching `aspect_digest` and/or
 /// `threshold` against `state/writs/`. Always S7-redacts every returned `Writ`
 /// on read before surfacing into `petition-brief/1` `layer0.writs`.
+///
+/// Fails closed on S7-tainted or `[REDACTED:S7]` digests (Finding H1) and
+/// rejects control characters in the query with `invalid_input` (Finding M1).
 pub fn match_writs(
     state_dir: &Path,
     aspect_digest: Option<&str>,
     threshold: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Writ>, RpcErr> {
-    let all = list_writs(state_dir)?;
-    let aspect_q = aspect_digest.map(redact_s7_text).and_then(|redacted| {
-        if redacted.trim().is_empty() {
+    if let Some(raw_q) = aspect_digest {
+        if has_control_char(raw_q) {
+            return Err(RpcErr::invalid(
+                "aspect_digest must not contain control characters",
+            ));
+        }
+    }
+    let raw_all: Vec<Writ> = list_json_files(state_dir, "writs", None, MAX_WRITS_LIST)?;
+    let aspect_q = aspect_digest.and_then(|raw_q| {
+        if raw_q.trim().is_empty() || is_aspect_digest_s7_tainted(raw_q) {
             None
         } else {
-            Some(aspect_key(&redacted))
+            Some(aspect_key(raw_q))
         }
     });
     let thresh_q = threshold.map(str::trim).filter(|s| !s.is_empty());
 
     let mut scored: Vec<(u8, i64, Writ)> = Vec::new();
-    for w in all {
+    for w in raw_all {
         let mut score = 0u8;
         if let Some(ref aq) = aspect_q {
-            let writ_key = aspect_key(&redact_s7_text(&w.aspect_digest));
-            if &writ_key == aq {
+            if !has_control_char(&w.aspect_digest)
+                && !is_aspect_digest_s7_tainted(&w.aspect_digest)
+                && &aspect_key(&w.aspect_digest) == aq
+            {
                 score += 2;
             }
         }
+        let clean = w.sanitized_for_read();
         if let Some(tq) = thresh_q {
-            if !w.threshold.is_empty() && w.threshold == tq {
+            if !clean.threshold.is_empty() && clean.threshold == tq {
                 score += 1;
             }
         }
         if score > 0 {
-            scored.push((score, w.decided_at, w.sanitized_for_read()));
+            scored.push((score, clean.decided_at, clean));
         }
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -1516,59 +1545,219 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Redaction order: `redact_s7_text` is applied to both sides before
-    /// `aspect_key`, so a redacted stored writ matches an unredacted query
-    /// (both for raw digests and for cross-version `@aspect` digests).
+    /// H1: Fail closed when S7 redaction changes a digest (stored or queried)
+    /// or when a digest contains `[REDACTED:S7]`. Stored text remains S7-redacted,
+    /// and tainted digests never match any precedent.
     #[test]
-    fn redaction_order_applied_to_both_sides_in_match_writs() {
-        let dir = temp_state_dir("redact");
-        let unredacted_raw = "aspect-sk-live-secret1234567890";
-        let writ_raw = build_writ(
-            "writ-secret-raw".into(),
-            WritRuling::Deny,
-            unredacted_raw.into(),
-            "r:secret".into(),
-            "raw secret".into(),
-            "pet-sec-1".into(),
-        );
-        assert!(writ_raw.aspect_digest.contains("[REDACTED:S7]"));
-        assert!(!writ_raw.aspect_digest.contains("sk-live-secret1234567890"));
-        save_writ(&dir, &writ_raw).expect("save writ-secret-raw");
+    fn h1_s7_tainted_and_placeholder_digests_fail_closed() {
+        let dir = temp_state_dir("h1");
+        let stored_v03 =
+            r#"@aspect sig=["fn sk-live-secret9876543210"] taint=[guard] motif=[cafebabe]"#;
+        let query_same_v1 = r#"@aspect ["fn sk-live-secret9876543210"] [guard] [cafebabe]"#;
+        let query_diff_v1 = r#"@aspect ["fn sk-live-secret9876543211"] [guard] [cafebabe]"#;
+        let query_placeholder_v1 = r#"@aspect ["fn [REDACTED:S7]"] [guard] [cafebabe]"#;
 
-        // Unredacted query must match the S7-redacted stored writ.
-        let raw_hits = match_writs(&dir, Some(unredacted_raw), None, 10).expect("match raw secret");
-        assert_eq!(raw_hits.len(), 1);
-        assert_eq!(raw_hits[0].writ_id, "writ-secret-raw");
-
-        // Cross-version @aspect containing an S7 secret inside a quoted sigil:
-        // stored in v0.3 (redacted on write), queried in Marain-1 (unredacted).
-        // Because the sigil is quoted on the wire, `[REDACTED:S7]` stays valid
-        // after redaction on both sides and decodes to the same AspectDigest.
-        let secret_surface = sample_digest(
-            &["fn sk-live-secret9876543210"],
-            &["guard"],
-            &["cafebabe"],
-            false,
-        );
-        let secret_v03 = encode_aspect_compact(&secret_surface).expect("encode secret v0.3");
-        let secret_v1 = encode_aspect_compact_v1(&secret_surface).expect("encode secret v1");
         let writ_aspect = build_writ(
-            "writ-secret-aspect".into(),
+            "writ-h1-aspect".into(),
             WritRuling::Permit,
-            secret_v03,
-            "r:secret-aspect".into(),
+            stored_v03.into(),
+            "r:h1-aspect".into(),
             "aspect secret".into(),
-            "pet-sec-2".into(),
+            "pet-h1-1".into(),
         );
         assert!(writ_aspect.aspect_digest.contains("[REDACTED:S7]"));
         assert!(!writ_aspect.aspect_digest.contains("sk-live-secret9876543210"));
-        save_writ(&dir, &writ_aspect).expect("save writ-secret-aspect");
+        save_writ(&dir, &writ_aspect).expect("save writ-h1-aspect");
 
-        let aspect_hits =
-            match_writs(&dir, Some(&secret_v1), None, 10).expect("match unredacted v1 secret");
-        assert_eq!(aspect_hits.len(), 1);
-        assert_eq!(aspect_hits[0].writ_id, "writ-secret-aspect");
+        for q in [stored_v03, query_same_v1, query_diff_v1, query_placeholder_v1] {
+            let hits = match_writs(&dir, Some(q), None, 10).expect("match_writs");
+            assert!(
+                hits.is_empty(),
+                "H1 fail-closed: S7-tainted or placeholder query `{q}` must return 0 hits, got {hits:?}"
+            );
+        }
+
+        // Raw secret digest also fails closed while staying S7-redacted on disk.
+        let unredacted_raw = "aspect-sk-live-secret1234567890";
+        let writ_raw = build_writ(
+            "writ-h1-raw".into(),
+            WritRuling::Deny,
+            unredacted_raw.into(),
+            "r:h1-raw".into(),
+            "raw secret".into(),
+            "pet-h1-2".into(),
+        );
+        assert!(writ_raw.aspect_digest.contains("[REDACTED:S7]"));
+        assert!(!writ_raw.aspect_digest.contains("sk-live-secret1234567890"));
+        save_writ(&dir, &writ_raw).expect("save writ-h1-raw");
+
+        assert!(
+            match_writs(&dir, Some(unredacted_raw), None, 10)
+                .expect("match raw secret")
+                .is_empty()
+        );
+        assert!(
+            match_writs(&dir, Some("aspect-[REDACTED:S7]"), None, 10)
+                .expect("match raw placeholder")
+                .is_empty()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H2: Cap parity with scry — test raw UTF-8 byte length before any trimming
+    /// using the four cross-repo mismatch vectors.
+    #[test]
+    fn h2_pre_trim_cap_parity_with_scry_mismatch_vectors() {
+        let a = "@aspect sig=[a] taint=[] motif=[]";
+        let b = "@aspect [a] [] []";
+        let c = "@aspect sig=[fn:a] taint=[guard] motif=[01234567]";
+
+        let v1_118_spaces_a = format!("{}{a}", " ".repeat(118));
+        let v2_spaces_c_151 = format!("{}{c}", " ".repeat(151 - c.len()));
+        let v3_b_134_spaces = format!("{b}{}", " ".repeat(134));
+        let v4_45_emspace_b = format!("{}{b}", "\u{2003}".repeat(45));
+
+        assert_eq!(v1_118_spaces_a.len(), 151);
+        assert_eq!(v2_spaces_c_151.len(), 151);
+        assert_eq!(v3_b_134_spaces.len(), 151);
+        assert_eq!(v4_45_emspace_b.len(), 152);
+
+        assert_eq!(aspect_key(&v1_118_spaces_a), AspectKey::Raw(a.to_string()));
+        assert_eq!(aspect_key(&v2_spaces_c_151), AspectKey::Raw(c.to_string()));
+        assert_eq!(aspect_key(&v3_b_134_spaces), AspectKey::Raw(b.to_string()));
+        assert_eq!(aspect_key(&v4_45_emspace_b), AspectKey::Raw(b.to_string()));
+
+        // Exact 150-byte padded inputs still decode.
+        let a_150 = format!("{}{a}", " ".repeat(150 - a.len()));
+        let b_150 = format!("{b}{}", " ".repeat(150 - b.len()));
+        assert_eq!(a_150.len(), 150);
+        assert_eq!(b_150.len(), 150);
+        assert_eq!(aspect_key(&a_150), aspect_key(a));
+        assert_eq!(aspect_key(&b_150), aspect_key(a));
+        assert!(matches!(aspect_key(&a_150), AspectKey::Decoded(_)));
+
+        let dir = temp_state_dir("h2");
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-h2-a".into(),
+                WritRuling::Permit,
+                a.into(),
+                "r:h2-a".into(),
+                "a".into(),
+                "pet-h2-a".into(),
+            ),
+        )
+        .expect("save a");
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-h2-c".into(),
+                WritRuling::Permit,
+                c.into(),
+                "r:h2-c".into(),
+                "c".into(),
+                "pet-h2-c".into(),
+            ),
+        )
+        .expect("save c");
+
+        // Unpadded B and 150-byte padded B match A.
+        assert_eq!(match_writs(&dir, Some(b), None, 10).unwrap().len(), 1);
+        assert_eq!(match_writs(&dir, Some(&b_150), None, 10).unwrap().len(), 1);
+
+        // All four over-cap mismatch vectors stay raw and return 0 hits.
+        for vec_q in [
+            &v1_118_spaces_a,
+            &v2_spaces_c_151,
+            &v3_b_134_spaces,
+            &v4_45_emspace_b,
+        ] {
+            let hits = match_writs(&dir, Some(vec_q), None, 10).expect("match_writs");
+            assert!(
+                hits.is_empty(),
+                "H2 over-cap padded query (len={}) must not match decoded writ",
+                vec_q.len()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M1: Aspect digests containing any control character are refused with
+    /// `invalid_input` at record time and query time, never silently stripped.
+    #[test]
+    fn m1_control_characters_refused_at_record_and_query_time() {
+        let dir = temp_state_dir("m1");
+        let a = "@aspect sig=[a] taint=[] motif=[]";
+        let b = "@aspect [a] [] []";
+        let b_with_nul = "@aspect [a] [] []\0";
+        let b_with_lf = "@aspect [a] [] []\n";
+        let b_with_tab = "\t@aspect [a] [] []";
+        let b_with_c1 = "@aspect [a] [] []\u{0085}";
+
+        // Record time: save_writ refuses any control character with invalid_input.
+        for bad in [b_with_nul, b_with_lf, b_with_tab, b_with_c1] {
+            let w = Writ {
+                writ_id: "writ-m1-bad".into(),
+                ruling: WritRuling::Permit,
+                aspect_digest: bad.into(),
+                threshold: "r:m1".into(),
+                rationale_summary: "bad".into(),
+                petition_id: "pet-m1".into(),
+                decided_at: now_ms(),
+            };
+            let err = save_writ(&dir, &w).expect_err("save_writ must refuse control chars");
+            assert_eq!(err.code, "invalid_input");
+        }
+
+        // Store valid A, then query with control-bearing B (no threshold).
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-m1-a".into(),
+                WritRuling::Permit,
+                a.into(),
+                "r:m1".into(),
+                "ok".into(),
+                "pet-m1-a".into(),
+            ),
+        )
+        .expect("save valid A");
+
+        for bad in [b_with_nul, b_with_lf, b_with_tab, b_with_c1] {
+            let err =
+                match_writs(&dir, Some(bad), None, 10).expect_err("match_writs must refuse control chars");
+            assert_eq!(err.code, "invalid_input");
+        }
+
+        // Even if a JSON file on disk has a raw control char in aspect_digest,
+        // match_writs must not silently strip it into a decoded match.
+        let disk_dir = temp_state_dir("m1-disk");
+        let raw_writ = Writ {
+            writ_id: "writ-m1-disk".into(),
+            ruling: WritRuling::Permit,
+            aspect_digest: b_with_nul.into(),
+            threshold: "r:m1".into(),
+            rationale_summary: "disk".into(),
+            petition_id: "pet-m1-disk".into(),
+            decided_at: now_ms(),
+        };
+        write_atomic_json(&disk_dir, "writs", &raw_writ.writ_id, &raw_writ)
+            .expect("write raw json");
+        assert!(
+            match_writs(&disk_dir, Some(b), None, 10)
+                .expect("query clean B")
+                .is_empty()
+        );
+        assert!(
+            match_writs(&disk_dir, Some(a), None, 10)
+                .expect("query clean A")
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&disk_dir);
     }
 }

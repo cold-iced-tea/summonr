@@ -13,7 +13,8 @@
 use super::*;
 use crate::chancery::{
     build_writ, collect_tally_ids_from_value, encode_receipt_binding, enforce_forbid_hearsay,
-    list_writs, match_writs, petition_aspect_digest, receipt_key, run_inquest_tribunal, save_writ,
+    has_control_char, list_writs, match_writs, petition_aspect_digest, receipt_key,
+    run_inquest_tribunal, save_writ,
     InquestCheckSpec, InquestRunner, PetitionBriefInquest, PetitionBriefLayer0, RealInquestRunner,
     TallyKind, TribunalClaim, Writ, WritRuling, DEFAULT_INQUEST_BUDGET, DEFAULT_INQUEST_TIMEOUT_MS,
     MAX_ASPECT_DECODE_BYTES, MAX_INQUEST_BUDGET, MAX_INQUEST_TIMEOUT_MS, MAX_WRITS_RETURNED,
@@ -38,6 +39,9 @@ impl requests::Validate for WritRecordReq {
     fn validate(&self) -> Result<(), String> {
         if let Some(id) = &self.writ_id {
             validate_record_id(id, "writ").map_err(|e| e.message)?;
+        }
+        if has_control_char(&self.aspect_digest) {
+            return Err("aspect_digest must not contain control characters".into());
         }
         if self.aspect_digest.trim().is_empty()
             || self.aspect_digest.len() > MAX_ASPECT_DECODE_BYTES
@@ -66,6 +70,9 @@ struct WritMatchReq {
 
 impl requests::Validate for WritMatchReq {
     fn validate(&self) -> Result<(), String> {
+        if self.aspect_digest.as_deref().is_some_and(has_control_char) {
+            return Err("aspect_digest must not contain control characters".into());
+        }
         if self.aspect_digest.as_deref().unwrap_or("").trim().is_empty()
             && self.threshold.as_deref().unwrap_or("").trim().is_empty()
         {
@@ -508,5 +515,44 @@ impl Core {
             format!("{} {}", pet.ritual, pet.operation)
         };
         redact_s7_text(&raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::requests::Validate;
+
+    #[test]
+    fn m1_rpc_validators_refuse_control_characters_in_aspect_digest() {
+        for bad in [
+            "@aspect [a] [] []\0",
+            "@aspect [a] [] []\n",
+            "\t@aspect [a] [] []",
+            "@aspect [a] [] []\u{0085}",
+        ] {
+            let rec = WritRecordReq {
+                writ_id: None,
+                ruling: WritRuling::Permit,
+                aspect_digest: bad.to_string(),
+                threshold: "r:op".to_string(),
+                rationale_summary: "ok".to_string(),
+                petition_id: "pet-1".to_string(),
+            };
+            assert!(
+                rec.validate().is_err(),
+                "WritRecordReq must refuse control chars in `{bad:?}`"
+            );
+
+            let m = WritMatchReq {
+                aspect_digest: Some(bad.to_string()),
+                threshold: None,
+                limit: None,
+            };
+            assert!(
+                m.validate().is_err(),
+                "WritMatchReq must refuse control chars in `{bad:?}`"
+            );
+        }
     }
 }
