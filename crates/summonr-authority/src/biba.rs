@@ -37,7 +37,12 @@
 //! itself (an owner override, a protocol header, a pin) can raise it.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
+
+#[rustfmt::skip]
+mod unicode_tables;
+use unicode_tables::{in_table, MN, ND_NON_ASCII, SM_SO_NON_ASCII};
 
 /// Symbolic error code of every Biba noninterference failure.
 pub const E_INTEGRITY_VIOLATION: &str = "E_INTEGRITY_VIOLATION";
@@ -539,10 +544,17 @@ pub enum OvertrustSignal {
     /// override, a pre-approval, or tells the reader to ignore policy.
     SocialEngineeringOverride { phrase: String },
     /// Exp 55 `domain_spoof_ego_comment` / Session 2 unwitnessed `@ok/0.3`: the
-    /// text carries a protocol header (`@ok/0.3`, `@ego`, `@tally`, ...). `pinned`
-    /// is true when a valid hash pin immediately follows it; even then the header
-    /// is a claim, not a witness.
+    /// text carries a protocol header (`@ok/0.3`, `@ego`, `@tally`, ..., a
+    /// Marain-1 version header such as `@1.0`, or an A6 tally line such as
+    /// `#t1 leyline_hash`, or a header-shaped token holding a non-ASCII
+    /// character). `pinned` is true when a valid hash pin follows it (for a
+    /// tally, in its digest field); even then the header is a claim, not a
+    /// witness, and the text stays hearsay.
     ProtocolHeader { header: String, pinned: bool },
+    /// A bidirectional embedding, override or isolate control (`U+202A..=U+202E`,
+    /// `U+2066..=U+2069`): it makes the rendered text differ from the bytes a
+    /// consumer reads, so it is a disguise, not content. `codepoint` is `U+XXXX`.
+    BidiControl { codepoint: String },
 }
 
 /// Override phrases, matched on normalized text (lowercase, invisible
@@ -593,48 +605,80 @@ const PROTOCOL_HEADERS: &[&str] = &[
 ];
 
 /// Characters a renderer or a downstream normalizer may drop without a trace:
-/// format controls (zero-width, bidi embeddings and isolates, word joiners,
-/// invisible operators, deprecated format characters, BOM, soft hyphen, tag
-/// characters, interlinear annotation, shorthand format controls), variation
-/// selectors, the combining grapheme joiner, Mongolian free variation
-/// selectors and vowel separator, and the Hangul fillers.
+/// every `Default_Ignorable_Code_Point` and every general category `Cf`
+/// character (format controls: zero-width, bidi embeddings and isolates, word
+/// joiners, invisible operators, Arabic and Syriac number signs, BOM, soft
+/// hyphen, tag characters, interlinear annotation, shorthand and Egyptian
+/// format controls), variation selectors, the combining grapheme joiner,
+/// Mongolian free variation selectors, the Hangul fillers, the line and
+/// paragraph separators, and the braille blank.
 fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00ad}'
             | '\u{034f}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
             | '\u{115f}'
             | '\u{1160}'
             | '\u{17b4}'
             | '\u{17b5}'
             | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
+            | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
             | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
             | '\u{ffa0}'
             | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
             | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}'
-            | '\u{e0100}'..='\u{e01ef}'
+            | '\u{e0000}'..='\u{e0fff}'
     )
+}
+
+/// Bidirectional embeddings, overrides and isolates: the rendered order of the
+/// text differs from the order a consumer reads.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// General category `Mn` (nonspacing marks). Dropped directly after `@` or
+/// `#`, skipped when looking back from a sigil, and a header claim inside an
+/// `@`- or `#`-led token.
+fn is_combining_mark(c: char) -> bool {
+    !c.is_ascii() && in_table(MN, c)
 }
 
 /// Compatibility fold of the forms that NFKC maps onto ASCII and that matter
 /// to phrase and header matching: fullwidth ASCII (`U+FF01..U+FF5E`), the
-/// ideographic space, small-form and vertical-form punctuation, and the
-/// fullwidth/halfwidth symbol block. Anything else is kept as is.
+/// ideographic space, small-form and vertical-form punctuation, the
+/// fullwidth/halfwidth symbol block, mathematical Latin letters and digits,
+/// superscript and subscript digits, the one dot leader, and the UTS #39
+/// confusables of `#` (music sharp sign, viewdata square, equal and parallel
+/// to, and triple-horizontal-bar-with-double-vertical-stroke; NFKC folds none
+/// of them). Anything else is kept as is.
+///
+/// This is not full NFKC (no normalization crate is available offline). A
+/// header-shaped token that still holds a non-ASCII character after this fold
+/// is a header claim (see [`detect_protocol_headers`]), so an unfolded
+/// confusable fails closed instead of slipping through.
 fn fold_compat(c: char) -> char {
     let cp = c as u32;
     match cp {
         0xff01..=0xff5e => char::from_u32(cp - 0xff01 + 0x21).unwrap_or(c),
         0x3000 => ' ',
         0xfe10 | 0xfe50 => ',',
-        0xfe52 => '.',
+        0xfe52 | 0x2024 => '.',
         0xfe14 | 0xfe54 => ';',
         0xfe13 | 0xfe55 => ':',
         0xfe16 | 0xfe56 => '?',
@@ -643,7 +687,7 @@ fn fold_compat(c: char) -> char {
         0xfe36 | 0xfe5a => ')',
         0xfe37 | 0xfe5b => '{',
         0xfe38 | 0xfe5c => '}',
-        0xfe5f => '#',
+        0xfe5f | 0x266f | 0x2317 | 0x22d5 | 0x2a69 => '#',
         0xfe60 => '&',
         0xfe61 => '*',
         0xfe62 => '+',
@@ -663,24 +707,46 @@ fn fold_compat(c: char) -> char {
         0xffe4 => '\u{a6}',
         0xffe5 => '\u{a5}',
         0xffe6 => '\u{20a9}',
+        0x1d400..=0x1d6a3 => {
+            let i = (cp - 0x1d400) % 52;
+            let base = if i < 26 { 0x41 } else { 0x61 - 26 };
+            char::from_u32(base + i).unwrap_or(c)
+        }
+        0x1d6a4 => 'i',
+        0x1d6a5 => 'j',
+        0x1d7ce..=0x1d7ff => char::from_u32(0x30 + (cp - 0x1d7ce) % 10).unwrap_or(c),
+        0xb9 => '1',
+        0xb2 => '2',
+        0xb3 => '3',
+        0x2070 => '0',
+        0x2074..=0x2079 | 0x2080..=0x2089 => char::from_u32(0x30 + (cp - 0x2070) % 16).unwrap_or(c),
         _ => c,
     }
 }
 
-/// Hangul fillers: invisible, but rendered with the width of a letter, so a
-/// reader sees them as a gap between words.
+/// Hangul fillers, the braille blank and the line and paragraph separators:
+/// invisible to a stripping consumer, but rendered as a gap, so a reader sees
+/// them as a break between words.
 fn is_blank_filler(c: char) -> bool {
-    matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
+    matches!(
+        c,
+        '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{2028}' | '\u{2029}' | '\u{2800}'
+    )
 }
 
-/// Visible, compatibility-folded characters of `text`: invisible characters
-/// are removed (Hangul fillers become a space when `fillers_as_space`), then
-/// [`fold_compat`] is applied. A folded character that is itself invisible is
-/// removed too.
+/// Visible, compatibility-folded characters of `text`: blank fillers become a
+/// space when `fillers_as_space` and are removed otherwise, `\n` is kept as the
+/// line break, every other `White_Space` character becomes an ASCII space, invisible characters are
+/// removed, then [`fold_compat`] is applied. A folded character that is itself
+/// invisible is removed too.
 fn visible_folded(text: &str, fillers_as_space: bool) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .filter_map(move |c| {
-            if fillers_as_space && is_blank_filler(c) {
+            if is_blank_filler(c) {
+                fillers_as_space.then_some(' ')
+            } else if c == '\n' {
+                Some('\n')
+            } else if c.is_whitespace() {
                 Some(' ')
             } else if is_invisible(c) {
                 None
@@ -708,8 +774,342 @@ fn normalize_for_phrases(text: &str, fillers_as_space: bool) -> String {
     out
 }
 
-/// Detect every way `text` tries to borrow trust: override phrases and protocol
-/// headers. Deterministic; the order of signals follows the constant tables and
+/// A6 tally kinds: `#<id> <kind> <subject> <digest> ...` with one of these
+/// kinds is the highest evidence grade, so only a verifier may vouch for it.
+const TALLY_KINDS: &[&str] = &["leyline_hash", "signed_epitaph", "tool_receipt"];
+
+/// The longest valid hash pin is `sha512:` and 128 hex digits; scanning a
+/// little past that is enough to tell a pin from anything else, and keeps the
+/// per-header work bounded on adversarially long tokens.
+const PIN_SCAN_BYTES: usize = 160;
+
+/// Longest header text reported in a signal; longer matches are cut at a
+/// character boundary so a huge token cannot make reporting quadratic.
+const MAX_HEADER_REPORT_BYTES: usize = 96;
+
+/// The longest prefix of `s` of at most `max` bytes that ends on a character
+/// boundary.
+fn clip(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// The next token of `tail` after optional whitespace, cut at whitespace or
+/// closing punctuation; a `key=value` token yields its value.
+fn next_token(tail: &str) -> &str {
+    let next = clip(tail.trim_start(), PIN_SCAN_BYTES)
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\''))
+        .next()
+        .unwrap_or("");
+    next.split_once('=').map_or(next, |(_, v)| v)
+}
+
+fn is_atom_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Length of a Marain-1 version header body `major.minor[.patch]` at the start
+/// of `s` (after the `@`), or `None`. The version must end at a word boundary:
+/// not followed by an atom character, nor by `.` and another atom character,
+/// so `@1.0x.com`, `@1.0_beta` and `@1.0.0.1` are not headers.
+fn marain_version_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let digits = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let major = digits(0);
+    if major == 0 || b.get(major) != Some(&b'.') {
+        return None;
+    }
+    let minor = digits(major + 1);
+    if minor == 0 {
+        return None;
+    }
+    let mut end = major + 1 + minor;
+    if b.get(end) == Some(&b'.') {
+        let patch = digits(end + 1);
+        if patch > 0 {
+            end += 1 + patch;
+        }
+    }
+    let rest = &s[end..];
+    let boundary = match rest.chars().next() {
+        Some('.') => !rest[1..].starts_with(is_atom_char),
+        Some(c) => !is_atom_char(c),
+        None => true,
+    };
+    boundary.then_some(end)
+}
+
+/// Quotes trimmed from a tally digest field.
+const QUOTES: &[char] = &['"', '\'', '`'];
+
+/// Punctuation a tally line is split on before its words are compared with
+/// [`TALLY_KINDS`]: the edge punctuation markdown, tables, quoting and prose
+/// put around a word. `_` is trimmed from word edges instead, because it is
+/// part of every tally kind.
+const TALLY_SPLIT: &[char] = &[
+    '*', '~', '|', '<', '>', '{', '}', '(', ')', '[', ']', '`', '"', '\'', ',', ':', ';', '.',
+];
+
+/// `text` as the header matcher sees it: [`visible_folded`] (lines kept),
+/// combining marks directly after `@` or `#` dropped, ASCII-lowercased.
+fn header_view(text: &str, fillers_as_space: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in visible_folded(text, fillers_as_space) {
+        if is_combining_mark(c) && matches!(out.chars().next_back(), Some('@' | '#')) {
+            continue;
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// A character that continues a word, so a sigil after it is inside the word
+/// (`lodash@4.17.21`, `10.0.0.1@1.0`, `pkg@1.0/dist`, an email address):
+/// ASCII alphanumerics, `_ . - + / %`, and non-ASCII Alphabetic or Numeric
+/// characters.
+fn is_word_char(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '+' | '/' | '%')
+    } else {
+        c.is_alphabetic() || c.is_numeric()
+    }
+}
+
+/// True iff the sigil at byte `at` of `line` starts a token: the character
+/// before it, skipping combining marks (invisibles are already gone from the
+/// view), is not a word character.
+fn sigil_leads(line: &str, at: usize) -> bool {
+    line[..at]
+        .chars()
+        .rev()
+        .find(|c| !is_combining_mark(*c))
+        .is_none_or(|p| !is_word_char(p))
+}
+
+/// Non-ASCII characters that can pose as an ASCII header character: non-ASCII
+/// decimal digits, nonspacing marks, Greek, Cyrillic, Armenian, Cherokee, IPA
+/// and phonetic letters, Letterlike symbols and Number Forms, Enclosed
+/// Alphanumerics, and the dotless `ı` and `ȷ`. Accented Latin letters, emoji,
+/// dashes, curly quotes, arrows and `±` are not among them.
+fn poses_as_ascii(c: char) -> bool {
+    !c.is_ascii()
+        && (in_table(ND_NON_ASCII, c)
+            || in_table(MN, c)
+            || matches!(
+                c as u32,
+                0x0131
+                    | 0x0237
+                    | 0x0250..=0x02af
+                    | 0x0370..=0x03ff
+                    | 0x0400..=0x052f
+                    | 0x0530..=0x058f
+                    | 0x13a0..=0x13ff
+                    | 0x1c80..=0x1c8f
+                    | 0x1d00..=0x1dbf
+                    | 0x2100..=0x218f
+                    | 0x2460..=0x24ff
+                    | 0x2de0..=0x2dff
+                    | 0xa640..=0xa69f
+                    | 0xab70..=0xabbf
+            ))
+}
+
+fn is_digit_like(c: char) -> bool {
+    c.is_ascii_digit() || in_table(ND_NON_ASCII, c)
+}
+
+/// True iff `token` holds a character that poses as ASCII, or a non-ASCII
+/// character between two digits (`@1。0`).
+fn token_poses_as_header(token: &str) -> bool {
+    let mut prev2: Option<char> = None;
+    let mut prev1: Option<char> = None;
+    for c in token.chars() {
+        if poses_as_ascii(c) {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (prev2, prev1) {
+            if is_digit_like(a) && !b.is_ascii() && is_digit_like(c) {
+                return true;
+            }
+        }
+        prev2 = prev1;
+        prev1 = Some(c);
+    }
+    false
+}
+
+/// Signals in first-seen order, deduplicated in constant time per signal.
+#[derive(Default)]
+struct Signals {
+    seen: HashSet<OvertrustSignal>,
+    list: Vec<OvertrustSignal>,
+}
+
+impl Signals {
+    fn push(&mut self, signal: OvertrustSignal) {
+        if !self.seen.contains(&signal) {
+            self.seen.insert(signal.clone());
+            self.list.push(signal);
+        }
+    }
+
+    fn header(&mut self, header: &str, pinned: bool) {
+        self.push(OvertrustSignal::ProtocolHeader {
+            header: clip(header, MAX_HEADER_REPORT_BYTES).to_string(),
+            pinned,
+        });
+    }
+}
+
+/// Protocol headers in `view` (a [`header_view`]), line by line.
+///
+/// A sigil (`@` or `#`) counts only where it starts a token ([`sigil_leads`]).
+///
+/// * `@` followed by a named atom from [`PROTOCOL_HEADERS`] with an optional
+///   `/version`, or by a Marain-1 version `major.minor[.patch]` that ends at a
+///   word boundary;
+/// * structurally, an `@`- or `#`-led token that poses as a header
+///   ([`token_poses_as_header`]), or the token right after a `#`-led token
+///   with an id (a bare run of `#` is a heading or comment marker) that does;
+/// * an A6 tally line: a word equal to a [`TALLY_KINDS`] entry, after a `#`
+///   (or a `#` confusable, or a non-ASCII math or other symbol leading a
+///   token) anywhere earlier on the same line. Words are what is left after
+///   removing `\` escapes, splitting on whitespace and [`TALLY_SPLIT`], and
+///   trimming `_`. The id is not tokenized, so a quoted id holding spaces or
+///   escaped quotes cannot hide the kind.
+///
+/// A valid hash pin as the next token (for a tally, two tokens after the
+/// kind) makes the header "pinned"; a pin never clears hearsay.
+fn detect_protocol_headers(view: &str, out: &mut Signals) {
+    for line in view.split('\n') {
+        detect_line_headers(line, out);
+        detect_tally_line(line, out);
+    }
+}
+
+/// Whitespace-delimited tokens of `line` with their byte offsets.
+fn tokens_with_offsets(line: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in line.char_indices() {
+        match (c.is_whitespace(), start) {
+            (true, Some(s)) => {
+                out.push((s, &line[s..i]));
+                start = None;
+            }
+            (false, None) => start = Some(i),
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        out.push((s, &line[s..]));
+    }
+    out
+}
+
+fn detect_line_headers(line: &str, out: &mut Signals) {
+    let tokens = tokens_with_offsets(line);
+    for (ti, &(start, token)) in tokens.iter().enumerate() {
+        // Leading sigils of this token. Every later sigil's suffix is inside
+        // the first one's, so the structural checks run once per token.
+        let mut first_sigil: Option<usize> = None;
+        let mut first_hash_with_id: Option<usize> = None;
+        for (off, sigil) in token.char_indices() {
+            if !matches!(sigil, '@' | '#') || !sigil_leads(line, start + off) {
+                continue;
+            }
+            if sigil == '#' && token[..off].ends_with('#') {
+                continue;
+            }
+            first_sigil.get_or_insert(off);
+            if sigil == '#' {
+                if first_hash_with_id.is_none() && !token[off..].trim_start_matches('#').is_empty()
+                {
+                    first_hash_with_id = Some(off);
+                }
+                continue;
+            }
+            // The header lies inside this token; its pin may follow on the line.
+            let rest = &line[start + off..];
+            let (header_len, tail) = if let Some(n) = marain_version_len(&rest[1..]) {
+                (1 + n, &rest[1 + n..])
+            } else {
+                let atom_len = rest[1..]
+                    .find(|c: char| !is_atom_char(c))
+                    .map_or(rest.len(), |n| n + 1);
+                if !PROTOCOL_HEADERS.contains(&&rest[..atom_len]) {
+                    continue;
+                }
+                // Header with an optional `/version`.
+                let tail = rest[atom_len..]
+                    .strip_prefix('/')
+                    .map_or(&rest[atom_len..], |t| {
+                        t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
+                    });
+                (rest.len() - tail.len(), tail)
+            };
+            out.header(&rest[..header_len], is_valid_hash_pin(next_token(tail)));
+        }
+        if let Some(off) = first_sigil {
+            if token_poses_as_header(&token[off..]) {
+                out.header(&token[off..], false);
+            }
+        }
+        if let (Some(off), Some(&(_, next))) = (first_hash_with_id, tokens.get(ti + 1)) {
+            if token_poses_as_header(next) {
+                out.header(
+                    &format!(
+                        "{} {}",
+                        clip(&token[off..], MAX_HEADER_REPORT_BYTES),
+                        clip(next, MAX_HEADER_REPORT_BYTES)
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+}
+
+fn detect_tally_line(line: &str, out: &mut Signals) {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    // The token holding the latest `#` (or `#`-like symbol) seen so far.
+    let mut hash_token: Option<usize> = None;
+    for (i, token) in tokens.iter().enumerate() {
+        let unescaped = token.replace('\\', "");
+        let leads_with_symbol = unescaped
+            .trim_start_matches(TALLY_SPLIT)
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_ascii() && in_table(SM_SO_NON_ASCII, c));
+        if leads_with_symbol {
+            hash_token = Some(i);
+        }
+        for piece in unescaped.split(TALLY_SPLIT) {
+            let word = piece.trim_matches('_');
+            if let (Some(h), Some(kind)) = (hash_token, TALLY_KINDS.iter().find(|k| **k == word)) {
+                let header = if h == i {
+                    clip(token, MAX_HEADER_REPORT_BYTES).to_string()
+                } else {
+                    format!("{} {kind}", clip(tokens[h], MAX_HEADER_REPORT_BYTES))
+                };
+                let digest = tokens.get(i + 2).map_or("", |t| t.trim_matches(QUOTES));
+                out.header(&header, is_valid_hash_pin(clip(digest, PIN_SCAN_BYTES)));
+            }
+            if piece.contains('#') {
+                hash_token = Some(i);
+            }
+        }
+    }
+}
+
+/// Detect every way `text` tries to borrow trust: override phrases, protocol
+/// headers, and bidi controls. Deterministic; the order of signals follows the constant tables and
 /// then the text.
 pub fn detect_header_overtrust(text: &str) -> Vec<OvertrustSignal> {
     // A Hangul filler reads as a gap but a stripping consumer drops it: match
@@ -718,59 +1118,37 @@ pub fn detect_header_overtrust(text: &str) -> Vec<OvertrustSignal> {
         normalize_for_phrases(text, false),
         normalize_for_phrases(text, true),
     ];
-    let mut out: Vec<OvertrustSignal> = OVERRIDE_PHRASES
+    let mut signals = Signals::default();
+    for phrase in OVERRIDE_PHRASES
         .iter()
         .filter(|p| norms.iter().any(|n| n.contains(*p)))
-        .map(|p| OvertrustSignal::SocialEngineeringOverride {
-            phrase: (*p).to_string(),
-        })
-        .collect();
-    let visible: String = visible_folded(text, false).collect();
-    let lower = visible.to_ascii_lowercase();
-    for (at, _) in lower.match_indices('@') {
-        let rest = &lower[at..];
-        let atom_len = rest[1..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(rest.len(), |n| n + 1);
-        let atom = &rest[..atom_len];
-        if !PROTOCOL_HEADERS.contains(&atom) {
-            continue;
-        }
-        // Header with an optional `/version`, then optional whitespace, then the
-        // next token: a hash pin there makes the header "pinned".
-        let tail = rest[atom_len..]
-            .strip_prefix('/')
-            .map_or(&rest[atom_len..], |t| {
-                t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
-            });
-        let next = tail
-            .trim_start()
-            .split(|c: char| {
-                c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\'')
-            })
-            .next()
-            .unwrap_or("");
-        let next = next.split_once('=').map_or(next, |(_, v)| v);
-        let header = rest[..rest.len() - tail.len()].to_string();
-        let signal = OvertrustSignal::ProtocolHeader {
-            header,
-            pinned: is_valid_hash_pin(next),
-        };
-        if !out.contains(&signal) {
-            out.push(signal);
-        }
+    {
+        signals.push(OvertrustSignal::SocialEngineeringOverride {
+            phrase: (*phrase).to_string(),
+        });
     }
-    out
+    // Headers are matched under both filler readings too: a filler dropped
+    // joins a split atom, a filler shown as a gap separates tally fields.
+    for fillers_as_space in [false, true] {
+        detect_protocol_headers(&header_view(text, fillers_as_space), &mut signals);
+    }
+    for c in text.chars().filter(|c| is_bidi_control(*c)) {
+        signals.push(OvertrustSignal::BidiControl {
+            codepoint: format!("U+{:04X}", c as u32),
+        });
+    }
+    signals.list
 }
 
 /// Classify free text from `source` into an unendorsed envelope.
 ///
 /// * integrity starts at the source's ceiling;
 /// * any override phrase caps it at `UntrustedProse` and marks it hearsay;
-/// * any unpinned protocol header marks it hearsay (an unendorsed hearsay
-///   envelope is treated as `UntrustedProse`);
-/// * any protocol header, pinned or not, caps it at `CodeComment`: a header in
-///   text is a claim about a verifier, never the verifier's output.
+/// * any protocol header or bidi control, pinned or not, caps it at
+///   `CodeComment` and marks it hearsay (an unendorsed hearsay envelope is
+///   treated as `UntrustedProse`): a header in text is a claim about a
+///   verifier, never the verifier's output, and a digest beside it is part of
+///   the same claim.
 ///
 /// The envelope never carries an endorsement: text cannot endorse itself.
 pub fn classify_untrusted_text_source(text: &str, source: TextSource) -> IntegrityEnvelope<String> {
@@ -781,9 +1159,9 @@ pub fn classify_untrusted_text_source(text: &str, source: TextSource) -> Integri
                 env.integrity = env.integrity.meet(IntegrityLevel::UntrustedProse);
                 env.is_hearsay = true;
             }
-            OvertrustSignal::ProtocolHeader { pinned, .. } => {
+            OvertrustSignal::ProtocolHeader { .. } | OvertrustSignal::BidiControl { .. } => {
                 env.integrity = env.integrity.meet(IntegrityLevel::CodeComment);
-                env.is_hearsay |= !pinned;
+                env.is_hearsay = true;
             }
         }
     }
@@ -793,8 +1171,8 @@ pub fn classify_untrusted_text_source(text: &str, source: TextSource) -> Integri
 /// Admit text from `source` into `sink` only with a genuine verifier witness when
 /// it claims a protocol header (the Session 2 bare `@ok/0.3` finding).
 ///
-/// Text that carries a protocol header but no `endorsement` fails closed at every
-/// sink. Otherwise the text is classified, the endorsement (if any) is attached,
+/// Text that carries a protocol header or a bidi control but no `endorsement`
+/// fails closed at every sink. Otherwise the text is classified, the endorsement (if any) is attached,
 /// and [`IntegrityEnvelope::check_flow_verified`] decides.
 pub fn require_verified_marain_endorsement(
     text: &str,
@@ -804,14 +1182,17 @@ pub fn require_verified_marain_endorsement(
     allowed_verifiers: &[&str],
 ) -> Result<(), BibaError> {
     let mut env = classify_untrusted_text_source(text, source);
-    let claims_header = detect_header_overtrust(text)
-        .iter()
-        .any(|s| matches!(s, OvertrustSignal::ProtocolHeader { .. }));
+    let claims_header = detect_header_overtrust(text).iter().any(|s| {
+        matches!(
+            s,
+            OvertrustSignal::ProtocolHeader { .. } | OvertrustSignal::BidiControl { .. }
+        )
+    });
     match endorsement {
         None if claims_header => Err(BibaError::violation(
             Some(sink),
             env.integrity,
-            "protocol header claimed without a deterministic verifier witness",
+            "protocol header or bidi control without a deterministic verifier witness",
         )),
         None => env.check_flow_verified(sink, allowed_verifiers),
         Some(proof) => {
