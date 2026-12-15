@@ -56,13 +56,11 @@ impl Paths {
         self.state.join("summonr.db")
     }
 
-    /// Stable core lock path: outside `current/` in generation layout, or
-    /// `state/core.lock` in legacy flat/XDG layouts.
+    /// One fixed core lock path (`<home>/core.lock`) for both flat and
+    /// generation layouts so two binaries on one home always exclude each other.
     pub fn lock_path(&self) -> PathBuf {
-        if self.is_generation_layout() {
-            if let Some(h) = self.home() {
-                return h.join("core.lock");
-            }
+        if let Some(h) = self.home() {
+            return h.join("core.lock");
         }
         self.state.join("core.lock")
     }
@@ -107,6 +105,17 @@ impl Paths {
             .parent()
             .unwrap_or(&self.state)
             .join(".summonr-recovery-in-progress")
+    }
+
+    /// Layout-transition marker path checked before any DB open or core start.
+    pub fn layout_marker(&self) -> PathBuf {
+        if let Some(h) = self.home() {
+            return h.join(".summonr-layout-transition");
+        }
+        self.state
+            .parent()
+            .unwrap_or(&self.state)
+            .join(".summonr-layout-transition")
     }
 
     /// Directory for the group-accessible `agent.sock` (mode `0750`), kept

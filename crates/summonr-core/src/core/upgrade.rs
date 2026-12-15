@@ -80,12 +80,13 @@ fn check_marker_path(marker: &std::path::Path) -> Result<(), String> {
 }
 
 /// Refuse to start a core, migrate, or open any state DB while a rollback
-/// recovery-intent marker is present (fail-closed on non-ENOENT errors).
+/// recovery-intent or layout-transition marker is present (fail-closed on non-ENOENT).
 pub fn check_no_recovery_in_progress(paths: &Paths) -> Result<(), String> {
-    check_marker_path(&paths.recovery_marker())
+    check_marker_path(&paths.recovery_marker())?;
+    check_marker_path(&paths.layout_marker())
 }
 
-/// Check the recovery-intent marker derived from a database file path
+/// Check the recovery-intent and layout-transition markers derived from a DB path
 /// (supporting both `<home>/current/state/summonr.db` and `<home>/state/summonr.db`).
 pub fn check_no_recovery_in_progress_for_db(db_path: &std::path::Path) -> Result<(), String> {
     let Some(state_dir) = db_path.parent() else {
@@ -99,7 +100,8 @@ pub fn check_no_recovery_in_progress_for_db(db_path: &std::path::Path) -> Result
     } else {
         parent
     };
-    check_marker_path(&home.join(".summonr-recovery-in-progress"))
+    check_marker_path(&home.join(".summonr-recovery-in-progress"))?;
+    check_marker_path(&home.join(".summonr-layout-transition"))
 }
 
 /// Single marker-checking SQLite open helper used by every state DB open

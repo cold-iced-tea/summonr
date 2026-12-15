@@ -46,6 +46,7 @@ fn version_reports_crate_version_commit_and_schema() {
     let home = CliHome::new("summonr-version");
     let v = version_json(&home);
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["layout"], "generation", "{v}");
     assert!(v["schema"].as_i64().unwrap() >= 21, "{v}");
     let sha = v["sha"].as_str().unwrap();
     assert!(sha == "unknown" || (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())), "{v}");
@@ -388,4 +389,33 @@ fn generation_layout_resolves_current_state_and_keeps_backups_and_lock_outside()
     let (code, body) = home.run_json(&["core", "migrate"]);
     assert_ne!(code, 0, "{body}");
     assert!(body["error"]["message"].as_str().unwrap_or("").contains("recovery is in progress"), "{body}");
+}
+
+#[test]
+fn ambiguous_or_mid_transition_home_is_refused_without_creating_db_or_key() {
+    // 1. Mid-transition marker refuses without creating DB or key.
+    let home1 = CliHome::new("summonr-r5-marker");
+    std::fs::write(home1.join(".summonr-layout-transition"), r#"{"phase":"building"}"#).unwrap();
+    let (code, body) = home1.run_json(&["list"]);
+    assert_ne!(code, 0, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("").contains("layout transition"), "{body}");
+    assert!(!home1.join("state/summonr.db").exists());
+    assert!(!home1.join("config/core.key").exists());
+
+    // 2. Mixed home (both current/ and flat state/) refuses without guessing.
+    let home2 = CliHome::new("summonr-r5-mixed");
+    std::fs::create_dir_all(home2.join("current/state")).unwrap();
+    std::fs::create_dir_all(home2.join("state")).unwrap();
+    let (code, body) = home2.run_json(&["list"]);
+    assert_ne!(code, 0, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("").contains("ambiguous home"), "{body}");
+    assert!(!home2.join("current/state/summonr.db").exists());
+
+    // 3. Half-migrated home (empty current/ without current/state) refuses without creating DB.
+    let home3 = CliHome::new("summonr-r5-half");
+    std::fs::create_dir_all(home3.join("current")).unwrap();
+    let (code, body) = home3.run_json(&["list"]);
+    assert_ne!(code, 0, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("").contains("half-migrated home"), "{body}");
+    assert!(!home3.join("current/state/summonr.db").exists());
 }

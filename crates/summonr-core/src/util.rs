@@ -45,8 +45,63 @@ fn resolve_paths_from_env(
                 ));
             }
         }
+        let layout_marker = h.join(".summonr-layout-transition");
+        match std::fs::symlink_metadata(&layout_marker) {
+            Ok(_) => {
+                return Err(crate::rpc::RpcErr::new(
+                    "backend_unavailable",
+                    8,
+                    format!(
+                        "layout transition is in progress (marker {} exists); finish upgrade-summonr.sh or rollback-summonr.sh before opening state",
+                        layout_marker.display()
+                    ),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(crate::rpc::RpcErr::new(
+                    "backend_unavailable",
+                    8,
+                    format!("cannot check layout marker {}: {e}", layout_marker.display()),
+                ));
+            }
+        }
         let current = h.join("current");
-        let (state, config) = if current.is_dir() {
+        let has_current = match std::fs::symlink_metadata(&current) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(crate::rpc::RpcErr::new(
+                    "backend_unavailable",
+                    8,
+                    format!("cannot inspect {}: {e}", current.display()),
+                ));
+            }
+        };
+        let has_flat_state = std::fs::symlink_metadata(h.join("state")).is_ok();
+        let has_flat_config = std::fs::symlink_metadata(h.join("config")).is_ok();
+        if has_current && (has_flat_state || has_flat_config) {
+            return Err(crate::rpc::RpcErr::new(
+                "backend_unavailable",
+                8,
+                format!(
+                    "ambiguous home {}: both current/ and flat state/ or config/ exist; refusing to guess layout",
+                    h.display()
+                ),
+            ));
+        }
+        let (state, config) = if has_current {
+            if !current.join("state").is_dir() {
+                return Err(crate::rpc::RpcErr::new(
+                    "backend_unavailable",
+                    8,
+                    format!(
+                        "half-migrated home {}: {} exists without current/state; refusing to create a fresh DB",
+                        h.display(),
+                        current.display()
+                    ),
+                ));
+            }
             (current.join("state"), current.join("config"))
         } else {
             (h.join("state"), h.join("config"))

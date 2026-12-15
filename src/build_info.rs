@@ -78,6 +78,7 @@ pub fn json(schema: i64) -> serde_json::Value {
         "channel": CHANNEL,
         "dev_reason": if DEV_REASON.is_empty() { serde_json::Value::Null } else { DEV_REASON.into() },
         "schema": schema,
+        "layout": "generation",
         "build": label(),
     })
 }

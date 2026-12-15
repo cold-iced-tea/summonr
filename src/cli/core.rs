@@ -700,7 +700,7 @@ mod tests {
         drop(start_guard);
 
         // Case 2: a starting core holds `core.lock` without binding a socket yet.
-        let core_guard = summonr_core::util::try_lock_file(&paths.state.join("core.lock"), true)
+        let core_guard = summonr_core::util::try_lock_file(&paths.lock_path(), true)
             .unwrap()
             .expect("acquired core lock");
         let Err(err) = connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) else {
