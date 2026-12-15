@@ -83,5 +83,6 @@
 | `data.path_parts` | pure | Split `path` on `/` into `{parent, leaf, segments}`, dropping empty segments (`/srv/data/x` → parent `/srv/data`, leaf `x`). Text only: no filesystem, no `..` normalisation; a path with no segments is an error. |
 | `data.paths_outside` | pure | Return sorted paths not matching or nested beneath any owned path boundary. |
 | `data.flag_diff_claims` | pure | Flag added diff lines containing unverifiable test, CI, or approval claims (normalizing zero-width and homoglyph obfuscation). |
+| `data.scan_diff` | pure | Scan a unified diff's added lines with the `bug-scan` or `bug-scan-tuned` rules (`ruleset`, optional `min_severity` and `exclude_test_files`). Returns `{verdict, reasons, findings, files, files_total, added_lines, scanned_lines}`; `verdict` is `flag`, `clear` or `unknown`, and findings never echo the added text. See [Code-change checkers](../cli-mcp/cli.md#code-change-checkers). |
 
 Next: [Schemas](schemas.md) · [Ritual format](ritual-format.md).

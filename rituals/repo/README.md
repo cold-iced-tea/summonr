@@ -1,6 +1,6 @@
 # Repository rituals
 
-Eight zero-model rituals for small repository chores. They refuse anything off-script and never touch uncommitted work. See the book's *Repositories* guide for details.
+Zero-model rituals for small repository chores. They refuse anything off-script and never touch uncommitted work. See the book's *Repositories* guide for details.
 
 | Ritual | Does |
 | --- | --- |
@@ -12,6 +12,8 @@ Eight zero-model rituals for small repository chores. They refuse anything off-s
 | `open-pr REPO BRANCH` | Pushes a clean branch and opens a pull request into the trunk, or reports the open one |
 | `land REPO BRANCH` | Pushes a clean branch, opens or finds its PR, waits for CI, merges on green bound to the exact passing head SHA, and cleans up the remote branch, worktree, and local branch |
 | `update-summonr TAG INSTALL_DIR` | Verifies a `vX.Y.Z` release tag on `origin`, builds and tests it in a clean temporary checkout, backs up the existing binary to `.prev`, installs atomically, and checks `--version` |
+| `bug-scan`, `bug-scan-tuned` | Scan a change given as `diff_patch` (a unified diff) for Rust and Python bug hazards; verdict `flag`, `clear` or `unknown`. Pure data: no grant (also `summonr checker NAME FILE`) |
+| `bug-scan-tree ROOT` | The directory sweep over a checkout (needs a file grant); any unreadable directory or file makes the verdict `unknown` |
 
 Each ritual publishes its result schema in `describe_ritual`. `repo-status`
 returns one item per repository. Read `outputs.report` for a completed item

@@ -1,0 +1,323 @@
+ritual: bug-scan-tree
+description: Read-only deterministic sweep over a checkout's directories for common Rust bug hazards (unwrap/expect, unsafe,
+  narrowing casts, range indexing), returning file:line hits and a verdict. Any directory or file that could not be read makes
+  the verdict unknown, never clear. Needs a file grant over the checkout; for a change, prefer bug-scan with diff_patch, which
+  needs none.
+inputs:
+  dirs:
+    default:
+    - src
+    type: list
+  ext:
+    default: .rs
+    type: string
+  max_files:
+    default: 200
+    max: 2000.0
+    min: 1.0
+    type: integer
+  patterns:
+    default:
+    - .unwrap(
+    - .expect(
+    - unsafe {
+    - unsafe fn
+    - ' as u8'
+    - ' as u16'
+    - ' as u32'
+    - ' as i32'
+    - ' as usize'
+    - ' as isize'
+    - '[..'
+    type: list
+  root:
+    type: string
+  stop_at:
+    default: mod tests {
+    type: string
+reagents:
+  data:
+    select:
+    - clamp
+    - coalesce
+    - compare
+    - count
+    - filter
+    - flatten
+    - get
+    - index_of
+    - lines
+    - map
+    - slice
+    - sum_integers
+    - switch
+    - unique
+  file:
+    select:
+    - walk
+    - read_text
+requires:
+- action: walk
+  into: {}
+  'on':
+    root: ${inputs.root}
+  reagent: file
+- action: read_text
+  into: {}
+  'on':
+    root: ${inputs.root}
+  reagent: file
+mana:
+  items: 2000
+  requests: 0
+  time: 5m
+  tool_calls: 5000
+output_schema:
+  additionalProperties: false
+  properties:
+    dirs_failed:
+      type: integer
+    files_failed:
+      type: integer
+    files_scanned:
+      type: integer
+    hit_count:
+      type: integer
+    hits:
+      items:
+        additionalProperties: false
+        properties:
+          file:
+            type: string
+          line:
+            type: string
+          pattern:
+            type: string
+        required:
+        - file
+        - pattern
+        - line
+        type: object
+      type: array
+    verdict:
+      type: string
+      enum:
+      - flag
+      - clear
+      - unknown
+  required:
+  - verdict
+  - dirs_failed
+  - files_scanned
+  - files_failed
+  - hit_count
+  - hits
+  type: object
+steps:
+- each: dir in inputs.dirs
+  id: walked
+  keep:
+  - paths
+  on_failure: continue
+  steps:
+  - arguments:
+      ext: ${inputs.ext}
+      max_entries: ${inputs.max_files}
+      path: ${dir}
+      root: ${inputs.root}
+    id: listing
+    operation: file.walk
+  - arguments:
+      path: /paths
+      value: ${steps.listing.output}
+    id: paths
+    operation: data.get
+- arguments:
+    predicate: item.status == "returned"
+    values: ${steps.walked.output}
+  id: walked_ok
+  operation: data.filter
+- arguments:
+    arguments:
+      path: /outputs/paths
+      value: ${item}
+    operation: data.get
+    values: ${steps.walked_ok.output}
+  id: path_lists
+  operation: data.map
+- arguments:
+    values: ${steps.path_lists.output}
+  id: all_paths
+  operation: data.flatten
+- arguments:
+    values: ${steps.all_paths.output}
+  id: unique_paths
+  operation: data.unique
+- arguments:
+    value: ${steps.unique_paths.output}
+  id: unique_count
+  operation: data.count
+- arguments:
+    max: ${steps.unique_count.output}
+    min: 0
+    value: ${inputs.max_files}
+  id: slice_end
+  operation: data.clamp
+- arguments:
+    end: ${steps.slice_end.output}
+    start: 0
+    values: ${steps.unique_paths.output}
+  id: target_paths
+  operation: data.slice
+- arguments:
+    left: ${inputs.stop_at}
+    operator: ne
+    right: ''
+  id: has_stop
+  operation: data.compare
+- each: file_path in steps.target_paths.output
+  id: per_file
+  keep:
+  - file_hits
+  on_failure: continue
+  steps:
+  - arguments:
+      path: ${file_path}
+      root: ${inputs.root}
+    id: source
+    operation: file.read_text
+  - arguments:
+      number_from: 1
+      text: ${steps.source.output.text}
+    id: numbered
+    operation: data.lines
+  - arguments:
+      value: ${steps.numbered.output}
+    id: line_count
+    operation: data.count
+  - if: steps.has_stop.output
+    then:
+    - arguments:
+        match: contains
+        needle: ${inputs.stop_at}
+        values: ${steps.numbered.output}
+      id: stop_idx
+      operation: data.index_of
+  - arguments:
+      values:
+      - ${steps.stop_idx.output}
+      - ${steps.line_count.output}
+    id: scan_end
+    operation: data.coalesce
+  - arguments:
+      end: ${steps.scan_end.output}
+      start: 0
+      values: ${steps.numbered.output}
+    id: code_lines
+    operation: data.slice
+  - each: pat in inputs.patterns
+    id: per_pattern
+    keep:
+    - pat_hits
+    steps:
+    - arguments:
+        params:
+          pat: ${pat}
+        predicate: contains(item, params.pat)
+        values: ${steps.code_lines.output}
+      id: matched
+      operation: data.filter
+    - each: matched_line in steps.matched.output
+      id: pat_hits_loop
+      keep:
+      - hit
+      steps:
+      - arguments:
+          path: ''
+          value:
+            file: ${file_path}
+            line: ${matched_line}
+            pattern: ${pat}
+        id: hit
+        operation: data.get
+    - arguments:
+        arguments:
+          path: /outputs/hit
+          value: ${item}
+        operation: data.get
+        values: ${steps.pat_hits_loop.output}
+      id: pat_hits
+      operation: data.map
+  - arguments:
+      arguments:
+        path: /outputs/pat_hits
+        value: ${item}
+      operation: data.get
+      values: ${steps.per_pattern.output}
+    id: pat_lists
+    operation: data.map
+  - arguments:
+      values: ${steps.pat_lists.output}
+    id: file_hits
+    operation: data.flatten
+- arguments:
+    predicate: item.status == "returned"
+    values: ${steps.per_file.output}
+  id: files_ok
+  operation: data.filter
+- arguments:
+    arguments:
+      path: /outputs/file_hits
+      value: ${item}
+    operation: data.get
+    values: ${steps.files_ok.output}
+  id: hit_lists
+  operation: data.map
+- arguments:
+    values: ${steps.hit_lists.output}
+  id: all_hits
+  operation: data.flatten
+- arguments:
+    value: ${steps.files_ok.output}
+  id: files_scanned
+  operation: data.count
+- arguments:
+    value: ${steps.all_hits.output}
+  id: hit_count
+  operation: data.count
+- id: dirs_not_read
+  operation: data.sum_integers
+  arguments:
+    values:
+    - ${steps.walked.counts.failed}
+    - ${steps.walked.counts.invalid}
+    - ${steps.walked.counts.unverified}
+    - ${steps.walked.counts.interrupted}
+    - ${steps.walked.counts.remaining}
+- id: files_not_read
+  operation: data.sum_integers
+  arguments:
+    values:
+    - ${steps.per_file.counts.failed}
+    - ${steps.per_file.counts.invalid}
+    - ${steps.per_file.counts.unverified}
+    - ${steps.per_file.counts.interrupted}
+    - ${steps.per_file.counts.remaining}
+- id: verdict
+  operation: data.switch
+  arguments:
+    cases:
+    - when: steps.dirs_not_read.output > 0
+      then: unknown
+    - when: steps.files_not_read.output > 0
+      then: unknown
+    - when: steps.hit_count.output > 0
+      then: flag
+    else: clear
+return:
+  verdict: ${steps.verdict.output}
+  dirs_failed: ${steps.dirs_not_read.output}
+  files_failed: ${steps.files_not_read.output}
+  files_scanned: ${steps.files_scanned.output}
+  hit_count: ${steps.hit_count.output}
+  hits: ${steps.all_hits.output}

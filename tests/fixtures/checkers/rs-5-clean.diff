@@ -1,0 +1,9 @@
+diff --git a/src/name.rs b/src/name.rs
+index 1111111..2222222 100644
+--- a/src/name.rs
++++ b/src/name.rs
+@@ -1,1 +1,4 @@
+ pub struct Name(String);
++impl Name {
++    pub fn len(&self) -> usize { self.0.len() }
++}

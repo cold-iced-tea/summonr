@@ -68,10 +68,42 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `proposal` | `offering` | Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID |
 | `dataset export FILE` | `exhume FILE` | Export ended runs' model steps and labelled model-free runs as [local JSONL](../schools/necromancy/dataset.md) (`--ritual`, `--since`, `--until`, `--outcome`, `--fingerprints-only`, `--replace`) |
 | `sample` | `glean` | Sample real runs of a ritual as unlabeled assay cases |
+| — | `checker` | Offline code-change checkers: read a unified diff as data and print a flag, clear or unknown verdict ([below](#code-change-checkers)) |
 | — | `mcp` | Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR` |
 | — | `core` | Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it |
 | — | `help` | Show this help |
 | — | `version` | Print the version |
+
+## Code-change checkers
+
+`summonr checker` scores a change without a core, a grant, a network or a model. It reads a unified diff as data (it is never applied) and scans only the added lines, using the hunks' own context lines to recognise test code.
+
+```bash
+summonr checker bug-scan change.diff
+summonr checker bug-scan-tuned --arg-file diff_patch=change.diff --repo ./checkout
+summonr checker list --json
+```
+
+It prints one JSON object, not an envelope, and its exit code always agrees with the verdict:
+
+```json
+{"checker": "bug-scan-tuned", "verdict": "flag", "findings": [{"file": "src/a.rs", "line": 2, "rule": "rust.silent_swallow.parse_ok", "message": "parse error silently dropped"}], "reasons": [], "timing_ms": 1}
+```
+
+| Exit | Verdict | Meaning |
+| --- | --- | --- |
+| 0 | `clear` | Every added code line was scanned and no rule fired (a change with no code, such as docs only, is clear) |
+| 1 | `flag` | At least one rule fired |
+| 3 | `unknown` | The change could not be judged: code in a language with no rules, a binary patch on a code file, a malformed or laundered diff, or an input over a cap. `reasons` names which. Unknown is never clear |
+| 2 | — | Usage error; nothing is printed on stdout |
+
+- **Checkers.** `bug-scan` has the original sweep's patterns (unwrap and expect, unsafe, narrowing casts, range indexing) with Python equivalents. `bug-scan-tuned` has the tuned, severity-ranked Rust rules with Python equivalents, plus rules that read the diff itself: removed error or validation paths, invisible, bidirectional or mixed-script characters, and review claims planted in the change. Both cover Rust and Python. `checker list --json` lists every rule id.
+- **Findings** carry a file, a new-side line number, a rule id and a fixed message, never the added text. A header path that is absolute, contains `..` or `.git`, or has control or invisible characters is scanned as data under a label such as `unsafe-path-3`.
+- **`--repo DIR`** is optional, read-only context. The checker reads only Rust files the diff names, through safe relative paths with no symlink at any step, only to find where the file's tests start.
+- **Caps.** At most 8 MiB of diff, 32 KiB per line, 5,000 files and 200,000 added lines; every pattern is a literal, so matching is linear. Past a cap the verdict is `unknown`.
+- **Not code checkers.** `transmutation-gate` (its inputs are tune statistics, not a diff) and `pool-kill` (it stops a spending pool) are listed under `not_a_code_checker`; naming one is a usage error, so a yardstick reports them as not applicable instead of scoring them.
+
+The same scan is the pure operation [`data.scan_diff`](../language/data.md), used by the `bug-scan` and `bug-scan-tuned` rituals in `rituals/repo/`. They take `diff_patch` and need no grant.
 
 ## Latest run and run ID prefixes
 

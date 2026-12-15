@@ -1,0 +1,278 @@
+//! `summonr checker`: offline code-change checkers that read a unified diff
+//! as data and print one verdict object.
+//!
+//! ```text
+//! summonr checker bug-scan CHANGE.diff [--repo DIR]
+//! summonr checker bug-scan-tuned --arg-file diff_patch=CHANGE.diff
+//! summonr checker list [--json]
+//! ```
+//!
+//! Output is one JSON object on stdout,
+//! `{"checker", "verdict": "flag"|"clear"|"unknown", "findings": [{"file", "line", "rule", "message"}], "reasons", "timing_ms"}`,
+//! and the exit code always agrees with the verdict: 0 clear, 1 flag,
+//! 3 unknown, 2 a usage error (with nothing on stdout). Messages go to stderr.
+//!
+//! No core, grant, network or model is involved. The diff is never applied.
+//! `--repo DIR` is optional context: the checker may read, read-only, only
+//! the Rust files the diff names, and only through safe relative paths with
+//! no symlink anywhere along them.
+
+use crate::grammar::Op;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use summonr_ritual::diff_scan::{self, Options, Report, Ruleset, Verdict};
+
+/// Exit code for a usage error, per the checker contract.
+pub(crate) const USAGE: i32 = 2;
+/// Largest context file read from `--repo`.
+const MAX_CONTEXT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Commands that are not code-change checkers, with the reason each one is
+/// reported as not applicable rather than scored.
+pub(crate) const NOT_A_CODE_CHECKER: &[(&str, &str)] = &[
+    ("transmutation-gate", "its inputs are tune statistics, not a diff"),
+    ("pool-kill", "it stops a spending pool; it does not check a change"),
+];
+
+/// The list of checkers, for `checker list`.
+pub(crate) fn list() -> Value {
+    json!({
+        "code_checkers": Ruleset::ALL.iter().map(|r| json!({
+            "name": r.name(),
+            "rules": diff_scan::rule_ids(*r),
+            "languages": ["rust", "python"],
+        })).collect::<Vec<_>>(),
+        "not_a_code_checker": NOT_A_CODE_CHECKER
+            .iter()
+            .map(|(name, reason)| json!({"name": name, "reason": reason}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Run one checker and return the process exit code.
+pub(crate) fn command(op: &Op) -> i32 {
+    match run(op) {
+        Ok((out, verdict)) => {
+            println!("{out}");
+            verdict.exit_code()
+        }
+        Err(msg) => {
+            eprintln!("summonr checker: {msg}");
+            USAGE
+        }
+    }
+}
+
+fn run(op: &Op) -> Result<(Value, Verdict), String> {
+    let started = std::time::Instant::now();
+    let name = op.positionals.first().map(String::as_str).unwrap_or_default();
+    let Some(ruleset) = Ruleset::parse(name) else {
+        if let Some((_, reason)) = NOT_A_CODE_CHECKER.iter().find(|(n, _)| *n == name) {
+            return Err(format!("`{name}` is not a code-change checker: {reason}"));
+        }
+        let names: Vec<&str> = Ruleset::ALL.iter().map(|r| r.name()).collect();
+        return Err(format!("unknown checker `{name}`; checkers: {}, or `list`", names.join(", ")));
+    };
+    if !op.args.is_empty() {
+        return Err("checkers take no `--arg` inputs; give the diff as FILE or `--arg-file diff_patch=FILE`".into());
+    }
+    if let Some(other) = op.arg_files.keys().find(|k| k.as_str() != "diff_patch") {
+        return Err(format!("unknown input `{other}`; the only input is `diff_patch`"));
+    }
+    let path = match (op.positionals.get(1), op.arg_files.get("diff_patch")) {
+        (Some(p), None) if op.positionals.len() == 2 => p.clone(),
+        (None, Some(p)) => p.clone(),
+        (Some(_), Some(_)) => return Err("give the diff once: FILE or `--arg-file diff_patch=FILE`, not both".into()),
+        _ => return Err("give the diff as FILE or `--arg-file diff_patch=FILE`".into()),
+    };
+    let root = match &op.demo_repo {
+        Some(dir) => Some(
+            std::fs::canonicalize(dir)
+                .ok()
+                .filter(|p| p.is_dir())
+                .ok_or_else(|| format!("--repo {dir}: not a readable directory"))?,
+        ),
+        None => None,
+    };
+    let report = match read_diff(&path)? {
+        Ok(text) => {
+            let opts = Options::new(ruleset);
+            match &root {
+                Some(root) => {
+                    let read = |rel: &str| read_context(root, rel);
+                    diff_scan::scan(&text, &opts, Some(&read))
+                }
+                None => diff_scan::scan(&text, &opts, None),
+            }
+        }
+        Err(reason) => diff_scan::unknown_report(reason),
+    };
+    Ok(contract(ruleset.name(), &report, started.elapsed().as_millis()))
+}
+
+/// The contract object, and the verdict its exit code must agree with.
+pub(crate) fn contract(checker: &str, report: &Report, timing_ms: u128) -> (Value, Verdict) {
+    let out = json!({
+        "checker": checker,
+        "verdict": report.verdict.as_str(),
+        "findings": report.findings_json(),
+        "reasons": report.reasons,
+        "timing_ms": u64::try_from(timing_ms).unwrap_or(u64::MAX),
+    });
+    (out, report.verdict)
+}
+
+/// Read the diff file. A missing or unreadable file is a usage error; a diff
+/// that is too large or not UTF-8 text is a diff the checker cannot judge.
+fn read_diff(path: &str) -> Result<Result<String, &'static str>, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts.open(path).map_err(|e| format!("{path}: cannot read: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{path}: cannot read: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path}: not a regular file"));
+    }
+    let cap = diff_scan::MAX_PATCH_BYTES as u64;
+    let mut bytes = Vec::new();
+    file.take(cap + 1).read_to_end(&mut bytes).map_err(|e| format!("{path}: cannot read: {e}"))?;
+    if bytes.len() as u64 > cap {
+        return Ok(Err("diff_too_large"));
+    }
+    Ok(String::from_utf8(bytes).map_err(|_| "not_utf8"))
+}
+
+/// Read one file the diff names, beneath `root`, for context. Refuses
+/// anything but a safe relative path to a regular file with no symlink at
+/// any step, and anything over the size cap. A refusal is `None`: context is
+/// optional and never widens what the scan reaches.
+pub(crate) fn read_context(root: &Path, rel: &str) -> Option<String> {
+    if !diff_scan::is_safe_rel(rel) {
+        return None;
+    }
+    let mut here = PathBuf::from(root);
+    for segment in rel.split('/') {
+        here.push(segment);
+        let meta = std::fs::symlink_metadata(&here).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts.open(&here).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_CONTEXT_BYTES {
+        return None;
+    }
+    // The path was built from checked segments under a canonical root; make
+    // sure it still resolves there.
+    if !std::fs::canonicalize(&here).ok()?.starts_with(root) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONTEXT_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_CONTEXT_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("summonr-checker-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn verdict_and_exit_code_agree_for_every_verdict() {
+        let flag = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+x.unwrap();\n";
+        let clear = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+let y = 1;\n";
+        let unknown = "diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -0,0 +1 @@\n+let y = 1;\n";
+        let mut seen = Vec::new();
+        for ruleset in Ruleset::ALL {
+            for patch in [flag, clear, unknown, "", "not a diff"] {
+                let report = diff_scan::scan(patch, &Options::new(*ruleset), None);
+                let (out, verdict) = contract(ruleset.name(), &report, 0);
+                let printed = Verdict::parse(out["verdict"].as_str().unwrap()).unwrap();
+                assert_eq!(printed, verdict);
+                let code = verdict.exit_code();
+                let expected = match out["verdict"].as_str().unwrap() {
+                    "clear" => 0,
+                    "flag" => 1,
+                    "unknown" => 3,
+                    other => panic!("{other}"),
+                };
+                assert_eq!(code, expected, "{out}");
+                assert_ne!(code, USAGE);
+                seen.push(verdict);
+            }
+        }
+        for v in [Verdict::Flag, Verdict::Clear, Verdict::Unknown] {
+            assert!(seen.contains(&v), "{v:?} not exercised");
+        }
+        // Unreadable input is unknown, with the same agreement.
+        for reason in ["diff_too_large", "not_utf8"] {
+            let (out, verdict) = contract("bug-scan", &diff_scan::unknown_report(reason), 0);
+            assert_eq!(out["verdict"], "unknown");
+            assert_eq!(verdict.exit_code(), 3);
+        }
+    }
+
+    #[test]
+    fn not_a_code_checker_lists_transmutation_gate_and_pool_kill() {
+        let l = list();
+        let names: Vec<&str> =
+            l["not_a_code_checker"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["transmutation-gate", "pool-kill"]);
+        for e in l["not_a_code_checker"].as_array().unwrap() {
+            assert!(!e["reason"].as_str().unwrap().is_empty());
+        }
+        let checkers: Vec<&str> =
+            l["code_checkers"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(checkers, ["bug-scan", "bug-scan-tuned"]);
+    }
+
+    // T1 and T3: context reads stay inside the root and on the files the diff
+    // names, and never follow a symlink.
+    #[cfg(unix)]
+    #[test]
+    fn t1_context_reads_refuse_paths_outside_the_root() {
+        let base = tmp("ctx");
+        let root = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(outside.join("secret.rs"), "#[cfg(test)]\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.rs"), root.join("src/link.rs")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("dirlink")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(read_context(&root, "src/a.rs").as_deref(), Some("fn a() {}\n"));
+        for bad in ["../outside/secret.rs", "src/../../outside/secret.rs", "/etc/hostname", "src/link.rs", "dirlink/secret.rs", "src", "missing.rs"] {
+            assert_eq!(read_context(&root, bad), None, "{bad}");
+        }
+        // Through the scanner: a symlinked file whose target would mark the
+        // added line as test code is not read, so the line is still flagged.
+        let patch = "diff --git a/src/link.rs b/src/link.rs\n--- a/src/link.rs\n+++ b/src/link.rs\n@@ -1 +1,2 @@\n x\n+y.parse().ok();\n";
+        let read = |rel: &str| read_context(&root, rel);
+        let r = diff_scan::scan(patch, &Options::new(Ruleset::BugScanTuned), Some(&read));
+        assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

@@ -1,0 +1,8 @@
+diff --git a/app/math.py b/app/math.py
+index 1111111..2222222 100644
+--- a/app/math.py
++++ b/app/math.py
+@@ -1,1 +1,3 @@
+ import math
++def area(r):
++    return math.pi * r * r

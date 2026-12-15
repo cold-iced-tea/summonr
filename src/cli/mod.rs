@@ -1,4 +1,5 @@
 pub(crate) mod cantrip;
+pub(crate) mod checker;
 pub(crate) mod core;
 pub(crate) mod agent_warning;
 mod release_demo;

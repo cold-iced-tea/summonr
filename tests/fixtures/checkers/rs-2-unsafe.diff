@@ -1,0 +1,9 @@
+diff --git a/src/buf.rs b/src/buf.rs
+index 1111111..2222222 100644
+--- a/src/buf.rs
++++ b/src/buf.rs
+@@ -1,1 +1,4 @@
+ pub struct Buf;
++pub fn first(v: &[u8]) -> u8 {
++    unsafe { *v.get_unchecked(0) }
++}
