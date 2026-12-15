@@ -363,8 +363,9 @@ fn generation_layout_resolves_current_state_and_keeps_backups_and_lock_outside()
 
 #[test]
 fn ambiguous_or_mid_transition_home_is_refused_without_creating_db_or_key() {
-    // 1. H1 placeholder: mode-0000 regular-file placeholders at state/config refuse without creating DB or key.
-    let home1 = CliHome::new("summonr-r7-placeholder");
+    // 1. H1 / L1: mode-0000 regular-file placeholders at state/config refuse without creating DB or key.
+    //    Temp dir name intentionally omits "placeholder" so reverting util.rs:89-100 fails the assertion.
+    let home1 = CliHome::new("summonr-r8-nondir-entries");
     std::fs::write(home1.join("state"), b"").unwrap();
     std::fs::write(home1.join("config"), b"").unwrap();
     #[cfg(unix)]
@@ -375,9 +376,30 @@ fn ambiguous_or_mid_transition_home_is_refused_without_creating_db_or_key() {
     }
     let (code, body) = home1.run_json(&["identity"]);
     assert_ne!(code, 0, "{body}");
-    assert!(body["error"]["message"].as_str().unwrap_or("").contains("placeholder"), "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("non-directory placeholder"),
+        "{body}"
+    );
     assert!(!home1.join("state/summonr.db").exists());
     assert!(!home1.join("config/core.key").exists());
+
+    // 1b. L3: a read-only / root-owned home (0555) during restoring_home names the cause and rerun command.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let home_ro = CliHome::new("summonr-r8-ro-home");
+        std::fs::create_dir_all(home_ro.join("current/state")).unwrap();
+        std::fs::create_dir_all(home_ro.join("current/config")).unwrap();
+        std::fs::set_permissions(home_ro.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (code, body) = home_ro.run_json(&["identity"]);
+        std::fs::set_permissions(home_ro.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_ne!(code, 0, "{body}");
+        let msg = body["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("transition in progress") && msg.contains("upgrade-summonr.sh"), "{body}");
+    }
 
     // 2. Mixed home (both current/ and flat state/ or placeholder) refuses without guessing.
     let home2 = CliHome::new("summonr-r5-mixed");

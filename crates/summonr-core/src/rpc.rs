@@ -250,8 +250,22 @@ pub fn connect_cold_with_timeout(
             return Ok(client);
         }
         if start_guard.is_none() {
-            if let Ok(Some(g)) = crate::util::try_lock_file(&start_lock, true) {
-                start_guard = Some(g);
+            match crate::util::try_lock_file(&start_lock, true) {
+                Ok(Some(g)) => start_guard = Some(g),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let h = paths
+                        .home()
+                        .unwrap_or_else(|| paths.state.clone());
+                    return Err(RpcErr::new(
+                        "backend_unavailable",
+                        8,
+                        format!(
+                            "home {} is root-owned (transition in progress) or not writable ({e}); rerun upgrade-summonr.sh",
+                            h.display()
+                        ),
+                    ));
+                }
+                Ok(None) | Err(_) => {}
             }
         }
         if start_guard.is_some() && !core_lock_held(paths) {
