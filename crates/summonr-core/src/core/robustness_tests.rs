@@ -2236,6 +2236,77 @@ return: {{passed: "${{steps.t.output.passed}}", path: "${{steps.wt.output.path}}
 }
 
 #[test]
+fn p1_a_sandboxed_drill_refuses_commands_that_could_write_live_host_files() {
+    // Bob's repro: owner-configured write commands with `cwd` in a sandboxed
+    // file root, granted `hold: never`. Argument rewriting cannot confine a
+    // runtime `${param}`, a shell, or a second path after a confined prefix,
+    // so those commands must be refused in the sandbox; a fixed, confined
+    // command still runs, on the copy.
+    let base = crate::store::test_support::TempDir::new("summonr-sbcmd");
+    let lab = base.to_path_buf().join("lab");
+    let live = base.to_path_buf().join("live-out");
+    std::fs::create_dir_all(&lab).unwrap();
+    std::fs::create_dir_all(&live).unwrap();
+    let (lab_s, live_s) = (lab.to_str().unwrap(), live.to_str().unwrap());
+    let live_rel = live_s.trim_start_matches('/');
+    let h = Home::new(&format!(
+        r#"commands:
+  mark: {{program: touch, args: ["${{f}}"], cwd: {lab_s}, effect: write}}
+  colon: {{program: sh, args: ["-c", "IFS=:; for p in $0; do touch \"$p/colon-hit\"; done", "{lab_s}/nx:{live_s}"], cwd: {lab_s}, effect: write}}
+  shdot: {{program: sh, args: ["-c", "cd / && cd {live_rel} && touch shdot-hit"], cwd: {lab_s}, effect: write}}
+  multi: {{program: cp, args: ["--target-directory={live_s}", "{lab_s}/seed.txt"], cwd: {lab_s}, effect: write}}
+  pair: {{program: touch, args: ["{lab_s}/a:{live_s}/pair-hit"], cwd: {lab_s}, effect: write}}
+  inside: {{program: touch, args: ["inside-hit", "{lab_s}/inside-abs"], cwd: {lab_s}, effect: write}}
+  home: {{program: printenv, args: [HOME], cwd: {lab_s}, effect: write}}
+"#
+    ));
+    std::fs::write(lab.join("seed.txt"), "seed").unwrap();
+    for (cmd, params) in [
+        ("mark", json!({"f": format!("{live_s}/param-hit")})),
+        ("colon", json!({})),
+        ("shdot", json!({})),
+        ("multi", json!({})),
+        ("pair", json!({})),
+        ("inside", json!({})),
+        ("home", json!({})),
+    ] {
+        let name = format!("sb-{cmd}");
+        h.inscribe_def(
+            json!({"ritual": name, "reagents": {"cmd": {"select": ["write"]}, "file": {"select": ["write_text"]}},
+                   "requires": [{"reagent": "cmd", "action": "write", "on": {"command": cmd}},
+                                {"reagent": "file", "action": "write_text", "on": {"root": lab_s}}],
+                   "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": lab_s, "path": "ok.txt", "text": "ok"}},
+                             {"id": "c", "operation": "cmd.write", "arguments": {"command": cmd, "params": params}}],
+                   "return": {"out": "${steps.c.output.stdout}"}}),
+            false,
+        );
+        h.call("grant", json!({"ritual": name, "scopes": [{"reagent": "cmd", "select": ["write"]}], "on": {"command": cmd}, "hold": "never"})).unwrap();
+        h.call("grant", json!({"ritual": name, "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": lab_s}, "hold": "never"})).unwrap();
+        let d = h.root.join(format!("{name}.drill.yaml"));
+        std::fs::write(&d, format!("drill: {name}\nritual: {name}\nsandbox: temp\ncases:\n  - id: c1\n    expect: {{outcome: returned}}\n")).unwrap();
+        let out = h.call("drill", json!({"ritual": name, "against": d.to_str().unwrap(), "cwd": "/"})).unwrap();
+        let expect_ran = matches!(cmd, "inside" | "home");
+        assert_eq!(out["passed"], u64::from(expect_ran), "{cmd}: {out}");
+        if cmd == "home" {
+            // The command's HOME is inside the sandbox, not the live one.
+            let home = out["cases"][0]["result"]["out"].as_str().unwrap_or_default().trim().to_string();
+            assert!(
+                home.contains("summonr-sandbox-") && home.ends_with("/home"),
+                "a sandboxed command ran with HOME={home:?}"
+            );
+        }
+    }
+    let leaked: Vec<String> = std::fs::read_dir(&live)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(leaked.is_empty(), "a sandboxed drill wrote live host files: {leaked:?}");
+    // The confined command ran on the copy, never on the real root.
+    assert!(!lab.join("inside-hit").exists() && !lab.join("inside-abs").exists());
+    assert!(!lab.join("ok.txt").exists());
+}
+
+#[test]
 fn finally_removes_a_worktree_the_run_made_when_a_later_step_fails() {
     let fx = crate::git_fixture::fixture();
     let main = fx.main();

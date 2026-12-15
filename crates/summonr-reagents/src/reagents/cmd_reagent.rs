@@ -298,7 +298,7 @@ fn prepare_command<'a>(
         }
     }
 
-    let env = match (&cmd_cfg.env, cmd_cfg.env_optional.is_empty()) {
+    let mut env = match (&cmd_cfg.env, cmd_cfg.env_optional.is_empty()) {
         (None, true) => None,
         (names, _) => Some(resolve_env(
             cmd_name,
@@ -307,6 +307,15 @@ fn prepare_command<'a>(
             cfg,
         )?),
     };
+    if !cmd_cfg.env_set.is_empty() {
+        let mut vars = match env {
+            Some(vars) => vars,
+            None => crate::reagents::proc::allowlisted_env(&[], cfg)?,
+        };
+        vars.retain(|(k, _)| !cmd_cfg.env_set.iter().any(|(s, _)| s == k));
+        vars.extend(cmd_cfg.env_set.iter().cloned());
+        env = Some(vars);
+    }
     let stdin = stdin_param.map(|p| validated[p].clone());
     Ok(Prepared {
         name: cmd_name,
@@ -618,6 +627,7 @@ mod tests {
                 env_optional: Vec::new(),
                 stdin: None,
                 timeout_ms: None,
+                env_set: Vec::new(),
             },
         );
         commands.insert(
@@ -635,6 +645,7 @@ mod tests {
                 env_optional: Vec::new(),
                 stdin: None,
                 timeout_ms: None,
+                env_set: Vec::new(),
             },
         );
         commands.insert(
@@ -657,6 +668,7 @@ mod tests {
                 env_optional: Vec::new(),
                 stdin: None,
                 timeout_ms: None,
+                env_set: Vec::new(),
             },
         );
         Config {
