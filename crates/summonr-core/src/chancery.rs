@@ -23,6 +23,10 @@ use std::time::{Duration, Instant};
 pub const MAX_HEARSAY_DEPTH: usize = 32;
 pub const MAX_WRITS_LIST: usize = 512;
 pub const MAX_WRITS_RETURNED: usize = 16;
+/// Maximum byte length of an `@aspect` digest string passed to
+/// `marain::decode_aspect_line`. Over-cap inputs bypass the decoder and fall
+/// back to raw string comparison (Threat T3).
+pub const MAX_ASPECT_DECODE_BYTES: usize = marain::limits::MAX_ASPECT_COMPACT_BYTES;
 pub const DEFAULT_INQUEST_BUDGET: usize = 4;
 pub const MAX_INQUEST_BUDGET: usize = 8;
 pub const DEFAULT_INQUEST_TIMEOUT_MS: u64 = 5_000;
@@ -459,8 +463,60 @@ impl Writ {
     }
 }
 
+/// Returns `true` for Unicode invisible, zero-width, BiDi override,
+/// line/paragraph separator (`U+2028`/`U+2029`), soft-hyphen, filler,
+/// variation selector, and tag format characters. Mirrored character for
+/// character from scry's `validate_safe_label` (`scry-core/src/lib.rs`).
+pub fn is_invisible_or_bidi_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x115F..=0x1160
+            | 0x180B..=0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x206F
+            | 0x2800
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xFFF9..=0xFFFB
+            | 0xE0000..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// Returns `true` if `c` is a Unicode control character (`Cc`) or a disallowed
+/// invisible/BiDi/separator format character (mirroring scry's
+/// `validate_safe_label`).
+pub fn is_disallowed_aspect_char(c: char) -> bool {
+    c.is_control() || is_invisible_or_bidi_char(c)
+}
+
+/// Returns `true` if `s` contains any disallowed control, line/paragraph
+/// separator, BOM, zero-width, BiDi, or invisible character. Checked before
+/// any trimming at record and query time (Findings M1 / M1-r2).
+pub fn has_disallowed_aspect_char(s: &str) -> bool {
+    s.chars().any(is_disallowed_aspect_char)
+}
+
+/// Returns `true` if S7 redaction modifies `s` or if `s` already contains the
+/// S7 placeholder (`[REDACTED:S7]`). Tainted digests fail closed in precedent
+/// aspect matching so distinct secrets can never collide (Finding H1).
+pub fn is_aspect_digest_s7_tainted(s: &str) -> bool {
+    s.contains("[REDACTED:S7]") || redact_s7_text(s) != s
+}
+
 pub fn save_writ(state_dir: &Path, writ: &Writ) -> Result<PathBuf, RpcErr> {
     validate_record_id(&writ.writ_id, "writ")?;
+    if has_disallowed_aspect_char(&writ.aspect_digest) {
+        return Err(RpcErr::invalid(
+            "aspect_digest must not contain control or invisible/BiDi characters",
+        ));
+    }
     let clean = writ.clone().sanitized_for_storage();
     write_atomic_json(state_dir, "writs", &clean.writ_id, &clean)
 }
@@ -470,34 +526,79 @@ pub fn list_writs(state_dir: &Path) -> Result<Vec<Writ>, RpcErr> {
     Ok(items.into_iter().map(Writ::sanitized_for_read).collect())
 }
 
+/// Canonical value-comparison key for an `@aspect` digest (change-surface
+/// fingerprint).
+///
+/// Strings accepted by `marain::decode_aspect_line` (v0.3 or Marain-1) compare
+/// by full [`marain::AspectDigest`] value equality. Undecodable or over-cap
+/// strings fall back to trimmed raw text and never equal a decoded key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AspectKey {
+    Decoded(marain::AspectDigest),
+    Raw(String),
+}
+
+/// Decode an `@aspect` digest string into an [`AspectKey`] for value-based
+/// comparison, capping the raw UTF-8 byte length before trimming or invoking
+/// the decoder (Threat T3 / Finding H2 parity with scry).
+pub fn aspect_key(s: &str) -> AspectKey {
+    let trimmed = s.trim();
+    if s.len() <= MAX_ASPECT_DECODE_BYTES {
+        if let Ok(decoded) = marain::decode_aspect_line(trimmed) {
+            return AspectKey::Decoded(decoded);
+        }
+    }
+    AspectKey::Raw(trimmed.to_string())
+}
+
 /// Deterministic `<10 ms` precedent lookup matching `aspect_digest` and/or
 /// `threshold` against `state/writs/`. Always S7-redacts every returned `Writ`
 /// on read before surfacing into `petition-brief/1` `layer0.writs`.
+///
+/// Fails closed on S7-tainted or `[REDACTED:S7]` digests (Finding H1) and
+/// rejects control characters in the query with `invalid_input` (Finding M1).
 pub fn match_writs(
     state_dir: &Path,
     aspect_digest: Option<&str>,
     threshold: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Writ>, RpcErr> {
-    let all = list_writs(state_dir)?;
-    let aspect_q = aspect_digest.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw_q) = aspect_digest {
+        if has_disallowed_aspect_char(raw_q) {
+            return Err(RpcErr::invalid(
+                "aspect_digest must not contain control or invisible/BiDi characters",
+            ));
+        }
+    }
+    let raw_all: Vec<Writ> = list_json_files(state_dir, "writs", None, MAX_WRITS_LIST)?;
+    let aspect_q = aspect_digest.and_then(|raw_q| {
+        if raw_q.trim().is_empty() || is_aspect_digest_s7_tainted(raw_q) {
+            None
+        } else {
+            Some(aspect_key(raw_q))
+        }
+    });
     let thresh_q = threshold.map(str::trim).filter(|s| !s.is_empty());
 
     let mut scored: Vec<(u8, i64, Writ)> = Vec::new();
-    for w in all {
+    for w in raw_all {
         let mut score = 0u8;
-        if let Some(aq) = aspect_q {
-            if w.aspect_digest == aq {
+        if let Some(ref aq) = aspect_q {
+            if !has_disallowed_aspect_char(&w.aspect_digest)
+                && !is_aspect_digest_s7_tainted(&w.aspect_digest)
+                && &aspect_key(&w.aspect_digest) == aq
+            {
                 score += 2;
             }
         }
+        let clean = w.sanitized_for_read();
         if let Some(tq) = thresh_q {
-            if !w.threshold.is_empty() && w.threshold == tq {
+            if !clean.threshold.is_empty() && clean.threshold == tq {
                 score += 1;
             }
         }
         if score > 0 {
-            scored.push((score, w.decided_at, w.sanitized_for_read()));
+            scored.push((score, clean.decided_at, clean));
         }
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -1145,6 +1246,10 @@ pub fn petition_aspect_digest(ritual: &str, operation: &str, effect: &str, args:
 }
 
 /// Helper to create a `Writ` from an owner petition decision.
+///
+/// Validates `aspect_digest` with [`has_disallowed_aspect_char`] before S7
+/// redaction so control or invisible/BiDi characters are refused with
+/// `invalid_input` rather than silently stripped (Finding L2-r3).
 pub fn build_writ(
     writ_id: String,
     ruling: WritRuling,
@@ -1152,8 +1257,13 @@ pub fn build_writ(
     threshold: String,
     rationale_summary: String,
     petition_id: String,
-) -> Writ {
-    Writ {
+) -> Result<Writ, RpcErr> {
+    if has_disallowed_aspect_char(&aspect_digest) {
+        return Err(RpcErr::invalid(
+            "aspect_digest must not contain control or invisible/BiDi characters",
+        ));
+    }
+    Ok(Writ {
         writ_id,
         ruling,
         aspect_digest: redact_s7_text(&aspect_digest),
@@ -1161,5 +1271,708 @@ pub fn build_writ(
         rationale_summary: redact_s7_text(&rationale_summary),
         petition_id: redact_s7_text(&petition_id),
         decided_at: now_ms(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use marain::{encode_aspect_compact, encode_aspect_compact_v1, AspectDigest};
+
+    fn temp_state_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "summonr-chancery-aspect-{label}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp state dir");
+        dir
+    }
+
+    fn sample_digest(sigils: &[&str], taint: &[&str], motifs: &[&str], truncated: bool) -> AspectDigest {
+        AspectDigest {
+            sigils: sigils.iter().map(|s| (*s).to_string()).collect(),
+            taint: taint.iter().map(|s| (*s).to_string()).collect(),
+            motifs: motifs.iter().map(|s| (*s).to_string()).collect(),
+            truncated,
+        }
+    }
+
+    /// T1: Property test that distinct `AspectDigest` values always produce
+    /// distinct `AspectKey` values across v0.3 and Marain-1 encodings, and
+    /// that dropping or altering any single field changes the key.
+    #[test]
+    fn t1_distinct_aspect_digests_stay_distinct_property() {
+        let sigil_pool = [
+            vec!["fn:auth"],
+            vec!["fn:auth", "fn:verify"],
+            vec!["fn:verify", "fn:auth"],
+            vec!["fn:login"],
+            vec![],
+        ];
+        let taint_pool = [
+            vec!["source"],
+            vec!["source", "sink"],
+            vec!["guard"],
+            vec![],
+        ];
+        let motif_pool = [
+            vec!["a1b2c3d4"],
+            vec!["a1b2c3d4", "e5f60718"],
+            vec!["deadbeef"],
+            vec![],
+        ];
+
+        let mut corpus: Vec<(AspectDigest, String, String)> = Vec::new();
+        for sigs in &sigil_pool {
+            for taints in &taint_pool {
+                for motifs in &motif_pool {
+                    for truncated in [false, true] {
+                        let d = sample_digest(sigs, taints, motifs, truncated);
+                        let Ok(v03) = encode_aspect_compact(&d) else {
+                            continue;
+                        };
+                        let Ok(v1) = encode_aspect_compact_v1(&d) else {
+                            continue;
+                        };
+                        assert_ne!(
+                            v03, v1,
+                            "v0.3 and Marain-1 encodings should differ in wire text"
+                        );
+                        let k_v03 = aspect_key(&v03);
+                        let k_v1 = aspect_key(&v1);
+                        assert_eq!(k_v03, AspectKey::Decoded(d.clone()));
+                        assert_eq!(k_v03, k_v1);
+                        corpus.push((d, v03, v1));
+                    }
+                }
+            }
+        }
+        assert!(
+            corpus.len() >= 100,
+            "expected substantial corpus, got {}",
+            corpus.len()
+        );
+
+        for (i, (da, v03_a, v1_a)) in corpus.iter().enumerate() {
+            let ka03 = aspect_key(v03_a);
+            let ka1 = aspect_key(v1_a);
+            for (j, (db, v03_b, v1_b)) in corpus.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                assert_ne!(da, db, "corpus entries must be distinct");
+                let kb03 = aspect_key(v03_b);
+                let kb1 = aspect_key(v1_b);
+                assert_ne!(ka03, kb03, "T1 false match (v0.3 vs v0.3) for {da:?} vs {db:?}");
+                assert_ne!(ka1, kb1, "T1 false match (v1 vs v1) for {da:?} vs {db:?}");
+                assert_ne!(ka03, kb1, "T1 false match (v0.3 vs v1) for {da:?} vs {db:?}");
+                assert_ne!(ka1, kb03, "T1 false match (v1 vs v0.3) for {da:?} vs {db:?}");
+            }
+        }
+    }
+
+    /// T2: Malformed `@aspect` strings fall back to `AspectKey::Raw`, never
+    /// equal a decoded key, and never wildcard-match another malformed string.
+    #[test]
+    fn t2_malformed_aspect_falls_back_to_raw_only() {
+        let valid = sample_digest(&["fn:auth"], &["guard"], &["a1b2c3d4"], false);
+        let valid_v03 = encode_aspect_compact(&valid).expect("encode v0.3");
+        let valid_v1 = encode_aspect_compact_v1(&valid).expect("encode v1");
+        let decoded_key = aspect_key(&valid_v03);
+        assert_eq!(decoded_key, aspect_key(&valid_v1));
+        assert!(matches!(decoded_key, AspectKey::Decoded(_)));
+
+        let malformed_cases = [
+            "@aspect sig=[unclosed",
+            "@aspect sig=[fn:auth] sig=[fn:auth]",
+            "@aspect unknown=[fn:auth]",
+            "@aspect sig=[fn:auth]\nextra",
+            "not-an-aspect-line",
+            "deadbeef01234567",
+        ];
+
+        for (idx, bad) in malformed_cases.iter().enumerate() {
+            let key = aspect_key(bad);
+            assert_eq!(
+                key,
+                AspectKey::Raw(bad.trim().to_string()),
+                "malformed input `{bad}` must stay raw"
+            );
+            assert_ne!(
+                key, decoded_key,
+                "malformed input `{bad}` must never match a decoded key"
+            );
+            // Trimmed identical malformed string matches itself only.
+            assert_eq!(key, aspect_key(&format!("  {bad}  ")));
+            for (other_idx, other_bad) in malformed_cases.iter().enumerate() {
+                if idx != other_idx {
+                    assert_ne!(
+                        key,
+                        aspect_key(other_bad),
+                        "distinct malformed inputs `{bad}` and `{other_bad}` must not match"
+                    );
+                }
+            }
+        }
+
+        // End-to-end through match_writs: malformed query must not match a
+        // decoded writ or a different malformed writ.
+        let dir = temp_state_dir("t2");
+        let w_valid = build_writ(
+            "writ-valid".into(),
+            WritRuling::Permit,
+            valid_v03,
+            "r:op".into(),
+            "ok".into(),
+            "pet-1".into(),
+        )
+        .expect("build valid writ");
+        let w_bad = build_writ(
+            "writ-bad".into(),
+            WritRuling::Deny,
+            malformed_cases[0].into(),
+            "r:op".into(),
+            "bad".into(),
+            "pet-2".into(),
+        )
+        .expect("build bad writ");
+        save_writ(&dir, &w_valid).expect("save valid writ");
+        save_writ(&dir, &w_bad).expect("save bad writ");
+
+        let hits = match_writs(&dir, Some(malformed_cases[0]), None, 10).expect("match bad");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].writ_id, "writ-bad");
+
+        let other_hits =
+            match_writs(&dir, Some(malformed_cases[1]), None, 10).expect("match other bad");
+        assert!(other_hits.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T3: Over-cap aspect strings bypass the decoder and are treated as raw.
+    #[test]
+    fn t3_over_cap_aspect_bypasses_decoder_as_raw() {
+        let valid = sample_digest(&["fn:a"], &["guard"], &["01234567"], false);
+        let valid_v03 = encode_aspect_compact(&valid).expect("encode v0.3");
+        assert!(valid_v03.len() <= MAX_ASPECT_DECODE_BYTES);
+        assert!(matches!(aspect_key(&valid_v03), AspectKey::Decoded(_)));
+
+        // Padding a valid @aspect line past MAX_ASPECT_DECODE_BYTES forces raw
+        // fallback before the decoder is ever invoked, so it never matches the
+        // decoded key.
+        let pad_len = MAX_ASPECT_DECODE_BYTES + 1 - valid_v03.len();
+        let over_cap_padded = format!("{}{}", " ".repeat(pad_len), valid_v03);
+        assert_eq!(over_cap_padded.len(), MAX_ASPECT_DECODE_BYTES + 1);
+        let padded_key = aspect_key(&over_cap_padded);
+        assert_eq!(padded_key, AspectKey::Raw(valid_v03.clone()));
+        assert_ne!(padded_key, aspect_key(&valid_v03));
+
+        // Huge hostile payload (100 KB) stays raw and completes cleanly.
+        let huge = format!("@aspect sig=[{}]", "a".repeat(100_000));
+        let huge_key = aspect_key(&huge);
+        assert_eq!(huge_key, AspectKey::Raw(huge.clone()));
+        assert_ne!(huge_key, aspect_key(&valid_v03));
+
+        let dir = temp_state_dir("t3");
+        let w_valid = build_writ(
+            "writ-valid".into(),
+            WritRuling::Permit,
+            valid_v03,
+            "r:op".into(),
+            "ok".into(),
+            "pet-1".into(),
+        )
+        .expect("build valid writ");
+        save_writ(&dir, &w_valid).expect("save valid writ");
+
+        let hits = match_writs(&dir, Some(&huge), None, 10).expect("match huge");
+        assert!(hits.is_empty());
+        let padded_hits =
+            match_writs(&dir, Some(&over_cap_padded), None, 10).expect("match padded");
+        assert!(padded_hits.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T4: Mixed v0.3 / Marain-1 writ store matches in both directions while
+    /// keeping the stored and returned `aspect_digest` strings untouched.
+    #[test]
+    fn t4_mixed_v03_and_marain1_writs_match_both_directions() {
+        let dir = temp_state_dir("t4");
+        let surface_a = sample_digest(&["fn:auth", "fn:verify"], &["guard"], &["a1b2c3d4"], false);
+        let surface_b = sample_digest(&["fn:pay"], &["source", "sink"], &["deadbeef"], true);
+        let surface_c = sample_digest(&["fn:other"], &[], &["11223344"], false);
+
+        let a_v03 = encode_aspect_compact(&surface_a).expect("encode a v0.3");
+        let a_v1 = encode_aspect_compact_v1(&surface_a).expect("encode a v1");
+        let b_v03 = encode_aspect_compact(&surface_b).expect("encode b v0.3");
+        let b_v1 = encode_aspect_compact_v1(&surface_b).expect("encode b v1");
+        let c_v03 = encode_aspect_compact(&surface_c).expect("encode c v0.3");
+        let hex_digest = petition_aspect_digest("r", "op", "read", &json!({"k": "v"}));
+
+        assert_ne!(a_v03, a_v1);
+        assert_ne!(b_v03, b_v1);
+
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-a-v03".into(),
+                WritRuling::Permit,
+                a_v03.clone(),
+                "r:a".into(),
+                "stored v0.3".into(),
+                "pet-a".into(),
+            )
+            .expect("build writ-a-v03"),
+        )
+        .expect("save writ-a-v03");
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-b-v1".into(),
+                WritRuling::Deny,
+                b_v1.clone(),
+                "r:b".into(),
+                "stored v1".into(),
+                "pet-b".into(),
+            )
+            .expect("build writ-b-v1"),
+        )
+        .expect("save writ-b-v1");
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-c-v03".into(),
+                WritRuling::Emend,
+                c_v03,
+                "r:c".into(),
+                "other".into(),
+                "pet-c".into(),
+            )
+            .expect("build writ-c-v03"),
+        )
+        .expect("save writ-c-v03");
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-hex".into(),
+                WritRuling::Permit,
+                hex_digest.clone(),
+                "r:hex".into(),
+                "petition sha256".into(),
+                "pet-hex".into(),
+            )
+            .expect("build writ-hex"),
+        )
+        .expect("save writ-hex");
+
+        // Direction 1: stored as v0.3, queried as Marain-1.
+        let hits_a = match_writs(&dir, Some(&a_v1), None, 10).expect("query a with v1");
+        assert_eq!(hits_a.len(), 1);
+        assert_eq!(hits_a[0].writ_id, "writ-a-v03");
+        assert_eq!(
+            hits_a[0].aspect_digest, a_v03,
+            "stored/displayed v0.3 string must remain unchanged"
+        );
+
+        // Direction 2: stored as Marain-1, queried as v0.3.
+        let hits_b = match_writs(&dir, Some(&b_v03), None, 10).expect("query b with v0.3");
+        assert_eq!(hits_b.len(), 1);
+        assert_eq!(hits_b[0].writ_id, "writ-b-v1");
+        assert_eq!(
+            hits_b[0].aspect_digest, b_v1,
+            "stored/displayed Marain-1 string must remain unchanged"
+        );
+
+        // Legacy SHA-256 hex digest from petition_aspect_digest still matches.
+        let hits_hex = match_writs(&dir, Some(&hex_digest), None, 10).expect("query hex");
+        assert_eq!(hits_hex.len(), 1);
+        assert_eq!(hits_hex[0].writ_id, "writ-hex");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H1: Fail closed when S7 redaction changes a digest (stored or queried)
+    /// or when a digest contains `[REDACTED:S7]`. Stored text remains S7-redacted,
+    /// and tainted digests never match any precedent.
+    #[test]
+    fn h1_s7_tainted_and_placeholder_digests_fail_closed() {
+        let dir = temp_state_dir("h1");
+        let stored_v03 =
+            r#"@aspect sig=["fn sk-live-secret9876543210"] taint=[guard] motif=[cafebabe]"#;
+        let query_same_v1 = r#"@aspect ["fn sk-live-secret9876543210"] [guard] [cafebabe]"#;
+        let query_diff_v1 = r#"@aspect ["fn sk-live-secret9876543211"] [guard] [cafebabe]"#;
+        let query_placeholder_v1 = r#"@aspect ["fn [REDACTED:S7]"] [guard] [cafebabe]"#;
+
+        let writ_aspect = build_writ(
+            "writ-h1-aspect".into(),
+            WritRuling::Permit,
+            stored_v03.into(),
+            "r:h1-aspect".into(),
+            "aspect secret".into(),
+            "pet-h1-1".into(),
+        )
+        .expect("build writ-h1-aspect");
+        assert!(writ_aspect.aspect_digest.contains("[REDACTED:S7]"));
+        assert!(!writ_aspect.aspect_digest.contains("sk-live-secret9876543210"));
+        save_writ(&dir, &writ_aspect).expect("save writ-h1-aspect");
+
+        for q in [stored_v03, query_same_v1, query_diff_v1, query_placeholder_v1] {
+            let hits = match_writs(&dir, Some(q), None, 10).expect("match_writs");
+            assert!(
+                hits.is_empty(),
+                "H1 fail-closed: S7-tainted or placeholder query `{q}` must return 0 hits, got {hits:?}"
+            );
+        }
+
+        // Raw secret digest also fails closed while staying S7-redacted on disk.
+        let unredacted_raw = "aspect-sk-live-secret1234567890";
+        let writ_raw = build_writ(
+            "writ-h1-raw".into(),
+            WritRuling::Deny,
+            unredacted_raw.into(),
+            "r:h1-raw".into(),
+            "raw secret".into(),
+            "pet-h1-2".into(),
+        )
+        .expect("build writ-h1-raw");
+        assert!(writ_raw.aspect_digest.contains("[REDACTED:S7]"));
+        assert!(!writ_raw.aspect_digest.contains("sk-live-secret1234567890"));
+        save_writ(&dir, &writ_raw).expect("save writ-h1-raw");
+
+        assert!(
+            match_writs(&dir, Some(unredacted_raw), None, 10)
+                .expect("match raw secret")
+                .is_empty()
+        );
+        assert!(
+            match_writs(&dir, Some("aspect-[REDACTED:S7]"), None, 10)
+                .expect("match raw placeholder")
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H2: Cap parity with scry — test raw UTF-8 byte length before any trimming
+    /// using the four cross-repo mismatch vectors.
+    #[test]
+    fn h2_pre_trim_cap_parity_with_scry_mismatch_vectors() {
+        let a = "@aspect sig=[a] taint=[] motif=[]";
+        let b = "@aspect [a] [] []";
+        let c = "@aspect sig=[fn:a] taint=[guard] motif=[01234567]";
+
+        let v1_118_spaces_a = format!("{}{a}", " ".repeat(118));
+        let v2_spaces_c_151 = format!("{}{c}", " ".repeat(151 - c.len()));
+        let v3_b_134_spaces = format!("{b}{}", " ".repeat(134));
+        let v4_45_emspace_b = format!("{}{b}", "\u{2003}".repeat(45));
+
+        assert_eq!(v1_118_spaces_a.len(), 151);
+        assert_eq!(v2_spaces_c_151.len(), 151);
+        assert_eq!(v3_b_134_spaces.len(), 151);
+        assert_eq!(v4_45_emspace_b.len(), 152);
+
+        assert_eq!(aspect_key(&v1_118_spaces_a), AspectKey::Raw(a.to_string()));
+        assert_eq!(aspect_key(&v2_spaces_c_151), AspectKey::Raw(c.to_string()));
+        assert_eq!(aspect_key(&v3_b_134_spaces), AspectKey::Raw(b.to_string()));
+        assert_eq!(aspect_key(&v4_45_emspace_b), AspectKey::Raw(b.to_string()));
+
+        // Exact 150-byte padded inputs still decode.
+        let a_150 = format!("{}{a}", " ".repeat(150 - a.len()));
+        let b_150 = format!("{b}{}", " ".repeat(150 - b.len()));
+        assert_eq!(a_150.len(), 150);
+        assert_eq!(b_150.len(), 150);
+        assert_eq!(aspect_key(&a_150), aspect_key(a));
+        assert_eq!(aspect_key(&b_150), aspect_key(a));
+        assert!(matches!(aspect_key(&a_150), AspectKey::Decoded(_)));
+
+        let dir = temp_state_dir("h2");
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-h2-a".into(),
+                WritRuling::Permit,
+                a.into(),
+                "r:h2-a".into(),
+                "a".into(),
+                "pet-h2-a".into(),
+            )
+            .expect("build a"),
+        )
+        .expect("save a");
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-h2-c".into(),
+                WritRuling::Permit,
+                c.into(),
+                "r:h2-c".into(),
+                "c".into(),
+                "pet-h2-c".into(),
+            )
+            .expect("build c"),
+        )
+        .expect("save c");
+
+        // Unpadded B and 150-byte padded B match A.
+        assert_eq!(match_writs(&dir, Some(b), None, 10).unwrap().len(), 1);
+        assert_eq!(match_writs(&dir, Some(&b_150), None, 10).unwrap().len(), 1);
+
+        // All four over-cap mismatch vectors stay raw and return 0 hits.
+        for vec_q in [
+            &v1_118_spaces_a,
+            &v2_spaces_c_151,
+            &v3_b_134_spaces,
+            &v4_45_emspace_b,
+        ] {
+            let hits = match_writs(&dir, Some(vec_q), None, 10).expect("match_writs");
+            assert!(
+                hits.is_empty(),
+                "H2 over-cap padded query (len={}) must not match decoded writ",
+                vec_q.len()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M1: Aspect digests containing any control character are refused with
+    /// `invalid_input` at record time and query time, never silently stripped.
+    #[test]
+    fn m1_control_characters_refused_at_record_and_query_time() {
+        let dir = temp_state_dir("m1");
+        let a = "@aspect sig=[a] taint=[] motif=[]";
+        let b = "@aspect [a] [] []";
+        let b_with_nul = "@aspect [a] [] []\0";
+        let b_with_lf = "@aspect [a] [] []\n";
+        let b_with_tab = "\t@aspect [a] [] []";
+        let b_with_c1 = "@aspect [a] [] []\u{0085}";
+
+        // Record time: save_writ refuses any control character with invalid_input.
+        for bad in [b_with_nul, b_with_lf, b_with_tab, b_with_c1] {
+            let w = Writ {
+                writ_id: "writ-m1-bad".into(),
+                ruling: WritRuling::Permit,
+                aspect_digest: bad.into(),
+                threshold: "r:m1".into(),
+                rationale_summary: "bad".into(),
+                petition_id: "pet-m1".into(),
+                decided_at: now_ms(),
+            };
+            let err = save_writ(&dir, &w).expect_err("save_writ must refuse control chars");
+            assert_eq!(err.code, "invalid_input");
+        }
+
+        // Store valid A, then query with control-bearing B (no threshold).
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-m1-a".into(),
+                WritRuling::Permit,
+                a.into(),
+                "r:m1".into(),
+                "ok".into(),
+                "pet-m1-a".into(),
+            )
+            .expect("build valid A"),
+        )
+        .expect("save valid A");
+
+        for bad in [b_with_nul, b_with_lf, b_with_tab, b_with_c1] {
+            let err =
+                match_writs(&dir, Some(bad), None, 10).expect_err("match_writs must refuse control chars");
+            assert_eq!(err.code, "invalid_input");
+        }
+
+        // Even if a JSON file on disk has a raw control char in aspect_digest,
+        // match_writs must not silently strip it into a decoded match.
+        let disk_dir = temp_state_dir("m1-disk");
+        let raw_writ = Writ {
+            writ_id: "writ-m1-disk".into(),
+            ruling: WritRuling::Permit,
+            aspect_digest: b_with_nul.into(),
+            threshold: "r:m1".into(),
+            rationale_summary: "disk".into(),
+            petition_id: "pet-m1-disk".into(),
+            decided_at: now_ms(),
+        };
+        write_atomic_json(&disk_dir, "writs", &raw_writ.writ_id, &raw_writ)
+            .expect("write raw json");
+        assert!(
+            match_writs(&disk_dir, Some(b), None, 10)
+                .expect("query clean B")
+                .is_empty()
+        );
+        assert!(
+            match_writs(&disk_dir, Some(a), None, 10)
+                .expect("query clean A")
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    /// M1-r2 parity test: verifies `is_disallowed_aspect_char` matches scry's
+    /// `validate_safe_label` character-for-character across all 1,112,064
+    /// Unicode scalar values, and pins the exact set size so any divergence on
+    /// either side fails this test immediately.
+    #[test]
+    fn m1_r2_disallowed_aspect_char_matches_scry_validate_safe_label_parity() {
+        // Mirror of scry-core/src/lib.rs (`is_invisible_or_bidi_char` +
+        // `validate_safe_label`, rev b26b32a).
+        const SCRY_RANGES: &[(u32, u32)] = &[
+            (0x0000, 0x001F),   // C0 controls
+            (0x007F, 0x009F),   // DEL + C1 controls
+            (0x00AD, 0x00AD),   // soft hyphen
+            (0x034F, 0x034F),   // combining grapheme joiner
+            (0x061C, 0x061C),   // Arabic letter mark
+            (0x115F, 0x1160),   // Hangul fillers
+            (0x180B, 0x180E),   // Mongolian free variation selectors + vowel sep
+            (0x200B, 0x200F),   // zero-width space/joiners + LRM/RLM
+            (0x2028, 0x202E),   // line/paragraph separators + BiDi overrides
+            (0x2060, 0x206F),   // word joiner + invisible ops + BiDi isolates
+            (0x2800, 0x2800),   // Braille pattern blank
+            (0x3164, 0x3164),   // Hangul filler
+            (0xFE00, 0xFE0F),   // variation selectors 1..16
+            (0xFEFF, 0xFEFF),   // BOM / ZWNBSP
+            (0xFFA0, 0xFFA0),   // halfwidth Hangul filler
+            (0xFFF9, 0xFFFB),   // interlinear annotation controls
+            (0xE0000, 0xE007F), // Unicode tag characters
+            (0xE0100, 0xE01EF), // variation selectors supplement
+        ];
+        let scry_refuses = |c: char| -> bool {
+            let cp = c as u32;
+            SCRY_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
+        };
+
+        let expected_count: usize = SCRY_RANGES
+            .iter()
+            .map(|&(lo, hi)| (hi - lo + 1) as usize)
+            .sum();
+        let mut actual_count = 0usize;
+
+        for cp in 0x0000u32..=0x10FFFFu32 {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let ours = is_disallowed_aspect_char(ch);
+            let scrys = scry_refuses(ch);
+            assert_eq!(
+                ours, scrys,
+                "parity mismatch at U+{cp:04X}: summonr={ours}, scry={scrys}"
+            );
+            if ours {
+                actual_count += 1;
+            }
+        }
+        assert_eq!(
+            actual_count, expected_count,
+            "total disallowed scalar count drifted from scry validate_safe_label"
+        );
+    }
+
+    /// M1-r2 regression test: `"@aspect [a] [] [] "` followed by U+2028 (and
+    /// leading/trailing U+2028/U+2029, BOM, zero-width, BiDi, soft hyphen)
+    /// must be refused with `invalid_input` before any trimming. On 5117460,
+    /// `trim()` stripped U+2028/U+2029 and returned a false decoded match.
+    #[test]
+    fn m1_r2_trailing_u2028_and_invisible_bidi_refused_before_trim() {
+        let dir = temp_state_dir("m1-r2");
+        let a = "@aspect sig=[a] taint=[] motif=[]";
+        let b = "@aspect [a] [] []";
+
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-m1r2-a".into(),
+                WritRuling::Permit,
+                a.into(),
+                "r:m1r2".into(),
+                "clean".into(),
+                "pet-m1r2-a".into(),
+            )
+            .expect("build clean A"),
+        )
+        .expect("save clean A");
+
+        let disallowed_samples = [
+            "@aspect [a] [] [] \u{2028}", // exact round 2 regression vector
+            "@aspect [a] [] []\u{2028}",
+            "\u{2029}@aspect [a] [] []",
+            "\u{FEFF}@aspect [a] [] []",
+            "@aspect [a] [] []\u{200B}",
+            "@aspect [a] [] []\u{202E}",
+            "@aspect [a] [] []\u{2066}",
+            "@aspect [a] [] []\u{061C}",
+            "@aspect [a] [] []\u{00AD}",
+            "@aspect [a] [] []\u{FE0F}",
+            "@aspect [a] [] []\u{E0001}",
+        ];
+
+        for bad in disallowed_samples {
+            let q_err = match_writs(&dir, Some(bad), None, 10)
+                .expect_err("match_writs must refuse U+2028/invisible/BiDi before trim");
+            assert_eq!(q_err.code, "invalid_input", "query `{bad:?}`");
+
+            let w = Writ {
+                writ_id: "writ-m1r2-bad".into(),
+                ruling: WritRuling::Permit,
+                aspect_digest: bad.into(),
+                threshold: "r:m1r2".into(),
+                rationale_summary: "bad".into(),
+                petition_id: "pet-m1r2".into(),
+                decided_at: now_ms(),
+            };
+            let s_err = save_writ(&dir, &w)
+                .expect_err("save_writ must refuse U+2028/invisible/BiDi before trim");
+            assert_eq!(s_err.code, "invalid_input", "record `{bad:?}`");
+        }
+
+        // Raw JSON file on disk with trailing U+2028 must not match clean A/B.
+        let disk_dir = temp_state_dir("m1-r2-disk");
+        let raw_writ = Writ {
+            writ_id: "writ-m1r2-disk".into(),
+            ruling: WritRuling::Permit,
+            aspect_digest: "@aspect [a] [] [] \u{2028}".into(),
+            threshold: "r:m1r2".into(),
+            rationale_summary: "disk".into(),
+            petition_id: "pet-m1r2-disk".into(),
+            decided_at: now_ms(),
+        };
+        write_atomic_json(&disk_dir, "writs", &raw_writ.writ_id, &raw_writ)
+            .expect("write raw json");
+        assert!(match_writs(&disk_dir, Some(b), None, 10).unwrap().is_empty());
+        assert!(match_writs(&disk_dir, Some(a), None, 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    /// L2-r3 regression test: `build_writ` must refuse disallowed control and
+    /// invisible/BiDi characters BEFORE running `redact_s7_text` so NUL and
+    /// C0/C1 controls cannot be silently stripped into a clean writ.
+    #[test]
+    fn l2_r3_build_writ_refuses_disallowed_chars_before_redaction() {
+        for bad in [
+            "@aspect [a] [] []\0",
+            "@aspect [a] [] []\u{0001}",
+            "@aspect [a] [] []\u{007F}",
+            "@aspect [a] [] [] \u{2028}",
+            "\u{FEFF}@aspect [a] [] []",
+        ] {
+            let err = build_writ(
+                "writ-l2r3-bad".into(),
+                WritRuling::Permit,
+                bad.into(),
+                "r:op".into(),
+                "probe".into(),
+                "pet-l2r3".into(),
+            )
+            .expect_err("build_writ must refuse disallowed chars before S7 redaction");
+            assert_eq!(err.code, "invalid_input", "input `{bad:?}`");
+        }
     }
 }

@@ -13,10 +13,11 @@
 use super::*;
 use crate::chancery::{
     build_writ, collect_tally_ids_from_value, encode_receipt_binding, enforce_forbid_hearsay,
-    list_writs, match_writs, petition_aspect_digest, receipt_key, run_inquest_tribunal, save_writ,
+    has_disallowed_aspect_char, list_writs, match_writs, petition_aspect_digest, receipt_key,
+    run_inquest_tribunal, save_writ,
     InquestCheckSpec, InquestRunner, PetitionBriefInquest, PetitionBriefLayer0, RealInquestRunner,
     TallyKind, TribunalClaim, Writ, WritRuling, DEFAULT_INQUEST_BUDGET, DEFAULT_INQUEST_TIMEOUT_MS,
-    MAX_INQUEST_BUDGET, MAX_INQUEST_TIMEOUT_MS, MAX_WRITS_RETURNED,
+    MAX_ASPECT_DECODE_BYTES, MAX_INQUEST_BUDGET, MAX_INQUEST_TIMEOUT_MS, MAX_WRITS_RETURNED,
 };
 use crate::sidecar::{redact_s7_text, validate_record_id};
 
@@ -39,8 +40,17 @@ impl requests::Validate for WritRecordReq {
         if let Some(id) = &self.writ_id {
             validate_record_id(id, "writ").map_err(|e| e.message)?;
         }
-        if self.aspect_digest.trim().is_empty() || self.aspect_digest.len() > 128 {
-            return Err("aspect_digest must be nonempty and at most 128 bytes".into());
+        if has_disallowed_aspect_char(&self.aspect_digest) {
+            return Err(
+                "aspect_digest must not contain control or invisible/BiDi characters".into(),
+            );
+        }
+        if self.aspect_digest.trim().is_empty()
+            || self.aspect_digest.len() > MAX_ASPECT_DECODE_BYTES
+        {
+            return Err(format!(
+                "aspect_digest must be nonempty and at most {MAX_ASPECT_DECODE_BYTES} bytes"
+            ));
         }
         if self.petition_id.trim().is_empty() || self.petition_id.len() > 128 {
             return Err("petition_id must be nonempty and at most 128 bytes".into());
@@ -62,6 +72,15 @@ struct WritMatchReq {
 
 impl requests::Validate for WritMatchReq {
     fn validate(&self) -> Result<(), String> {
+        if self
+            .aspect_digest
+            .as_deref()
+            .is_some_and(has_disallowed_aspect_char)
+        {
+            return Err(
+                "aspect_digest must not contain control or invisible/BiDi characters".into(),
+            );
+        }
         if self.aspect_digest.as_deref().unwrap_or("").trim().is_empty()
             && self.threshold.as_deref().unwrap_or("").trim().is_empty()
         {
@@ -140,7 +159,7 @@ impl Core {
             threshold,
             rationale_summary.to_string(),
             pet.id.clone(),
-        );
+        )?;
         save_writ(&self.paths.state, &writ)?;
         Ok(())
     }
@@ -194,7 +213,7 @@ impl Core {
             req.threshold,
             req.rationale_summary,
             req.petition_id,
-        )
+        )?
         .sanitized_for_storage();
         save_writ(&self.paths.state, &writ)?;
         self.record_audit(
@@ -504,5 +523,50 @@ impl Core {
             format!("{} {}", pet.ritual, pet.operation)
         };
         redact_s7_text(&raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::requests::Validate;
+
+    #[test]
+    fn m1_rpc_validators_refuse_control_characters_in_aspect_digest() {
+        for bad in [
+            "@aspect [a] [] []\0",
+            "@aspect [a] [] []\n",
+            "\t@aspect [a] [] []",
+            "@aspect [a] [] []\u{0085}",
+            "@aspect [a] [] [] \u{2028}",
+            "\u{2029}@aspect [a] [] []",
+            "\u{FEFF}@aspect [a] [] []",
+            "@aspect [a] [] []\u{200B}",
+            "@aspect [a] [] []\u{202E}",
+            "@aspect [a] [] []\u{00AD}",
+        ] {
+            let rec = WritRecordReq {
+                writ_id: None,
+                ruling: WritRuling::Permit,
+                aspect_digest: bad.to_string(),
+                threshold: "r:op".to_string(),
+                rationale_summary: "ok".to_string(),
+                petition_id: "pet-1".to_string(),
+            };
+            assert!(
+                rec.validate().is_err(),
+                "WritRecordReq must refuse control chars in `{bad:?}`"
+            );
+
+            let m = WritMatchReq {
+                aspect_digest: Some(bad.to_string()),
+                threshold: None,
+                limit: None,
+            };
+            assert!(
+                m.validate().is_err(),
+                "WritMatchReq must refuse control chars in `{bad:?}`"
+            );
+        }
     }
 }

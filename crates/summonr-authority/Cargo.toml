@@ -18,8 +18,10 @@ sha2.workspace = true
 
 [dev-dependencies]
 # Test-only: Marain-1 frames from marain's own encoder drive the Biba header
-# property test. Pinned to the revision that defines Marain-1 (@1.0).
-marain = { git = "https://github.com/cold-iced-tea/marain.git", rev = "e513a77" }
+# property test. Uses the workspace marain pin (81a8148), which provides
+# Marain-1 aspect-line decode and encode_aspect_compact_v1 for chancery
+# (shared rev with scry).
+marain.workspace = true
 
 [lints]
 workspace = true

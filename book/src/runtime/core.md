@@ -39,6 +39,7 @@ With `SUMMONR_HOME` set, or `--home PATH` anywhere on the command line, everythi
 | `$SUMMONR_HOME/config/mcp_token` | Bearer token for `summonr mcp http` |
 | `$SUMMONR_HOME/config/root.pub` | Optional Ed25519 root public key for offline-signed familiar grants (`familiar register-grant`) |
 | `$SUMMONR_HOME/state/summonr.db` | SQLite database: rituals, grants, summons, events, petitions, epitaphs, baselines, jobs, rites, pacts |
+| `$SUMMONR_HOME/state/writs/` | S7-redacted precedent writs for petition rulings ([Precedent writs and aspect digests](../schools/abjuration/authority.md#precedent-writs-and-aspect-digests)) |
 | `$SUMMONR_HOME/state/core.log` | Core log |
 | `$SUMMONR_HOME/state/core.lock` | Exclusive lifetime lock; never delete to bypass a live core |
 | `$SUMMONR_HOME/run/core.sock` | Local Unix domain socket (mode `0600`) |

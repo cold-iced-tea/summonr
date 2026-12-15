@@ -24,6 +24,7 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = "0.22"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+marain = { git = "https://github.com/cold-iced-tea/marain.git", rev = "81a8148" }
 
 [workspace.lints.clippy]
 redundant_closure_for_method_calls = "warn"

@@ -94,6 +94,14 @@ summonr petition emend p-15 classify.category=travel   # name the step when the 
 - **Never corrected:** reasoning fields named `because`, `reason` or `basis`. A correction says what the answer is, not why.
 - **Who:** only a pending petition, and only with the same authority as `deny`. Familiars cannot decide petitions, so a model can never correct its own answers. Every refusal decides nothing, for all the named petitions.
 
+### Precedent writs and aspect digests
+
+Owner petition decisions can also be recorded as **writs** (`state/writs/`) keyed by an `aspect_digest` (change-surface fingerprint) and optional `<ritual>:<operation>` threshold for deterministic precedent lookup (`writ_match`).
+
+- **Value comparison:** compact `@aspect` digests (up to 150 UTF-8 bytes before trimming) are decoded via Marain and compared by full value equality so v0.3 and Marain-1 encodings of the same surface match without rewriting stored records; undecodable or over-cap strings fall back to exact trimmed raw comparison and never match a decoded key.
+- **Disallowed characters:** aspect digests containing control, line/paragraph separator (`U+2028`/`U+2029`), BOM, zero-width, BiDi, or other invisible format characters are refused with `invalid_input` at both record and query time.
+- **S7 redaction fails closed:** stored writ fields are S7-redacted on write and read. A digest touched by S7 redaction—or already containing `[REDACTED:S7]`—**never matches a precedent by aspect digest** (even for benign sigils that trigger an S7 pattern, such as `token:parse`), because S7 maps different secrets to the same placeholder and comparing redacted digests would conflate distinct surfaces. Threshold matching (`<ritual>:<operation>`) remains available when supplied.
+
 ## Write-target ward (confused-deputy check)
 
 A standing grant bounds *which root, repo, or origin* a ritual may touch, but inside that scope a model-chosen filename, branch, or URL can still steer a write onto the wrong target. At compile time, Summonr refuses any write whose target argument depends on raw model output (directly or through operations, `each`, child ritual inputs, or model-dependent `if` branches). `hold: true` does not waive the check.
