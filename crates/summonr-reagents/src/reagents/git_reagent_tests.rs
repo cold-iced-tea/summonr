@@ -714,9 +714,10 @@
     #[test]
     fn a_failed_commit_says_the_changes_are_staged() {
         let f = fixture();
-        let hooks = f.main().join(".git/hooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        crate::util::write_executable(&hooks.join("pre-commit"), "#!/bin/sh\necho hook says no >&2\nexit 1\n");
+        // Trigger a commit failure after staging without relying on git hooks
+        // (git always runs with `-c core.hooksPath=/dev/null`).
+        sh(&f.main(), &["config", "commit.gpgsign", "true"]);
+        sh(&f.main(), &["config", "gpg.program", "/nonexistent/gpg"]);
         std::fs::write(f.feature().join("ok.txt"), "fine").unwrap();
         let e = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err();
         assert!(e.message().contains("staged") && e.message().contains("nothing was committed"), "{}", e.message());

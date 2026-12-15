@@ -93,9 +93,16 @@ fn run_git_proc(
     if let Some(index) = index {
         extra.push(("GIT_INDEX_FILE", index.as_os_str()));
     }
+    let mut full = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ];
+    full.extend_from_slice(args);
     proc::run_process(&proc::ProcSpec {
         prog,
-        args,
+        args: &full,
         cwd: Some(cwd),
         deadline,
         env,
@@ -145,10 +152,18 @@ pub(crate) fn change_summary(changed: &[String]) -> String {
     }
 }
 
-/// Run git; a non-zero exit is a failure carrying git's last error line.
+/// Run git with fsmonitor and hooks disabled; a non-zero exit is a failure
+/// carrying git's last error line.
 pub(crate) fn git(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<Instant>) -> Result<String, Fail> {
     let prog = cfg.git.as_deref().unwrap_or("git");
-    let mut full = vec!["-c", "core.quotepath=false"];
+    let mut full = vec![
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ];
     full.extend_from_slice(args);
     let (code, out, err) = proc::run_bounded_as(prog, &full, cwd, deadline, true, Some(cfg))?;
     if code != 0 {
@@ -158,15 +173,63 @@ pub(crate) fn git(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<Inst
     Ok(out)
 }
 
-/// git, but an exit code of 1 is an answer (`false`), not a failure.
+/// git with fsmonitor and hooks disabled, where exit code 1 is `false`.
 fn git_test(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<Instant>) -> Result<bool, Fail> {
     let prog = cfg.git.as_deref().unwrap_or("git");
-    let (code, _, err) = proc::run_bounded_as(prog, args, cwd, deadline, true, Some(cfg))?;
+    let mut full = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ];
+    full.extend_from_slice(args);
+    let (code, _, err) = proc::run_bounded_as(prog, &full, cwd, deadline, true, Some(cfg))?;
     match code {
         0 => Ok(true),
         1 => Ok(false),
         _ => Err(Fail::Failed(format!("git {}: {}", args.first().unwrap_or(&""), err.trim()))),
     }
+}
+
+/// Canonical common git directory (`git rev-parse --git-common-dir`) for `dir`,
+/// using the configured `cfg.git` binary and git environment.
+pub fn git_common_dir(cfg: &Config, dir: &Path, deadline: Option<Instant>) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let out = git(cfg, dir, &["--no-optional-locks", "rev-parse", "--git-common-dir"], deadline).ok()?;
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let abs = if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
+    Some(std::fs::canonicalize(&abs).unwrap_or(abs))
+}
+
+/// Worktree roots reported by `git worktree list --porcelain` run in `repo_dir`,
+/// using the configured `cfg.git` binary and git environment.
+pub fn repo_worktree_paths(
+    cfg: &Config,
+    repo_dir: &Path,
+    deadline: Option<Instant>,
+) -> Result<Vec<PathBuf>, Fail> {
+    let out = git(
+        cfg,
+        repo_dir,
+        &["--no-optional-locks", "worktree", "list", "--porcelain"],
+        deadline,
+    )?;
+    let mut paths = Vec::new();
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            let p = PathBuf::from(rest.trim());
+            if !p.as_os_str().is_empty() {
+                paths.push(p);
+            }
+        }
+    }
+    Ok(paths)
 }
 
 fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, Fail> {
@@ -469,8 +532,9 @@ fn staged_commit(cfg: &Config, worktree: &Path, branch: &str, deadline: Option<I
     Ok(StagedCommit { head, tree, _index_lock: index_lock })
 }
 
-/// The paths a `git.commit` (its staged changes) or `git.merge_ff` (the
-/// trunk-to-branch range) would change, as absolute paths in the checkout
+/// The paths a `git.commit` (derived from the same staged tree that
+/// `commit_digest` binds and `apply_staged_commit` commits) or `git.merge_ff`
+/// (the trunk-to-branch range) would change, as absolute paths in the checkout
 /// they land in. Read-only: used to check repo cloisters before the write.
 pub fn write_changed_paths(
     cfg: &Config, tool: &str, args: &Value, deadline: Option<Instant>,
@@ -479,21 +543,42 @@ pub fn write_changed_paths(
     let r = cfg.repos.get(name).ok_or_else(|| Fail::Denied(format!("unknown repository {name}")))?;
     let branch = arg(args, "branch")?;
     valid_ref_name(branch)?;
-    let (dir, raw) = match tool {
+    match tool {
         "commit" => {
             let w = commit_worktree(cfg, r, branch, deadline)?;
-            let raw = git(cfg, &w.path, &["--no-optional-locks", "diff", "--cached", "--no-renames", "--name-only", "-z"], deadline)?;
-            (w.path, raw)
+            match staged_commit(cfg, &w.path, branch, deadline) {
+                Ok(staged) => {
+                    let changed = staged_commit_paths(cfg, &w.path, &staged, deadline)?;
+                    if changed.is_empty() {
+                        return Err(Fail::Failed(
+                            "git returned an empty staged change list for a non-empty staged tree".into(),
+                        ));
+                    }
+                    Ok(changed.into_iter().map(|p| w.path.join(p)).collect())
+                }
+                // Unheld `git.commit` with nothing staged yet will stage the worktree's
+                // modified/untracked files (`status_entries`); check those paths instead
+                // of treating a clean index as a listing failure.
+                Err(Fail::Invalid(ref msg)) if msg.starts_with("no staged changes to review") => {
+                    let entries = status_entries(cfg, &w.path, deadline)?;
+                    Ok(entries.into_iter().map(|e| w.path.join(e.path)).collect())
+                }
+                Err(e) => Err(e),
+            }
         }
         "merge_ff" => {
             let main = PathBuf::from(&r.path);
             let range = format!("{}...{branch}", r.trunk);
-            let raw = git(cfg, &main, &["--no-optional-locks", "diff", "--no-renames", "--name-only", "-z", &range, "--"], deadline)?;
-            (main, raw)
+            let raw = git(
+                cfg,
+                &main,
+                &["--no-optional-locks", "diff", "--no-renames", "--name-only", "-z", &range, "--"],
+                deadline,
+            )?;
+            Ok(raw.split_terminator('\0').map(|p| main.join(p)).collect())
         }
-        other => return Err(Fail::Invalid(format!("git.{other} has no changed-path set"))),
-    };
-    Ok(raw.split_terminator('\0').map(|p| dir.join(p)).collect())
+        other => Err(Fail::Invalid(format!("git.{other} has no changed-path set"))),
+    }
 }
 
 pub(crate) fn commit_digest(
@@ -542,9 +627,19 @@ fn apply_staged_commit(
     use std::os::unix::fs::PermissionsExt;
     // A hook could replace the index or message. Refuse to bypass a repo's
     // ordinary commit hooks when creating an exact commit from plumbing.
+    // Because git runs with `-c core.hooksPath=/dev/null`, inspect `--local`
+    // config directly and fall back to `<git-common-dir>/hooks`.
+    let hooks_dir = match git(cfg, worktree, &["config", "--local", "--get", "core.hooksPath"], deadline) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let p = PathBuf::from(raw.trim());
+            if p.is_absolute() { p } else { worktree.join(p) }
+        }
+        _ => git_common_dir(cfg, worktree, deadline)
+            .map(|c| c.join("hooks"))
+            .unwrap_or_else(|| worktree.join(".git/hooks")),
+    };
     for hook in ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"] {
-        let path = git(cfg, worktree, &["rev-parse", "--git-path", &format!("hooks/{hook}")], deadline)?;
-        match std::fs::metadata(worktree.join(path.trim_end_matches('\n'))) {
+        match std::fs::metadata(hooks_dir.join(hook)) {
             Ok(meta) if meta.permissions().mode() & 0o111 != 0 => {
                 return Err(Fail::Invalid(format!("held git.commit cannot run the configured {hook} hook; commit the reviewed changes with Git")));
             }

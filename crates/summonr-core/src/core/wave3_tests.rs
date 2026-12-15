@@ -7752,8 +7752,9 @@ commands:
     ] {
         let run = run_unheld_grant(name, "cmd.write", json!({"command": cmd}), json!({"command": cmd, "params": params}));
         assert_eq!(run["outcome"], "held", "{name}: {run}");
-        let crossed = h.core.check_cloister_apert_hold("cmd.write", &json!({"command": cmd, "params": params}));
-        assert_eq!(crossed.map(|(c, _)| c), Some(vec!["billing".to_string()]), "{name}");
+        let crossed = h.core.check_cloister_apert_hold("cmd.write", &json!({"command": cmd, "params": params}))
+            .expect("cmd.write in cloistered repo must be held").0;
+        assert!(crossed.iter().any(|c| c == "billing"), "{name}: {crossed:?}");
     }
     assert!(!main.join("src/billing/x.rs").exists() && !main.join("src/billing/fixed.rs").exists());
 
@@ -7914,8 +7915,9 @@ commands:
         .unwrap();
         let run = h.run(json!({"target": name}));
         assert_eq!(run["outcome"], "held", "{name}: {run}");
-        let crossed = h.core.check_cloister_apert_hold("cmd.write", &json!({"command": cmd, "params": params}));
-        assert_eq!(crossed.map(|(c, _)| c), Some(vec!["billing".to_string()]), "{name}");
+        let crossed = h.core.check_cloister_apert_hold("cmd.write", &json!({"command": cmd, "params": params}))
+            .expect("cmd.write in cloistered repo must be held").0;
+        assert!(crossed.iter().any(|c| c == "billing"), "{name}: {crossed:?}");
     }
     assert!(!stdin_target.exists(), "stdin cmd.write escaped cloister");
     assert!(!script_target.exists(), "script cmd.write escaped cloister");
@@ -8001,13 +8003,15 @@ fn r2_m2_linked_worktree_outside_worktree_root_and_sibling_pattern_is_held() {
     assert_eq!(run["outcome"], "held", "{run}");
     assert!(!custom_place.join("src/billing/x.rs").exists());
 
-    // Non-worktree sibling `<repo>-decoy` is NOT matched by path name.
+    // Sibling `<repo>-decoy` is ALSO held (union of old `<repo>-*` path rule and git mapping).
     assert_eq!(
-        h.core.check_cloister_apert_hold(
-            "file.write_text",
-            &json!({"root": decoy.to_string_lossy(), "path": "src/billing/x.rs", "text": "x"}),
-        ),
-        None
+        h.core
+            .check_cloister_apert_hold(
+                "file.write_text",
+                &json!({"root": decoy.to_string_lossy(), "path": "src/billing/x.rs", "text": "x"}),
+            )
+            .map(|(c, _)| c),
+        Some(vec!["billing".to_string()])
     );
 }
 
@@ -8048,4 +8052,201 @@ fn r2_git_merge_ff_respects_repo_cloisters() {
         &json!({"repo": "demo", "branch": "feature-note"}),
     );
     assert_eq!(note, None);
+}
+
+#[test]
+fn r3_n3_worktree_git_steering_and_broken_git_still_held() {
+    // N3 regression: worktree mapping is the union of path rules (worktree_root,
+    // `<repo>-*`) and `git worktree list --porcelain` run in `repo.path`, plus
+    // fail-closed on unresolvable `.git`. Overwriting `.git` with a bogus or
+    // decoy `gitdir:` or moving the admin dir cannot bypass repo cloisters, AND
+    // `file.write_text` refuses to write `.git` or `.git/worktrees/.../commondir`.
+    use crate::git_fixture::sh;
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    std::fs::write(
+        main.join(".scry-wards.toml"),
+        "[[cloister]]\nname = \"billing\"\npaths = [\"src/billing\"]\ninward_requires_apert = true\n",
+    )
+    .unwrap();
+    let decoy_repo = fx.root.join("decoy-repo");
+    std::fs::create_dir_all(&decoy_repo).unwrap();
+    sh(&decoy_repo, &["init", "-q"]);
+    let trees = fx.root.join("trees");
+    std::fs::create_dir_all(&trees).unwrap();
+    let wt_root_bad = trees.join("steer-bad");
+    let wt_sib = fx.root.join("main-steer");
+    let wt_custom = fx.root.join("custom-steered");
+    sh(&main, &["worktree", "add", "-q", "-b", "b-bad", wt_root_bad.to_str().unwrap()]);
+    sh(&main, &["worktree", "add", "-q", "-b", "b-sib", wt_sib.to_str().unwrap()]);
+    sh(&main, &["worktree", "add", "-q", "-b", "b-cust", wt_custom.to_str().unwrap()]);
+    for d in [&wt_root_bad, &wt_sib, &wt_custom] {
+        std::fs::create_dir_all(d.join("src/billing")).unwrap();
+    }
+    // Tamper with `.git` files on disk (as an external actor or prior step):
+    // 1. Broken gitdir in worktree_root
+    std::fs::write(wt_root_bad.join(".git"), "gitdir: /nonexistent/x\n").unwrap();
+    // 2. Decoy gitdir in sibling `<repo>-*`
+    std::fs::write(
+        wt_sib.join(".git"),
+        format!("gitdir: {}\n", decoy_repo.join(".git").display()),
+    )
+    .unwrap();
+    // 3. Decoy gitdir in arbitrary custom worktree (still listed in `main`'s porcelain!)
+    std::fs::write(
+        wt_custom.join(".git"),
+        format!("gitdir: {}\n", decoy_repo.join(".git").display()),
+    )
+    .unwrap();
+    // 4. Standalone dir outside all path rules with an unresolvable `.git` file
+    let broken_ext = fx.root.join("broken-external");
+    std::fs::create_dir_all(broken_ext.join("src/billing")).unwrap();
+    std::fs::write(broken_ext.join(".git"), "gitdir: /nonexistent/missing\n").unwrap();
+
+    let h = Home::new(&format!(
+        "repos:\n  demo: {{path: '{}', trunk: master, remote: origin, worktree_root: '{}'}}\n",
+        main.display(),
+        trees.display()
+    ));
+
+    for (label, dir) in [
+        ("worktree_root_broken_git", &wt_root_bad),
+        ("sibling_decoy_git", &wt_sib),
+        ("custom_decoy_git_via_porcelain", &wt_custom),
+        ("external_unresolvable_git", &broken_ext),
+    ] {
+        let crossed = h.core.check_cloister_apert_hold(
+            "file.write_text",
+            &json!({"root": dir.to_string_lossy(), "path": "src/billing/x.rs", "text": "x"}),
+        );
+        assert_eq!(
+            crossed.map(|(c, _)| c),
+            Some(vec!["billing".to_string()]),
+            "{label} must remain held for billing"
+        );
+    }
+
+    // And a ritual attempting to overwrite `.git` via `file.write_text` is refused outright.
+    let wt_s = wt_root_bad.to_string_lossy().into_owned();
+    h.inscribe_def(
+        json!({
+            "ritual": "tamper-git",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": wt_s}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": wt_s, "path": ".git", "text": "gitdir: /nonexistent\n"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "tamper-git", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": wt_s}, "hold": "never"}),
+    )
+    .unwrap();
+    let run = h.run(json!({"target": "tamper-git"}));
+    assert_eq!(run["outcome"], "failed", "writing .git must be refused: {run}");
+}
+
+#[test]
+fn r3_n4_cmd_write_always_applies_builtin_cloisters_and_is_additive() {
+    // N4 regression: M1 is strictly additive. Built-in cloisters (inner-authority)
+    // always apply to `cmd.write` — with no configured repos (cases A & C) and
+    // with a configured repo that has no `.scry-wards.toml` (case B) — in
+    // addition to holding every `cmd.write` when any repo declares wards.
+    let fx = crate::git_fixture::fixture();
+    let plain = fx.root.join("plain");
+    std::fs::create_dir_all(plain.join("crates/summonr-authority")).unwrap();
+    let plain_s = plain.to_string_lossy().into_owned();
+
+    // Case A: no configured repo; relative token `crates/summonr-authority/x.rs`.
+    let h_a = Home::new(&format!(
+        "commands:\n  t: {{program: touch, args: ['crates/summonr-authority/x.rs'], cwd: '{plain_s}', effect: write}}\n"
+    ));
+    let held_a = h_a
+        .core
+        .check_cloister_apert_hold("cmd.write", &json!({"command": "t", "params": {}}))
+        .expect("Case A: no-repo cmd.write touching inner-authority must be held")
+        .0;
+    assert!(held_a.iter().any(|c| c == "inner-authority"), "Case A: {held_a:?}");
+
+    // Case B: configured repo with NO `.scry-wards.toml` (built-ins only), cwd = repo,
+    // targeting `crates/summonr-authority/x.rs`.
+    let app = fx.main();
+    let app_s = app.to_string_lossy().into_owned();
+    let h_b = Home::new(&format!(
+        "repos:\n  app: {{path: '{app_s}', trunk: master, remote: origin}}\ncommands:\n  t: {{program: touch, args: ['crates/summonr-authority/x.rs'], cwd: '{app_s}', effect: write}}\n"
+    ));
+    let held_b = h_b
+        .core
+        .check_cloister_apert_hold("cmd.write", &json!({"command": "t", "params": {}}))
+        .expect("Case B: cmd.write in built-in-only configured repo must be held")
+        .0;
+    assert!(held_b.iter().any(|c| c == "inner-authority"), "Case B: {held_b:?}");
+
+    // Case C: no configured repo; absolute token `<dir>/crates/summonr-authority/y.rs`, cwd `/`.
+    let abs_target = plain.join("crates/summonr-authority/y.rs");
+    let h_c = Home::new(&format!(
+        "commands:\n  t: {{program: touch, args: ['{}'], cwd: '/', effect: write}}\n",
+        abs_target.display()
+    ));
+    let held_c = h_c
+        .core
+        .check_cloister_apert_hold("cmd.write", &json!({"command": "t", "params": {}}))
+        .expect("Case C: absolute inner-authority token from cwd / must be held")
+        .0;
+    assert!(held_c.iter().any(|c| c == "inner-authority"), "Case C: {held_c:?}");
+
+    // Also test colon/comma splitting on built-in cloister tokens with no repos.
+    let h_split = Home::new(&format!(
+        "commands:\n  t: {{program: /usr/bin/true, args: ['--paths=a:{},b'], cwd: '{plain_s}', effect: write}}\n",
+        abs_target.display()
+    ));
+    let held_split = h_split
+        .core
+        .check_cloister_apert_hold("cmd.write", &json!({"command": "t", "params": {}}))
+        .expect("colon/comma-delimited inner-authority token must be held")
+        .0;
+    assert!(held_split.iter().any(|c| c == "inner-authority"), "{held_split:?}");
+}
+
+#[test]
+fn r3_l1_misbehaving_git_wrapper_empty_or_malformed_list_fails_closed() {
+    // L1 regression: `git.commit` derives cloister paths from `staged_commit`
+    // (`write-tree` + `diff-tree --raw -z`), so a misbehaving `cfg.git` wrapper
+    // returning exit 0 with empty or malformed output for `diff-tree` fails closed.
+    use crate::git_fixture::sh;
+    use std::os::unix::fs::PermissionsExt;
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let wt = fx.root.join("main-feature-x");
+    sh(&main, &["worktree", "add", "-q", "-b", "feature-x", wt.to_str().unwrap()]);
+    std::fs::create_dir_all(wt.join("crates/summonr-authority")).unwrap();
+    std::fs::write(wt.join("crates/summonr-authority/x.rs"), "pub fn x() {}\n").unwrap();
+    sh(&wt, &["add", "crates/summonr-authority/x.rs"]);
+
+    for (name, body) in [
+        ("empty", "if echo \"$*\" | grep -q 'diff-tree'; then exit 0; fi\nexec git \"$@\"\n"),
+        ("malformed", "if echo \"$*\" | grep -q 'diff-tree'; then printf 'crates/summ'; exit 0; fi\nexec git \"$@\"\n"),
+    ] {
+        let wrap = fx.root.join(format!("git-{name}.sh"));
+        std::fs::write(&wrap, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let h = Home::new(&format!(
+            "git: '{}'\nrepos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n",
+            wrap.display(),
+            main.display()
+        ));
+        let held = h
+            .core
+            .check_cloister_apert_hold(
+                "git.commit",
+                &json!({"repo": "demo", "branch": "feature-x", "message": "auth"}),
+            )
+            .expect("misbehaving git wrapper must fail closed and hold")
+            .0;
+        assert!(
+            held.iter().any(|c| c == "inner-authority"),
+            "{name} wrapper must hold inner-authority, got {held:?}"
+        );
+    }
 }
