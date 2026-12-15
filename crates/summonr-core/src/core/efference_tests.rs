@@ -647,7 +647,7 @@ fn forecasts_are_checked_when_a_ritual_is_inscribed() {
 #[test]
 fn repo_top_finds_the_work_tree_of_a_new_file() {
     let temp = TempDir::new("summonr-efference-top");
-    let root: &Path = &temp.to_path_buf();
+    let root: &Path = &temp;
     std::fs::create_dir_all(root.join("r/.git")).unwrap();
     std::fs::create_dir_all(root.join("r/src")).unwrap();
     let top = crate::efference::repo_top(&root.join("r/src/new/deeper.rs")).unwrap();
