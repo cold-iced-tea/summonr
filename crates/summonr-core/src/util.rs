@@ -45,10 +45,16 @@ fn resolve_paths_from_env(
                 ));
             }
         }
+        let current = h.join("current");
+        let (state, config) = if current.is_dir() {
+            (current.join("state"), current.join("config"))
+        } else {
+            (h.join("state"), h.join("config"))
+        };
         return Ok(Paths {
             runtime,
-            state: h.join("state"),
-            config: h.join("config"),
+            state,
+            config,
         });
     }
     let home = xdg_abs_path(home_env).unwrap_or_else(|| PathBuf::from("."));

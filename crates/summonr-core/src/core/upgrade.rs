@@ -65,22 +65,52 @@ fn user_version(db: &Connection) -> Result<i64, String> {
         .map_err(|e| format!("cannot read the state database schema version: {e}"))
 }
 
-/// Refuse to start a core or migrate while a rollback recovery-intent marker
-/// is present, so no reader can open a half-switched generation.
-pub(super) fn check_no_recovery_in_progress(paths: &Paths) -> Result<(), String> {
-    let candidates = [
-        paths.state.parent().map(|p| p.join(".summonr-recovery-in-progress")),
-        Some(paths.state.join(".summonr-recovery-in-progress")),
-    ];
-    for marker in candidates.into_iter().flatten() {
-        if std::fs::symlink_metadata(&marker).is_ok() {
-            return Err(format!(
-                "recovery is in progress (marker {} exists); finish or undo rollback-summonr.sh before starting the core",
-                marker.display()
-            ));
-        }
+fn check_marker_path(marker: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(marker) {
+        Ok(_) => Err(format!(
+            "recovery is in progress (marker {} exists); finish or undo rollback-summonr.sh before opening state",
+            marker.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot check recovery marker {}: {e}; refusing to open state",
+            marker.display()
+        )),
     }
-    Ok(())
+}
+
+/// Refuse to start a core, migrate, or open any state DB while a rollback
+/// recovery-intent marker is present (fail-closed on non-ENOENT errors).
+pub fn check_no_recovery_in_progress(paths: &Paths) -> Result<(), String> {
+    check_marker_path(&paths.recovery_marker())
+}
+
+/// Check the recovery-intent marker derived from a database file path
+/// (supporting both `<home>/current/state/summonr.db` and `<home>/state/summonr.db`).
+pub fn check_no_recovery_in_progress_for_db(db_path: &std::path::Path) -> Result<(), String> {
+    let Some(state_dir) = db_path.parent() else {
+        return Ok(());
+    };
+    let Some(parent) = state_dir.parent() else {
+        return Ok(());
+    };
+    let home = if parent.file_name() == Some("current".as_ref()) {
+        parent.parent().unwrap_or(parent)
+    } else {
+        parent
+    };
+    check_marker_path(&home.join(".summonr-recovery-in-progress"))
+}
+
+/// Single marker-checking SQLite open helper used by every state DB open
+/// (read-only and read-write).
+pub fn open_state_db_with_flags(
+    db_path: &std::path::Path,
+    flags: rusqlite::OpenFlags,
+) -> Result<Connection, String> {
+    check_no_recovery_in_progress_for_db(db_path)?;
+    Connection::open_with_flags(db_path, flags)
+        .map_err(|e| format!("cannot open the state database: {e}"))
 }
 
 /// Refuse a database whose schema is newer than this binary, before writing
@@ -105,7 +135,7 @@ pub(super) fn backup_before_migration(db: &Connection, paths: &Paths) -> Result<
     if current == 0 || current == SCHEMA_VERSION {
         return Ok(None);
     }
-    let dir = paths.state.join("backups");
+    let dir = paths.backups_dir();
     ensure_private_dir(&dir)?;
     let writer = recorded_writer(db)
         .ok()
@@ -232,7 +262,7 @@ pub fn migrate_offline(paths: &Paths) -> Result<MigrateReport, String> {
         .write(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(paths.state.join("core.lock"))
+        .open(paths.lock_path())
         .map_err(|e| format!("cannot open the core lock: {e}"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err("a core is running on this state directory; stop it first (`summonr core stop`, or `systemctl stop` its unit)".into());
@@ -615,7 +645,7 @@ mod tests {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(paths.state.join("core.lock"))
+            .open(paths.lock_path())
             .unwrap();
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
         let err = migrate_offline(&paths).unwrap_err();

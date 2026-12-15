@@ -123,6 +123,7 @@ pub fn error(e: rusqlite::Error) -> RpcErr {
 }
 
 pub fn check_saved_rituals(paths: &crate::util::Paths) -> Result<Value, RpcErr> {
+    crate::core::upgrade::check_no_recovery_in_progress(paths).map_err(RpcErr::storage)?;
     let db_path = paths.db();
     if !db_path
         .try_exists()
@@ -131,8 +132,11 @@ pub fn check_saved_rituals(paths: &crate::util::Paths) -> Result<Value, RpcErr> 
         return Ok(json!({"checked": 0, "invalid": []}));
     }
     let cfg = crate::util::load_config(paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
-    let mut db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(error)?;
+    let mut db = crate::core::upgrade::open_state_db_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(RpcErr::storage)?;
     let tx = db.transaction().map_err(error)?;
     let (checked, invalid) = Store::check_saved_rituals(&tx, &cfg)?;
     Ok(json!({"checked": checked, "invalid": invalid}))
@@ -167,9 +171,11 @@ impl Store {
     }
 
     pub fn open_readonly(db_path: &std::path::Path) -> Result<Self, String> {
-        Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map(Self::new)
-            .map_err(|e| e.to_string())
+        crate::core::upgrade::open_state_db_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map(Self::new)
     }
 
     pub fn resolve_saved_ritual(

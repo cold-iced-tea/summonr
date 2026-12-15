@@ -218,7 +218,12 @@ fn known_databases(paths: &Paths, report: &Report) -> Vec<(String, PathBuf)> {
     let mut out = vec![("this user".to_string(), paths.db())];
     for s in report.sites.iter().filter(|s| s.kind == "unit" || s.kind == "user-unit") {
         if let Some(home) = &s.summonr_home {
-            let db = home.join("state").join("summonr.db");
+            let current_db = home.join("current").join("state").join("summonr.db");
+            let db = if home.join("current").is_dir() {
+                current_db
+            } else {
+                home.join("state").join("summonr.db")
+            };
             if !out.iter().any(|(_, p)| *p == db) {
                 out.push((format!("{} ({})", s.source.display(), s.detail), db));
             }

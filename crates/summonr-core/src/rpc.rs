@@ -142,7 +142,7 @@ fn read_bounded_regular_file(path: &std::path::Path, max_bytes: u64) -> std::io:
 
 pub(crate) fn open_core_log(paths: &Paths) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let path = paths.state.join("core.log");
+    let path = paths.log_path();
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -160,7 +160,7 @@ pub(crate) fn open_core_log(paths: &Paths) -> std::io::Result<std::fs::File> {
 
 fn startup_refusal(paths: &Paths, offset: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut log = open_regular_nofollow(&paths.state.join("core.log")).ok()?;
+    let mut log = open_regular_nofollow(&paths.log_path()).ok()?;
     log.seek(SeekFrom::Start(offset)).ok()?;
     let mut text = String::new();
     log.take(8192).read_to_string(&mut text).ok()?;
@@ -201,7 +201,7 @@ pub fn report_core_version(status: &Value) {
 
 fn core_lock_held(paths: &Paths) -> bool {
     matches!(
-        crate::util::try_lock_file(&paths.state.join("core.lock"), false),
+        crate::util::try_lock_file(&paths.lock_path(), false),
         Ok(None)
     )
 }
@@ -218,6 +218,8 @@ pub fn connect_mcp(paths: &Paths) -> Result<Client, RpcErr> {
 }
 
 fn connect_core_inner(paths: &Paths, mcp: bool) -> Result<Client, RpcErr> {
+    crate::core::upgrade::check_no_recovery_in_progress(paths)
+        .map_err(|e| RpcErr::new("backend_unavailable", 8, e))?;
     let client = if let Some(client) = Client::try_connect(paths) {
         client
     } else {
@@ -237,13 +239,15 @@ pub fn connect_cold_with_timeout(
     timeout: Duration,
     mcp: bool,
 ) -> Result<Client, RpcErr> {
+    crate::core::upgrade::check_no_recovery_in_progress(paths)
+        .map_err(|e| RpcErr::new("backend_unavailable", 8, e))?;
     let sock = paths.socket();
     let deadline = Instant::now() + timeout;
     let _ = crate::util::ensure_private_dir(&paths.state);
     // `core.lock` is acquired by the spawned `summonr core` child only after
     // exec, so a separate `core.start.lock` serializes cold-start callers
     // during the spawn window without blocking the child from taking `core.lock`.
-    let start_lock = paths.state.join("core.start.lock");
+    let start_lock = paths.start_lock_path();
     let mut start_guard = None;
     while Instant::now() < deadline {
         if let Some(client) = Client::try_connect(paths) {
@@ -271,7 +275,7 @@ pub fn connect_cold_with_timeout(
         crate::util::with_runtime_dir_hint(format!(
             "the core did not answer on {}; see {}",
             sock.display(),
-            paths.state.join("core.log").display()
+            paths.log_path().display()
         )),
     ))
 }
@@ -534,7 +538,7 @@ impl Client {
             crate::util::with_runtime_dir_hint(format!(
                 "the core did not answer on {}; see {}",
                 sock.display(),
-                paths.state.join("core.log").display()
+                paths.log_path().display()
             )),
         ))
     }

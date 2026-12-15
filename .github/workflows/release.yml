@@ -96,10 +96,12 @@ jobs:
 
       # Upload SHA256SUMS as a workflow artifact so upgrade-summonr.sh can
       # bind the checksums directly to this verified release.yml run's digest.
+      # Explicit 90-day retention: upgrade-summonr.sh refuses expired artifacts.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-checksums
           path: dist/SHA256SUMS
+          retention-days: 90
           if-no-files-found: error
 
       - uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2

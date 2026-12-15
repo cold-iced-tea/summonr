@@ -289,7 +289,7 @@ impl Core {
             .read(true)
             .write(true)
             .mode(0o600)
-            .open(paths.state.join("core.lock"))
+            .open(paths.lock_path())
             .map_err(|e| e.to_string())?;
         // A child process started by another thread holds a copy of a closed
         // core's lock until it execs, so a reopen may briefly find it taken.
@@ -1111,13 +1111,14 @@ fn load_or_create_core_key(paths: &Paths) -> Result<crate::keys::Keypair, String
 }
 
 pub fn check_mcp_start_version(paths: &Paths, version: &str) -> Result<(), RpcErr> {
+    upgrade::check_no_recovery_in_progress(paths).map_err(RpcErr::storage)?;
     if !paths.db().try_exists().map_err(|e| {
         RpcErr::storage(format!("cannot locate the state database: {e}"))
     })? {
         return Ok(());
     }
-    let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(storage_error)?;
+    let db = upgrade::open_state_db_with_flags(&paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(RpcErr::storage)?;
     if let Some(last) = recorded_writer_version(&db).map_err(storage_error)?.filter(|last| last != version) {
         let writer = upgrade::recorded_writer(&db).map_err(storage_error)?.unwrap_or(last);
         return Err(RpcErr::new("core_version_mismatch", 8, format!(
