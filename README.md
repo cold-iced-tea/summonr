@@ -81,9 +81,12 @@ Requires **Rust 1.88+** (install or update via [rustup](https://rustup.rs/): `ru
 
 ```bash
 git clone https://github.com/cold-iced-tea/summonr && cd summonr
-cargo build
-cargo install --locked --path .
+git checkout v0.6.0          # a tagged commit on master
+cargo build --release --locked
+./target/release/summonr self-install   # one binary; prints any root commands, never runs sudo
 ```
+
+`summonr doctor` checks that every copy (PATH, systemd units, MCP clients) is that one binary. See [Install](book/src/start/install.md) and [Upgrading](book/src/runtime/upgrading.md).
 
 ### 1. Run the demo in your repo
 

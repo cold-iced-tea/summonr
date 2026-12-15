@@ -22,25 +22,44 @@ cargo build            # debug binary at target/debug/summonr
 cargo test             # full test suite (offline once Cargo cache is populated)
 ```
 
-To use the debug binary in the current shell only: `export PATH="$PWD/target/debug:$PATH"`. To install `summonr` persistently onto your `PATH`:
+To use the debug binary in the current shell only: `export PATH="$PWD/target/debug:$PATH"`.
+
+### Install one binary
+
+Install with `summonr self-install`, run from the release build you just made. It installs **one** binary at a canonical path (`/usr/local/bin/summonr` unless you pass `--bin-dir DIR`) and turns every other copy it finds (on `PATH`, `~/.local/bin`, `~/.cargo/bin`, and MCP client configs) into a link to it. Several separate copies drift apart; one file with links cannot.
 
 ```bash
-cargo install --locked --path .     # installs to ~/.cargo/bin/summonr
+git fetch origin && git checkout v0.6.0     # a tagged commit on origin/master
+cargo build --release --locked -j 4
+./target/release/summonr self-install
 ```
 
-Or install a release build to `~/.local/bin`:
+It refuses to install unless the binary was built from a clean checkout (no modified, staged or untracked files) at a commit tagged `v<crate version>` on `origin/master`. To install anything else, pass `--dev`: the build is then marked dev in its version (`summonr 0.6.0-dev (…, dirty, …)`), so it can never pass for a release. It also refuses when a state database it would serve is at a newer schema than the binary (a downgrade).
 
-```bash
-cargo build --release
-install -m 755 target/release/summonr ~/.local/bin/summonr
-```
-
-Verify the binary:
+`self-install` never runs as root and never calls `sudo`. When the canonical directory belongs to root, it prints the exact commands instead, and you run them yourself:
 
 ```console
-$ summonr version
-summonr 0.3.0
+$ ./target/release/summonr self-install
+Run as root, in order (the hash check stops a swapped file):
+  sudo install -m 0755 -o root -g root -T /home/alice/summonr/target/release/summonr /usr/local/bin/.summonr-staged
+  echo '3f1c…  /usr/local/bin/.summonr-staged' | sha256sum -c -
+  sudo /usr/local/bin/.summonr-staged self-install --system --sha256 3f1c… --bin-dir /usr/local/bin
+next: run the root commands above, then run this same `summonr self-install` again to link the other copies
 ```
+
+The root step copies the build into the root-owned directory first, checks its hash with `sha256sum` before root executes it, and then writes only `/usr/local/bin/summonr`: through directory handles that never follow symlinks, into a directory only root can write, via an exclusive temporary file and an atomic rename, and it reads the result back to check the hash. The previous binary is kept as `summonr.prev`. It runs no git, no build and no links as root. Run the same `self-install` again as your user to link the other copies. Systemd units that start summonr from another path get exact drop-in commands to run.
+
+`--dry-run` shows what would happen. On a machine without a system service you can keep everything in your home: `./target/release/summonr self-install --bin-dir ~/.local/bin`.
+
+### Check the install
+
+```console
+$ summonr --version
+summonr 0.6.0 (1a2b3c4d5e6f, schema 21)
+$ summonr doctor
+```
+
+`summonr --version` names the crate version, the commit, a dirty or dev marker when there is one, and the state database schema the binary reads. `summonr doctor` (read-only) finds every summonr on `PATH`, in systemd units (user and system), in MCP client configs (Claude Code, Claude Desktop, Gemini CLI, Antigravity, Codex, Cursor), and among your running processes, and exits `12` when copies differ by content or build, or a process still runs a replaced binary. It reads each copy's build from its bytes; it never executes what it finds. To upgrade, follow [Upgrading and recovering](../runtime/upgrading.md).
 
 ## Connect a model
 

@@ -16,6 +16,7 @@ pub(crate) use summonr_test_support::git_fixture;
 
 pub mod actuarial;
 pub mod apert;
+pub mod build_info;
 pub mod chancery;
 pub mod core;
 pub mod drill;

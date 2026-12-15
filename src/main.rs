@@ -62,6 +62,7 @@ mod util {
 #[cfg(test)]
 pub(crate) use summonr_core::core;
 
+mod build_info;
 mod cli;
 #[cfg(test)]
 mod cli_core_tests;
@@ -83,6 +84,7 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    summonr_core::build_info::set_label(build_info::label());
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let wants_json = grammar::json_requested(&args);
     match take_home(&mut args, &cwd()) {
@@ -834,11 +836,10 @@ return:
             return 0;
         }
         "version" => {
-            return finish(
-                Ok(json!({"name": "summonr", "version": env!("CARGO_PKG_VERSION")})),
-                json_out,
-                |_| println!("summonr {}", env!("CARGO_PKG_VERSION")),
-            );
+            let schema = summonr_core::core::SCHEMA_VERSION;
+            return finish(Ok(build_info::json(schema)), json_out, |_| {
+                println!("{}", build_info::version_line(schema));
+            });
         }
         _ => {}
     }
@@ -900,6 +901,8 @@ return:
                 });
             }
             "core" => return core_command(&op, paths),
+            "doctor" => return cli::doctor::doctor_command(&op, paths),
+            "self-install" => return cli::install::self_install_command(&op, paths),
             "listen" => {
                 return match op.positionals.first() {
                     Some(addr) if op.positionals.len() == 1 => listen::listen(paths, addr),

@@ -716,7 +716,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "summonr"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
  "libc",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "summonr-authority"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "summonr-backend"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
  "libc",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "summonr-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -795,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "summonr-proto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rand_core",
  "serde",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "summonr-reagents"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
  "libc",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "summonr-ritual"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
  "serde",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "summonr-test-support"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "summonr-proto",
 ]

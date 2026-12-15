@@ -1,0 +1,210 @@
+//! `summonr --version`, `self-install`, `doctor` and `core migrate`, driven
+//! through the CLI in temporary directories. Nothing here touches the real
+//! install paths: every canonical directory is a temp dir, and nothing runs
+//! as root.
+
+mod common;
+use common::CliHome;
+use serde_json::Value;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+fn version_json(home: &CliHome) -> Value {
+    home.ok_json(&["--version", "--json"])["data"].clone()
+}
+
+fn sha256(path: &Path) -> String {
+    let out = Command::new("sha256sum").arg(path).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap().to_string()
+}
+
+fn private_dir(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A minimal valid SQLite database with the given `user_version`.
+fn sqlite_at_schema(path: &Path, version: i32) {
+    let mut page = vec![0u8; 4096];
+    page[0..16].copy_from_slice(b"SQLite format 3\0");
+    page[16..24].copy_from_slice(&[0x10, 0x00, 1, 1, 0, 64, 32, 32]);
+    page[24..28].copy_from_slice(&1u32.to_be_bytes());
+    page[28..32].copy_from_slice(&1u32.to_be_bytes());
+    page[56..60].copy_from_slice(&1u32.to_be_bytes());
+    page[60..64].copy_from_slice(&version.to_be_bytes());
+    page[92..96].copy_from_slice(&1u32.to_be_bytes());
+    page[96..100].copy_from_slice(&3_046_000u32.to_be_bytes());
+    page[100] = 0x0d;
+    page[105..107].copy_from_slice(&4096u16.to_be_bytes());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, page).unwrap();
+}
+
+#[test]
+fn version_reports_crate_version_commit_and_schema() {
+    let home = CliHome::new("summonr-version");
+    let v = version_json(&home);
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert!(v["schema"].as_i64().unwrap() >= 21, "{v}");
+    let sha = v["sha"].as_str().unwrap();
+    assert!(sha == "unknown" || (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())), "{v}");
+    let channel = v["channel"].as_str().unwrap();
+    assert!(channel == "release" || channel == "dev", "{v}");
+    if v["dirty"] == true {
+        assert_eq!(channel, "dev", "a dirty build is never a release: {v}");
+    }
+    let build = v["build"].as_str().unwrap();
+    assert!(build.starts_with(env!("CARGO_PKG_VERSION")), "{v}");
+    assert_eq!(build.contains("-dev+"), channel == "dev", "{v}");
+    // The text form names the same facts.
+    let out = home.cmd().arg("--version").output().unwrap();
+    let line = String::from_utf8_lossy(&out.stdout);
+    assert!(line.starts_with(&format!("summonr {}", env!("CARGO_PKG_VERSION"))), "{line}");
+    assert!(line.contains(&sha[..sha.len().min(12)]), "{line}");
+    assert!(line.contains(&format!("schema {}", v["schema"])), "{line}");
+}
+
+#[test]
+fn self_install_refuses_a_checkout_that_is_not_this_build() {
+    let home = CliHome::new("summonr-selfinstall-src");
+    let repo = home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    common::run_git(&repo, &["init", "-q", "-b", "master"]);
+    std::fs::write(repo.join("f"), "x").unwrap();
+    common::run_git(&repo, &["add", "."]);
+    common::run_git(&repo, &["commit", "-q", "-m", "x"]);
+    std::fs::write(repo.join("f"), "dirty").unwrap();
+    let bin = home.join("bin");
+    private_dir(&bin);
+    let (code, body) = home.run_json(&["self-install", "--repo", repo.to_str().unwrap(), "--bin-dir", bin.to_str().unwrap()]);
+    assert_eq!(code, 2, "{body}");
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("rebuild") || msg.contains("not built from a git checkout"), "{msg}");
+    assert!(!bin.join("summonr").exists(), "nothing installed");
+}
+
+#[test]
+fn the_root_step_is_refused_without_root_and_its_hash() {
+    let home = CliHome::new("summonr-selfinstall-root");
+    let (code, body) = home.run_json(&["self-install", "--system", "--sha256", &"0".repeat(64)]);
+    assert_eq!(code, 2, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("with sudo"), "{body}");
+    let (code, body) = home.run_json(&["self-install", "--sha256", &"0".repeat(64)]);
+    assert_eq!(code, 2, "{body}");
+}
+
+#[test]
+fn dev_self_install_installs_one_binary_and_links_the_stale_copy() {
+    let home = CliHome::new("summonr-selfinstall-dev");
+    if version_json(&home)["channel"] == "release" {
+        return; // `--dev` is refused for a release build; covered by unit tests.
+    }
+    let bin = home.join("canon");
+    private_dir(&bin);
+    let local = home.join(".local/bin");
+    private_dir(&local);
+    std::fs::write(local.join("summonr"), b"a stale copy").unwrap();
+    let path = format!("{}:/usr/bin:/bin", local.display());
+    let out = home
+        .cmd()
+        .env("PATH", &path)
+        .args(["self-install", "--dev", "--bin-dir", bin.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let code = out.status.code().unwrap();
+    // 12 only when this machine has other summonr units the temp canonical cannot satisfy.
+    assert!(code == 0 || code == 12, "{body}");
+    let canonical = bin.join("summonr");
+    assert_eq!(sha256(&canonical), sha256(Path::new(env!("CARGO_BIN_EXE_summonr"))));
+    assert_eq!(std::fs::metadata(&canonical).unwrap().permissions().mode() & 0o7777, 0o755);
+    assert_eq!(std::fs::read_link(local.join("summonr")).unwrap(), canonical);
+    let steps = body["data"]["steps"].to_string();
+    assert!(steps.contains("install") && steps.contains("link"), "{body}");
+    // Running it again changes nothing.
+    let again = home
+        .cmd()
+        .env("PATH", &path)
+        .args(["self-install", "--dev", "--bin-dir", bin.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(body["data"]["canonical"]["current"], true, "{body}");
+    assert!(!body["data"]["steps"].to_string().contains("link "), "{body}");
+}
+
+#[test]
+fn self_install_refuses_when_the_database_is_newer_than_the_binary() {
+    let home = CliHome::new("summonr-selfinstall-newer");
+    let v = version_json(&home);
+    sqlite_at_schema(&home.join("state/summonr.db"), v["schema"].as_i64().unwrap() as i32 + 1);
+    let bin = home.join("canon");
+    private_dir(&bin);
+    let dev = if v["channel"] == "dev" { vec!["--dev"] } else { vec![] };
+    let mut args = vec!["self-install", "--bin-dir", bin.to_str().unwrap()];
+    args.extend(dev);
+    let (code, body) = home.run_json(&args);
+    if v["channel"] == "release" && code == 2 {
+        return; // A release build refuses on the source check first.
+    }
+    assert_eq!(code, 5, "{body}");
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("refusing to downgrade") && msg.contains(v["build"].as_str().unwrap()), "{msg}");
+    assert!(!bin.join("summonr").exists(), "nothing installed");
+}
+
+#[test]
+fn core_migrate_refuses_a_newer_database_without_touching_it() {
+    let home = CliHome::new("summonr-migrate-newer");
+    let db = home.join("state/summonr.db");
+    sqlite_at_schema(&db, i32::MAX);
+    let before = sha256(&db);
+    let (code, body) = home.run_json(&["core", "migrate"]);
+    assert_eq!(code, 5, "{body}");
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("is newer than schema version") && msg.contains("writer version unknown"), "{msg}");
+    assert!(msg.contains(version_json(&home)["build"].as_str().unwrap()), "names this binary's build: {msg}");
+    assert!(!home.join("state/backups").exists());
+    assert_eq!(sha256(&db), before, "the refused database is untouched");
+}
+
+#[test]
+fn core_migrate_with_no_database_says_so() {
+    let home = CliHome::new("summonr-migrate-none");
+    let (code, body) = home.run_json(&["core", "migrate"]);
+    assert_eq!(code, 11, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("no state database"), "{body}");
+}
+
+#[test]
+fn doctor_flags_a_drifted_copy() {
+    let home = CliHome::new("summonr-doctor-cli");
+    let canon = home.join("canon");
+    private_dir(&canon);
+    std::fs::copy(env!("CARGO_BIN_EXE_summonr"), canon.join("summonr")).unwrap();
+    let cargo = home.join(".cargo/bin");
+    private_dir(&cargo);
+    std::fs::write(cargo.join("summonr"), b"an older build").unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        format!(r#"{{"mcpServers":{{"summonr":{{"command":"{}","args":["mcp"]}}}}}}"#, cargo.join("summonr").display()),
+    )
+    .unwrap();
+    let out = home
+        .cmd()
+        .env("PATH", format!("{}:/usr/bin:/bin", canon.display()))
+        .args(["doctor", "--bin-dir", canon.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(12), "{}", String::from_utf8_lossy(&out.stdout));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let problems = body["data"]["problems"].to_string();
+    assert!(problems.contains("different summonr binaries"), "{problems}");
+    assert!(problems.contains(".claude.json (Claude Code: summonr)"), "{problems}");
+    let binaries = body["data"]["binaries"].as_array().unwrap();
+    let canon_entry = binaries.iter().find(|b| b["path"] == canon.join("summonr").to_str().unwrap()).unwrap();
+    assert_eq!(canon_entry["build"], version_json(&home)["build"], "build read from the bytes: {canon_entry}");
+    let stale = binaries.iter().find(|b| b["path"] == cargo.join("summonr").to_str().unwrap()).unwrap();
+    assert_eq!(stale["build"], Value::Null);
+}

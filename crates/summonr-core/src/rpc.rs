@@ -70,7 +70,7 @@ pub struct Client {
 
 const MAX_CORE_PUB_BYTES: u64 = 4096;
 
-pub const VERSION_FIX: &str = "install the same binary everywhere, then `summonr core restart`";
+pub const VERSION_FIX: &str = "install one binary everywhere (`summonr doctor` lists every copy; `summonr self-install` links them to one), then `summonr core restart`";
 pub const MCP_AUTOSTART: &str = "SUMMONR_INTERNAL_MCP_AUTOSTART";
 
 /// Warnings about the environment, added to every envelope (and stderr).

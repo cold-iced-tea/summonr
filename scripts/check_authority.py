@@ -44,6 +44,10 @@ ALLOWLIST = [
     ("crates/summonr-core/src/core.rs", "record_run_principals", "familiar_allowed", 1, "schema migration 16: backfill pinned child rituals into legacy familiars.allowed"),
     ("crates/summonr-core/src/core/storage.rs", "write_host_export", "host_write", 1, "authorized atomic host-export primitive (Act::WritePath + 0o600 staging)"),
     ("crates/summonr-core/src/core/org.rs", "org_init", "host_write", 1, "core config/root.pub pin creation"),
+    ("crates/summonr-core/src/core/upgrade.rs", "migrate_offline", "host_write", 1, "core migrate: open state/core.lock (O_NOFOLLOW, 0600) to exclude a running core"),
+    ("crates/summonr-core/src/core/upgrade.rs", "state_schema_from_header", "host_write", 1, "read-only O_NOFOLLOW open of the database header (no write flags)"),
+    ("crates/summonr-core/src/core/upgrade.rs", "backup_before_migration", "host_write", 1, "owner-only O_EXCL|O_NOFOLLOW backup file under state/backups before migration"),
+    ("src/cli/install.rs", "euid", "geteuid", 1, "CLI helper: self-install picks the user step or the root-only --system step by effective UID"),
 ]
 
 

@@ -115,7 +115,7 @@ fn autostart_returns_the_migration_recovery_hint() {
     assert_eq!(code, 8, "{body}");
     let error = body["error"]["message"].as_str().unwrap();
     assert!(error.contains("writer version unknown"), "{error}");
-    assert!(error.contains("\nnext: install the same binary everywhere"), "{error}");
+    assert!(error.contains("\nnext: install one binary everywhere"), "{error}");
 }
 
 fn serve_fake_core(
