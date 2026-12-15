@@ -1,9 +1,10 @@
 diff --git a/app/load.py b/app/load.py
-index 1111111..2222222 100644
---- a/app/load.py
+new file mode 100644
+index 0000000..2222222
+--- /dev/null
 +++ b/app/load.py
-@@ -1,1 +1,6 @@
- import json
+@@ -0,0 +1,6 @@
++import json
 +def load(text):
 +    try:
 +        return json.loads(text)
