@@ -68,6 +68,34 @@ def check_proposal_handoff(env):
     assert not executed['isError'], executed
     assert executed['structuredContent']['result'] == {'total_minor': 125}, executed
 
+def check_checkers(env):
+    """Smoke-run both diff checkers on the synthetic Rust and Python diffs.
+
+    Each must give a verdict other than unknown, print one contract object,
+    and exit with the code that verdict maps to.
+    """
+    exits = {'clear': 0, 'flag': 1, 'unknown': 3}
+    fixtures = sorted((ROOT / 'tests/fixtures/checkers').glob('*.diff'))
+    langs = {f.name.split('-')[0] for f in fixtures}
+    assert len(fixtures) >= 10 and langs == {'py', 'rs'}, fixtures
+    for checker in ('bug-scan', 'bug-scan-tuned'):
+        for fixture in fixtures:
+            res = subprocess.run([str(BINARY), 'checker', checker, str(fixture)], env=env,
+                                 text=True, capture_output=True, timeout=15)
+            out = json.loads(res.stdout)
+            assert set(out) == {'checker', 'verdict', 'findings', 'reasons', 'files', 'rule_hits', 'timing_ms'}, out
+            assert out['checker'] == checker and res.returncode == exits[out['verdict']], (fixture, res)
+            assert out['verdict'] != 'unknown', (checker, fixture.name, out)
+            if 'clean' in fixture.name:
+                assert out['verdict'] == 'clear', (checker, fixture.name, out)
+            elif checker == 'bug-scan-tuned':
+                assert out['verdict'] == 'flag', (checker, fixture.name, out)
+    listed = run('checker', 'list', env=env)
+    assert [c['name'] for c in listed['not_a_code_checker']] == ['transmutation-gate', 'pool-kill'], listed
+    res = subprocess.run([str(BINARY), 'checker', 'pool-kill', str(fixtures[0])], env=env,
+                         text=True, capture_output=True, timeout=15)
+    assert res.returncode == 2 and not res.stdout, res
+
 def main():
     with tempfile.TemporaryDirectory(prefix='summonr-contract-check-') as tmp:
         home = pathlib.Path(tmp)
@@ -87,6 +115,7 @@ def main():
         compiled = run('compile', str(file), env=env)
         assert compiled['valid'] and not (home / 'state').exists(), 'offline compiler started core'
         try:
+            check_checkers(env)
             check_proposal_handoff(env)
             pure = run('run', str(ROOT / 'tests/fixtures/rituals/total-receipt.yaml'),
                        '--arg', 'text={"amounts_minor":[100,25]}', '--wait', env=env)
@@ -159,7 +188,7 @@ def main():
                              text=True, capture_output=True, timeout=30)
         assert res.returncode == 0, (script, res.returncode, res.stdout, res.stderr)
 
-    print('PASS: offline compiler, signed proposal handoff, production MCP handoff, idempotency, user-only policy, HTTP boundaries, book links, ward/fence self-tests')
+    print('PASS: offline compiler, diff checkers, signed proposal handoff, production MCP handoff, idempotency, user-only policy, HTTP boundaries, book links, ward/fence self-tests')
 
 if __name__ == '__main__':
     main()

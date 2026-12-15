@@ -871,6 +871,10 @@ struct Walk<'a> {
     limit: usize,
     visited: usize,
     truncated: bool,
+    /// Directories not entered because `max_depth` was reached.
+    depth_limited: usize,
+    /// Symlinks seen and not followed (to files or directories).
+    skipped_symlinks: usize,
     paths: std::collections::BinaryHeap<String>,
 }
 
@@ -892,7 +896,11 @@ impl Walk<'_> {
             let name = entry.file_name().into_string()
                 .map_err(|_| Fail::Invalid("directory contains non-UTF-8 names".into()))?;
             let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-            if kind.is_dir() && depth > 1 {
+            if kind.is_symlink() {
+                self.skipped_symlinks += 1;
+            } else if kind.is_dir() && depth <= 1 {
+                self.depth_limited += 1;
+            } else if kind.is_dir() {
                 self.visit(&open_at(dir, &name, true)?, &path, depth - 1, auth)?;
             } else if kind.is_file() && name.ends_with(self.suffix) {
                 self.paths.push(path);
@@ -977,6 +985,8 @@ impl Reagent for Files {
                 ("path", Ty::Str),
                 ("paths", Ty::List(Box::new(Ty::Str))),
                 ("truncated", Ty::Bool),
+                ("depth_limited", Ty::Int),
+                ("skipped_symlinks", Ty::Int),
             ]),
             "list" => closed_obj([
                 ("root", Ty::Str),
@@ -1083,12 +1093,21 @@ impl Reagent for Files {
                     limit: args["max_entries"].as_u64().unwrap_or(1000).min(10_000) as usize,
                     paths: Default::default(),
                     truncated: false,
+                    depth_limited: 0,
+                    skipped_symlinks: 0,
                     visited: 0,
                 };
                 let depth = args["max_depth"].as_u64().unwrap_or(8).min(32);
                 let prefix = segments(path)?.join("/");
                 walk.visit(&open(root, path, true)?, &prefix, depth, auth)?;
-                Ok(json!({"root":root,"path":path,"paths":walk.paths.into_sorted_vec(),"truncated":walk.truncated}))
+                Ok(json!({
+                    "root": root,
+                    "path": path,
+                    "paths": walk.paths.into_sorted_vec(),
+                    "truncated": walk.truncated,
+                    "depth_limited": walk.depth_limited,
+                    "skipped_symlinks": walk.skipped_symlinks,
+                }))
             }
             "read_text" | "read_json" => {
                 let mut file = open(root, path, false)?;
@@ -1268,7 +1287,12 @@ mod tests {
             run("walk", args)
         };
         assert_eq!(walk(json!({})).unwrap()["paths"], json!(["b.rs","sub/a.txt"]));
-        assert_eq!(walk(json!({"max_depth":1})).unwrap()["paths"], json!(["b.rs"]));
+        assert_eq!(walk(json!({})).unwrap()["depth_limited"], 0);
+        let shallow = walk(json!({"max_depth":1})).unwrap();
+        assert_eq!(shallow["paths"], json!(["b.rs"]));
+        // The walk says what it did not enter, so a caller can refuse a partial listing.
+        assert_eq!(shallow["depth_limited"], 1, "{shallow}");
+        assert!(walk(json!({})).unwrap()["skipped_symlinks"].as_u64().unwrap() >= 1);
         assert_eq!(walk(json!({"ext":".txt"})).unwrap()["paths"], json!(["sub/a.txt"]));
         let partial = walk(json!({"max_entries":1})).unwrap();
         assert_eq!(partial["paths"], json!(["b.rs"]));

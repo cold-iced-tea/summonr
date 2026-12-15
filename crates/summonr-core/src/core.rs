@@ -1739,6 +1739,8 @@ mod petition_tests;
 #[cfg(test)]
 mod wave2c_tests;
 #[cfg(test)]
+mod checker_tests;
+#[cfg(test)]
 mod emend_tests;
 #[cfg(test)]
 mod familiar_tests;

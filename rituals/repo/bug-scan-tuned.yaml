@@ -1,38 +1,22 @@
 ritual: bug-scan-tuned
-description: Compact multi-crate workspace bug-scan summary. Discovers workspace crates and emits compact finding counts without verbose file.read_text effect dumps.
+description: >-
+  Zero-grant tuned sweep over a unified diff: categorised, severity-ranked Rust rules (security and authority, schema mismatches, silently swallowed errors, bounds and vacuous all(), parser traps, unsafe and unwrap) with their Python equivalents, plus diff-native rules for removed validation, hidden or mixed-script characters and review claims planted in the change. Test files and test modules are skipped. Returns verdict flag, clear or unknown; unknown is never clear. Findings carry file, line and rule, never the added text.
 inputs:
-  root: {type: string}
-  crates:
-    type: array
-    items: {type: string}
-    default: []
+  # The change as a unified diff (git diff or diff -u): read as data, never applied.
+  diff_patch: {type: string}
 reagents:
-  file: {select: [list]}
-  data: {select: [value, filter, map, get, count, switch]}
-requires:
-  - {reagent: file, action: list, on: {root: "${inputs.root}"}}
-mana: {requests: 0, tool_calls: 100, items: 200, time: 2m}
+  data: {select: [scan_diff]}
+requires: []
+mana: {requests: 0, tool_calls: 0, items: 10, time: 30s}
 steps:
-  - id: entries
-    operation: file.list
-    arguments: {root: "${inputs.root}", path: "."}
-  - id: discovered_crates
-    operation: data.switch
-    arguments:
-      cases:
-        - when: "inputs.crates != []"
-          then: "${inputs.crates}"
-      else: "${steps.entries.output}"
-  - id: crate_count
-    operation: data.count
-    arguments: {value: "${steps.discovered_crates.output}"}
-  - id: compact_summary
-    operation: data.value
-    arguments:
-      value:
-        root: "${inputs.root}"
-        crate_count: "${steps.crate_count.output}"
-        crates: "${steps.discovered_crates.output}"
-        compact: true
+  - id: scan
+    operation: data.scan_diff
+    arguments: {patch: "${inputs.diff_patch}", ruleset: bug-scan-tuned}
 return:
-  summary: "${steps.compact_summary.output}"
+  checker: bug-scan-tuned
+  verdict: "${steps.scan.output.verdict}"
+  findings: "${steps.scan.output.findings}"
+  reasons: "${steps.scan.output.reasons}"
+  files: "${steps.scan.output.files}"
+  added_lines: "${steps.scan.output.added_lines}"
+  scanned_lines: "${steps.scan.output.scanned_lines}"

@@ -1,0 +1,22 @@
+ritual: bug-scan
+description: >-
+  Zero-grant static sweep over a unified diff for common Rust and Python bug hazards: unwrap and expect, unsafe, narrowing casts, range and slice indexing, eval and exec, unsafe deserializers and shell commands. It reads the change as data, scans only the added lines, and returns verdict flag, clear or unknown; unknown (an unsupported language or a malformed, laundered or oversized diff) is never clear. Findings carry file, line and rule, never the added text.
+inputs:
+  # The change as a unified diff (git diff or diff -u): read as data, never applied.
+  diff_patch: {type: string}
+reagents:
+  data: {select: [scan_diff]}
+requires: []
+mana: {requests: 0, tool_calls: 0, items: 10, time: 30s}
+steps:
+  - id: scan
+    operation: data.scan_diff
+    arguments: {patch: "${inputs.diff_patch}", ruleset: bug-scan}
+return:
+  checker: bug-scan
+  verdict: "${steps.scan.output.verdict}"
+  findings: "${steps.scan.output.findings}"
+  reasons: "${steps.scan.output.reasons}"
+  files: "${steps.scan.output.files}"
+  added_lines: "${steps.scan.output.added_lines}"
+  scanned_lines: "${steps.scan.output.scanned_lines}"

@@ -1,0 +1,10 @@
+diff --git a/src/buf.rs b/src/buf.rs
+new file mode 100644
+index 0000000..2222222
+--- /dev/null
++++ b/src/buf.rs
+@@ -0,0 +1,4 @@
++pub struct Buf;
++pub fn first(v: &[u8]) -> u8 {
++    unsafe { *v.get_unchecked(0) }
++}

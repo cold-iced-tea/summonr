@@ -877,6 +877,25 @@ return:
         }
     }
 
+    // Checkers read their own diff file, so a diff that is too large or not
+    // UTF-8 is an `unknown` verdict rather than an input error.
+    if possessed.is_none() && op.verb == "checker" {
+        if op.positionals.first().map(String::as_str) == Some("list") {
+            if op.positionals.len() > 1 {
+                return finish(Err(syntax_at(1, "`checker list` takes nothing more")), json_out, |_| {});
+            }
+            return finish(Ok(cli::checker::list()), json_out, |v| {
+                for c in v["code_checkers"].as_array().into_iter().flatten() {
+                    println!("{}  ({} rules)", s(c, "name"), c["rules"].as_array().map_or(0, Vec::len));
+                }
+                for c in v["not_a_code_checker"].as_array().into_iter().flatten() {
+                    println!("{}  not a code checker: {}", s(c, "name"), s(c, "reason"));
+                }
+            });
+        }
+        return cli::checker::command(&op);
+    }
+
     if let Err(e) = read_arg_files(&mut op) {
         return finish(Err(e), json_out, |_| {});
     }

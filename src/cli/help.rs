@@ -228,6 +228,22 @@ const SPECS: &[Spec] = &[
         exits: &[(5, "no baseline"), (12, "drifted"), (13, "inconclusive")],
     },
     Spec {
+        verb: "checker",
+        usage: "checker bug-scan|bug-scan-tuned FILE [--repo DIR] [--root-manifest FILE] [--parent-tree OID] | checker NAME --arg-file diff_patch=FILE | checker list [--json]",
+        flags: &["--arg-file", "--repo", "--root-manifest", "--parent-tree", "--json"],
+        examples: &[
+            "summonr checker bug-scan-tuned change.diff",
+            "summonr checker bug-scan --arg-file diff_patch=change.diff --repo ./parent",
+            "summonr checker list --json",
+        ],
+        data: &[
+            ("verdict", "flag, clear or unknown; printed as one JSON object, not an envelope"),
+            ("findings", "file, line, rule and message for each hit; never the added text"),
+            ("not_a_code_checker", "with list: commands that do not check a change, and why"),
+        ],
+        exits: &[(0, "clear"), (1, "flag"), (2, "usage error"), (3, "unknown: the diff could not be judged")],
+    },
+    Spec {
         verb: "validate",
         usage: "compile FILE [--full] [--json]",
         flags: &["--full", "--json"],

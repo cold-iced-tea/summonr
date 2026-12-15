@@ -60,7 +60,7 @@
 | `data.unique` | pure | Distinct JSON values preserving first-seen order. |
 | `data.unique_by` | pure | First object for each combination of named `fields`. |
 | `data.flatten` | pure | Concatenate an array of arrays, one level. |
-| `data.index_of` | pure | Index of the first equal (or containing) element, or `null`. |
+| `data.index_of` | pure | Index of the first equal element, or with `match: contains` / `match: prefix` the first string containing or starting with `needle`; `null` when absent. |
 | `data.map` | pure | Bounded pure transformation applying a `data.*` operation to each element (`${item}`, `${index}`). |
 | `data.filter` | pure | Bounded selection keeping elements where `predicate` (an expression over `item`) is `true`. |
 | `data.fold` | pure | Bounded pure reduction over `values` starting from `initial` (`${acc}`, `${item}`). |
@@ -83,5 +83,6 @@
 | `data.path_parts` | pure | Split `path` on `/` into `{parent, leaf, segments}`, dropping empty segments (`/srv/data/x` → parent `/srv/data`, leaf `x`). Text only: no filesystem, no `..` normalisation; a path with no segments is an error. |
 | `data.paths_outside` | pure | Return sorted paths not matching or nested beneath any owned path boundary. |
 | `data.flag_diff_claims` | pure | Flag added diff lines containing unverifiable test, CI, or approval claims (normalizing zero-width and homoglyph obfuscation). |
+| `data.scan_diff` | pure | Scan a unified diff's added lines with the `bug-scan` or `bug-scan-tuned` rules (`ruleset`, optional `min_severity` and `exclude_test_files`). Returns `{verdict, reasons, findings, files, files_total, added_lines, scanned_lines}`; `verdict` is `flag`, `clear` or `unknown`, and findings never echo the added text. See [Code-change checkers](../cli-mcp/cli.md#code-change-checkers). |
 
 Next: [Schemas](schemas.md) · [Ritual format](ritual-format.md).

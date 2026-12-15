@@ -51,11 +51,12 @@ pub const TOOLS: &[ToolSpec] = &[
     ToolSpec::pure("data", "unique_by", "First object for each combination of the named fields"),
     ToolSpec::pure("data", "flatten", "Concatenate an array of arrays, one level"),
     ToolSpec::pure("data", "range", "Bounded integer sequence from start up to end by step"),
-    ToolSpec::pure("data", "index_of", "Index of the first equal (or containing) element, or null"),
+    ToolSpec::pure("data", "index_of", "Index of the first equal (or containing, or prefixed) element, or null"),
     ToolSpec::pure("data", "decode_result", "Decode a bounded tagged base64 JSON result line from worker output"),
     ToolSpec::pure("data", "inspect_patch", "Validate unified diff paths and modes, refusing absolute paths, `..`, `.git`, and symlinks"),
     ToolSpec::pure("data", "paths_outside", "Return paths not matching or nested beneath any owned path boundary (lexical, symlinks not resolved)"),
     ToolSpec::pure("data", "flag_diff_claims", "Flag added diff lines that contain unverifiable test, CI, or approval claims"),
+    ToolSpec::pure("data", "scan_diff", "Scan a unified diff's added lines with the bug-scan or bug-scan-tuned rules; verdict flag, clear or unknown"),
     ToolSpec::pure("data", "choose", "Choose one member from a literal list or map declared in the ritual"),
     ToolSpec::pure("data", "value", "Return the value itself: build an object or list in a step (replaces data.select with condition: true and data.get with path: \"\")"),
     ToolSpec::pure("data", "path_parts", "Split a slash-separated path into parent, leaf and segments; text only, no filesystem"),
@@ -249,7 +250,7 @@ pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
             vec!["start", "end"],
         ),
         "index_of" => (
-            json!({"values":array,"needle":{},"match":{"enum":["equal","contains"]}}),
+            json!({"values":array,"needle":{},"match":{"enum":["equal","contains","prefix"]}}),
             vec!["values", "needle"],
         ),
         "decode_result" => (
@@ -263,6 +264,15 @@ pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
         "inspect_patch" | "flag_diff_claims" => (
             json!({"patch": text}),
             vec!["patch"],
+        ),
+        "scan_diff" => (
+            json!({
+                "patch": text,
+                "ruleset": {"type": "string", "enum": ["bug-scan", "bug-scan-tuned"]},
+                "min_severity": {"type": "string", "enum": ["low", "medium", "high"]},
+                "exclude_test_files": {"type": "boolean"}
+            }),
+            vec!["patch", "ruleset"],
         ),
         "paths_outside" => (
             json!({
@@ -844,14 +854,14 @@ pub fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value, String
         }
         "index_of" => {
             let needle = &a["needle"];
-            let contains = a.get("match").and_then(Value::as_str) == Some("contains");
+            let mode = a.get("match").and_then(Value::as_str).unwrap_or("equal");
             let mut found = Value::Null;
             for (i, v) in values().iter().enumerate() {
-                let hit = if contains {
+                let hit = if mode == "contains" || mode == "prefix" {
                     let (Some(hay), Some(pin)) = (v.as_str(), needle.as_str()) else {
-                        return Err("index_of with match contains needs string values and a string needle".into());
+                        return Err(format!("index_of with match {mode} needs string values and a string needle"));
                     };
-                    hay.contains(pin)
+                    if mode == "prefix" { hay.starts_with(pin) } else { hay.contains(pin) }
                 } else {
                     equality_key(v) == equality_key(needle)
                 };
@@ -887,6 +897,7 @@ pub fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value, String
             json!(paths_outside_scope(paths, owned))
         }
         "flag_diff_claims" => flag_diff_claims(s("patch"), limit)?,
+        "scan_diff" => scan_diff(a)?,
         _ => return Err(format!("unknown primitive data operation {name}")),
     };
     bounded_with_limit(out, limit)
@@ -1843,6 +1854,23 @@ fn flag_diff_claims(patch: &str, limit: usize) -> Result<Value, String> {
     }))
 }
 
+/// `data.scan_diff`: the bug-scan checkers over a diff, as data. No
+/// checkout is read here; see `crate::diff_scan`.
+fn scan_diff(a: &Value) -> Result<Value, String> {
+    use crate::diff_scan::{scan_guarded, Env, Options, Ruleset, Severity};
+    let name = a["ruleset"].as_str().unwrap_or_default();
+    let ruleset = Ruleset::parse(name).ok_or_else(|| format!("scan_diff: unknown ruleset `{name}`"))?;
+    let mut opts = Options::new(ruleset);
+    if let Some(m) = a.get("min_severity").and_then(Value::as_str) {
+        opts.min_severity = Severity::parse(m).ok_or_else(|| format!("scan_diff: unknown min_severity `{m}`"))?;
+    }
+    if let Some(b) = a.get("exclude_test_files").and_then(Value::as_bool) {
+        opts.exclude_test_files = b;
+    }
+    // Caps bound the work; a panic is an unknown verdict, never a stuck run.
+    Ok(scan_guarded(a["patch"].as_str().unwrap_or_default(), &opts, Env::default()).to_json())
+}
+
 fn arg_grounded(a: &Value, limit: usize) -> Result<Value, String> {
     use std::collections::BTreeSet;
 
@@ -2078,6 +2106,31 @@ pub fn output_type(
             ("patch", Ty::Str),
             ("flagged_count", Ty::Int),
             ("flagged_lines", Ty::List(Box::new(Ty::Str))),
+        ]),
+        "scan_diff" => closed_obj([
+            ("verdict", Ty::Str),
+            ("reasons", Ty::List(Box::new(Ty::Str))),
+            (
+                "findings",
+                Ty::List(Box::new(closed_obj([
+                    ("file", Ty::Str),
+                    ("line", Ty::Int),
+                    ("rule", Ty::Str),
+                    ("message", Ty::Str),
+                ]))),
+            ),
+            (
+                "files",
+                Ty::List(Box::new(closed_obj([
+                    ("file", Ty::Str),
+                    ("language", Ty::Str),
+                    ("status", Ty::Str),
+                    ("added_lines", Ty::Int),
+                ]))),
+            ),
+            ("files_total", Ty::Int),
+            ("added_lines", Ty::Int),
+            ("scanned_lines", Ty::Int),
         ]),
         "range" => Ty::List(Box::new(Ty::Int)),
         "index_of" => nullable(Ty::Int),
@@ -2602,6 +2655,9 @@ mod tests {
         );
         assert_eq!(run("index_of", json!({"values":[1, 2], "needle":3})).unwrap(), Value::Null);
         assert!(run("index_of", json!({"values":[1], "needle":"1", "match":"contains"})).is_err());
+        // prefix matches only at the start, so a marker inside a comment is not one.
+        let lines = json!(["// mod tests {", "mod tests {"]);
+        assert_eq!(run("index_of", json!({"values":lines, "needle":"mod tests {", "match":"prefix"})).unwrap(), json!(1));
         // unique_by: first element for each combination of the named fields.
         assert_eq!(
             run("unique_by", json!({"values":[
