@@ -275,6 +275,7 @@ pub struct Case {
 
 impl Core {
     fn open_inner(paths: Paths, mcp: bool) -> Result<Arc<Core>, String> {
+        upgrade::check_no_recovery_in_progress(&paths)?;
         let mut tightened = Vec::new();
         for d in [&paths.runtime, &paths.state, &paths.config] {
             if crate::util::ensure_private_dir(d)? {

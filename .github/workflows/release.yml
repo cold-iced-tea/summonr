@@ -94,6 +94,14 @@ jobs:
           sha256sum summonr-*.tar.gz summonr-*/summonr > SHA256SUMS
           cat SHA256SUMS
 
+      # Upload SHA256SUMS as a workflow artifact so upgrade-summonr.sh can
+      # bind the checksums directly to this verified release.yml run's digest.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
       - uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
         with:
           files: |

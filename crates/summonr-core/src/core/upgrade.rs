@@ -65,6 +65,24 @@ fn user_version(db: &Connection) -> Result<i64, String> {
         .map_err(|e| format!("cannot read the state database schema version: {e}"))
 }
 
+/// Refuse to start a core or migrate while a rollback recovery-intent marker
+/// is present, so no reader can open a half-switched generation.
+pub(super) fn check_no_recovery_in_progress(paths: &Paths) -> Result<(), String> {
+    let candidates = [
+        paths.state.parent().map(|p| p.join(".summonr-recovery-in-progress")),
+        Some(paths.state.join(".summonr-recovery-in-progress")),
+    ];
+    for marker in candidates.into_iter().flatten() {
+        if std::fs::symlink_metadata(&marker).is_ok() {
+            return Err(format!(
+                "recovery is in progress (marker {} exists); finish or undo rollback-summonr.sh before starting the core",
+                marker.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a database whose schema is newer than this binary, before writing
 /// WAL files or creating keys.
 pub(super) fn check_schema_not_newer(db: &Connection) -> Result<(), String> {
@@ -202,6 +220,7 @@ pub struct MigrateReport {
 /// binary as the writer. Holds the core lock throughout, so no core can
 /// start against a half-done upgrade.
 pub fn migrate_offline(paths: &Paths) -> Result<MigrateReport, String> {
+    check_no_recovery_in_progress(paths)?;
     let db_path = paths.db();
     if !db_path.try_exists().map_err(|e| format!("cannot locate the state database: {e}"))? {
         return Err(format!("no state database at {}; nothing to migrate", db_path.display()));
@@ -468,10 +487,29 @@ mod tests {
     fn core_open_refuses_newer_schema_before_wal_or_key() {
         let (dir, paths) = home();
         old_database(&paths, SCHEMA_VERSION + 1, "9.9.9");
+        let before_bytes = std::fs::read(paths.db()).unwrap();
         let err = Core::open(paths.clone()).err().expect("newer schema must be refused");
         assert!(err.contains("is newer than schema version"), "{err}");
         assert!(!PathBuf::from(format!("{}-wal", paths.db().display())).exists(), "must not create WAL before schema check");
-        assert!(!paths.state.join("core.key").exists(), "must not create core key before schema check");
+        assert!(!paths.config.join("core.key").exists(), "must not create config/core.key before schema check");
+        assert!(!paths.config.join("core.pub").exists(), "must not create config/core.pub before schema check");
+        assert_eq!(std::fs::read(paths.db()).unwrap(), before_bytes, "must not mutate DB header/journal_mode before schema check");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn core_open_and_migrate_refuse_while_recovery_marker_exists() {
+        let (dir, paths) = home();
+        one_schema_behind(&paths);
+        let marker = dir.join(".summonr-recovery-in-progress");
+        std::fs::write(&marker, r#"{"phase":"switching"}"#).unwrap();
+        let err = Core::open(paths.clone()).err().expect("core open must refuse while recovery marker exists");
+        assert!(err.contains("recovery is in progress"), "{err}");
+        let merr = migrate_offline(&paths).unwrap_err();
+        assert!(merr.contains("recovery is in progress"), "{merr}");
+        std::fs::remove_file(&marker).unwrap();
+        let core = Core::open(paths.clone()).expect("core opens once recovery marker is removed");
+        drop(core);
         let _ = std::fs::remove_dir_all(dir);
     }
 
