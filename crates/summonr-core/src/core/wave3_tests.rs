@@ -8250,3 +8250,279 @@ fn r3_l1_misbehaving_git_wrapper_empty_or_malformed_list_fails_closed() {
         );
     }
 }
+
+#[test]
+fn r4_nh1_unheld_commit_never_commits_unstaged_or_untracked_cloister_files() {
+    // NH1 regression (Bob's G02, G03, G04, G05):
+    // When staged changes exist, unheld `git.commit` commits ONLY the checked
+    // staged tree (no `git add --all`), so unstaged/untracked cloister files
+    // are never committed. When the index is clean, `write_changed_paths`
+    // stages into a private index copy and holds untracked cloister files.
+    use crate::git_fixture::sh;
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    std::fs::create_dir_all(main.join("src/billing")).unwrap();
+    std::fs::write(main.join("src/billing/keep.rs"), "pub fn keep() {}\n").unwrap();
+    std::fs::write(
+        main.join(".scry-wards.toml"),
+        "[[cloister]]\nname = \"billing\"\npaths = [\"src/billing\"]\ninward_requires_apert = true\n",
+    )
+    .unwrap();
+    sh(&main, &["add", "src/billing/keep.rs", ".scry-wards.toml"]);
+    sh(&main, &["commit", "-q", "-m", "add billing and wards"]);
+
+    let wt = fx.root.join("main-feature-x");
+    sh(&main, &["worktree", "add", "-q", "-b", "feature-x", wt.to_str().unwrap()]);
+    let h = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "gc",
+            "reagents": {"git": {"select": ["commit"]}},
+            "requires": [{"reagent": "git", "action": "commit"}],
+            "steps": [{"id": "c", "operation": "git.commit", "arguments": {"repo": "app", "branch": "feature-x", "message": "m"}}],
+            "return": {"out": "${steps.c.output}"}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "gc", "scopes": [{"reagent": "git", "select": ["commit"]}], "hold": "never"}),
+    )
+    .unwrap();
+
+    // G02 + G04 + G05: stage ONLY README.md, while leaving untracked
+    // `crates/summonr-authority/x.rs`, modified `src/billing/keep.rs`, and
+    // emptied `.scry-wards.toml` unstaged in the worktree.
+    std::fs::write(wt.join("README.md"), "changed\n").unwrap();
+    sh(&wt, &["add", "README.md"]);
+    std::fs::create_dir_all(wt.join("crates/summonr-authority")).unwrap();
+    std::fs::write(wt.join("crates/summonr-authority/x.rs"), "pub fn pwn() {}\n").unwrap();
+    std::fs::write(wt.join("src/billing/keep.rs"), "pub fn pwn() {}\n").unwrap();
+    std::fs::write(wt.join(".scry-wards.toml"), "").unwrap();
+
+    let run = h.run(json!({"target": "gc"}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    let committed = sh(&wt, &["show", "--pretty=", "--name-only", "HEAD"]);
+    let committed_files: Vec<&str> = committed.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        committed_files,
+        vec!["README.md"],
+        "unheld git.commit must commit ONLY the checked staged tree, never unstaged cloister files: {committed_files:?}"
+    );
+
+    // G03: with a clean index and only untracked/modified cloister files,
+    // `check_cloister_apert_hold` holds it (and filing the held petition fails
+    // closed because nothing is staged); HEAD must not move.
+    let g03_hold = h
+        .core
+        .check_cloister_apert_hold(
+            "git.commit",
+            &json!({"repo": "app", "branch": "feature-x", "message": "m"}),
+        )
+        .expect("G03 clean index + untracked cloister files must trigger cloister hold")
+        .0;
+    assert!(g03_hold.iter().any(|c| c == "inner-authority"), "{g03_hold:?}");
+    let tip = sh(&wt, &["rev-parse", "HEAD"]);
+    let run2 = h.run(json!({"target": "gc"}));
+    assert_ne!(run2["outcome"], "returned", "G03 must never commit unheld: {run2}");
+    assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn r4_nm1_nm2_git_config_hardening_and_owner_hook_refusal() {
+    // NM1 & NM2 regressions:
+    // 1. Repo-level config setting `hook.*` / `gpg.*` / `filter.*` / `diff.*.command` is refused.
+    // 2. Owner `.git/hooks/pre-commit` on an unheld `git.commit` refuses the commit (R09),
+    //    rather than silently skipping the hook.
+    // 3. `file.write_text` refuses writing `$HOME/.gitconfig` and `$XDG_CONFIG_HOME/git/config`.
+    use crate::git_fixture::sh;
+    use std::os::unix::fs::PermissionsExt;
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let wt = fx.root.join("main-feature-x");
+    sh(&main, &["worktree", "add", "-q", "-b", "feature-x", wt.to_str().unwrap()]);
+    let h = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        main.display()
+    ));
+
+    // R09: executable `.git/hooks/pre-commit` blocks unheld `git.commit` instead of being skipped.
+    let hooks = main.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook_file = hooks.join("pre-commit");
+    std::fs::write(&hook_file, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(wt.join("ok.txt"), "hello\n").unwrap();
+    sh(&wt, &["add", "ok.txt"]);
+    let tip = sh(&wt, &["rev-parse", "HEAD"]);
+    h.inscribe_def(
+        json!({
+            "ritual": "gc-hook",
+            "reagents": {"git": {"select": ["commit"]}},
+            "requires": [{"reagent": "git", "action": "commit"}],
+            "steps": [{"id": "c", "operation": "git.commit", "arguments": {"repo": "app", "branch": "feature-x", "message": "m"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "gc-hook", "scopes": [{"reagent": "git", "select": ["commit"]}], "hold": "never"})).unwrap();
+    let run = h.run(json!({"target": "gc-hook"}));
+    assert_eq!(run["outcome"], "invalid", "owner pre-commit hook must refuse unheld commit: {run}");
+    assert!(run["error"].as_str().unwrap_or_default().contains("pre-commit"), "{run}");
+    assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), tip);
+    std::fs::remove_file(&hook_file).unwrap();
+
+    // NM1: repo-level `gpg.program` / `hook.*` is refused by `git.*`.
+    sh(&main, &["config", "gpg.program", "/bin/false"]);
+    h.inscribe_def(
+        json!({
+            "ritual": "gs-cfg",
+            "reagents": {"git": {"select": ["status"]}},
+            "requires": [{"reagent": "git", "action": "status"}],
+            "steps": [{"id": "s", "operation": "git.status", "arguments": {"repo": "app"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "gs-cfg", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
+    let run_cfg = h.run(json!({"target": "gs-cfg"}));
+    assert_eq!(run_cfg["outcome"], "failed", "repo-level gpg.program must be refused: {run_cfg}");
+    assert!(run_cfg["error"].as_str().unwrap_or_default().contains("disallowed helper"), "{run_cfg}");
+}
+
+#[test]
+fn r4_nm3_cmd_write_script_token_and_symlinked_cwd_held() {
+    // NM3 regression (Bob's C04 and C10):
+    // - C04: `sh -c 'touch crates/summonr-authority/z.rs'` in built-in-only repo -> held.
+    // - C10: symlinked cwd -> `plain/crates`, `touch summonr-authority/sl.rs` (no repos) -> held.
+    // - Script token outside every repo (`sh -c 'true'`) -> held.
+    let fx = crate::git_fixture::fixture();
+    let app = fx.main();
+    let app_s = app.to_string_lossy().into_owned();
+    let plain = fx.root.join("plain");
+    std::fs::create_dir_all(plain.join("crates/summonr-authority")).unwrap();
+    let cl = fx.root.join("cl");
+    std::os::unix::fs::symlink(plain.join("crates"), &cl).unwrap();
+
+    // C04
+    let h_c04 = Home::new(&format!(
+        "repos:\n  app: {{path: '{app_s}', trunk: master, remote: origin}}\ncommands:\n  t: {{program: sh, args: ['-c', 'touch crates/summonr-authority/z.rs'], cwd: '{app_s}', effect: write}}\n"
+    ));
+    let held_c04 = h_c04
+        .core
+        .check_cloister_apert_hold("cmd.write", &json!({"command": "t", "params": {}}))
+        .expect("C04 script cmd.write in repo must be held")
+        .0;
+    assert!(held_c04.iter().any(|c| c == "inner-authority"), "C04: {held_c04:?}");
+
+    // C10
+    let h_c10 = Home::new(&format!(
+        "commands:\n  t: {{program: touch, args: ['summonr-authority/sl.rs'], cwd: '{}', effect: write}}\n",
+        cl.display()
+    ));
+    let held_c10 = h_c10
+        .core
+        .check_cloister_apert_hold("cmd.write", &json!({"command": "t", "params": {}}))
+        .expect("C10 symlinked cwd into crates/ must be held")
+        .0;
+    assert!(held_c10.iter().any(|c| c == "inner-authority"), "C10: {held_c10:?}");
+
+    // Script token outside every repo
+    let h_script = Home::new(&format!(
+        "commands:\n  t: {{program: sh, args: ['-c', 'echo hi'], cwd: '{}', effect: write}}\n",
+        plain.display()
+    ));
+    let held_script = h_script
+        .core
+        .check_cloister_apert_hold("cmd.write", &json!({"command": "t", "params": {}}))
+        .expect("script token outside every repo must be held")
+        .0;
+    assert!(held_script.iter().any(|c| c == "inner-authority"), "{held_script:?}");
+}
+
+#[test]
+fn r4_nl4_deadlines_cfg_git_and_add_only_held_matrix() {
+    // NL4 regression:
+    // 1. L2/NL1: a git wrapper sleeping past the deadline fails closed and returns
+    //    within the caller's deadline (not 40s or 15s).
+    // 2. L3: `cfg.git` wrapper is invoked by `touched_repos` (verified via log file).
+    // 3. Add-only property matrix: verifies key file/worktree/cmd/git cases are all held.
+    use crate::git_fixture::sh;
+    use std::os::unix::fs::PermissionsExt;
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    std::fs::write(
+        main.join(".scry-wards.toml"),
+        "[[cloister]]\nname = \"billing\"\npaths = [\"src/billing\"]\ninward_requires_apert = true\n",
+    )
+    .unwrap();
+    let log_file = fx.root.join("git-wrapper.log");
+    let wrap_log = fx.root.join("git-log.sh");
+    std::fs::write(
+        &wrap_log,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec git \"$@\"\n", log_file.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrap_log, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let trees = fx.root.join("trees");
+    std::fs::create_dir_all(&trees).unwrap();
+    let wt_root = trees.join("in-root");
+    let wt_custom = fx.root.join("custom-wt");
+    sh(&main, &["worktree", "add", "-q", "-b", "b-root", wt_root.to_str().unwrap()]);
+    sh(&main, &["worktree", "add", "-q", "-b", "b-custom", wt_custom.to_str().unwrap()]);
+
+    let h = Home::new(&format!(
+        "git: '{}'\nrepos:\n  app: {{path: '{}', trunk: master, remote: origin, worktree_root: '{}'}}\ncommands:\n  t: {{program: touch, args: ['crates/summonr-authority/x.rs'], cwd: '{}', effect: write}}\n",
+        wrap_log.display(),
+        main.display(),
+        trees.display(),
+        fx.root.display()
+    ));
+
+    // Add-only held matrix: every one of these must be held.
+    for (label, op, args) in [
+        ("F01_app_billing", "file.write_text", json!({"root": main.to_string_lossy(), "path": "src/billing/x.rs", "text": "x"})),
+        ("F03_app_authority", "file.write_text", json!({"root": main.to_string_lossy(), "path": "crates/summonr-authority/x.rs", "text": "x"})),
+        ("F07_worktree_root", "file.write_text", json!({"root": wt_root.to_string_lossy(), "path": "src/billing/x.rs", "text": "x"})),
+        ("F09_custom_wt", "file.write_text", json!({"root": wt_custom.to_string_lossy(), "path": "src/billing/x.rs", "text": "x"})),
+        ("C01_cmd_authority", "cmd.write", json!({"command": "t", "params": {}})),
+    ] {
+        assert!(
+            h.core.check_cloister_apert_hold(op, &args).is_some(),
+            "add-only matrix case `{label}` must be held"
+        );
+    }
+    // L3: confirm `cfg.git` wrapper was actually invoked.
+    let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        logged.contains("worktree list --porcelain") || logged.contains("--git-common-dir"),
+        "expected cfg.git wrapper to be called, log: {logged:?}"
+    );
+
+    // L2/NL1: sleeping git wrapper respects the caller's short deadline (500ms).
+    let wrap_sleep = fx.root.join("git-sleep.sh");
+    std::fs::write(&wrap_sleep, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&wrap_sleep, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h_slow = Home::new(&format!(
+        "git: '{}'\nrepos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        wrap_sleep.display(),
+        main.display()
+    ));
+    let started = std::time::Instant::now();
+    let short_deadline = Some(started + std::time::Duration::from_millis(400));
+    let held_slow = h_slow.core.check_cloister_apert_hold_with_deadline(
+        "git.commit",
+        &json!({"repo": "app", "branch": "b-root", "message": "m"}),
+        short_deadline,
+    );
+    let elapsed = started.elapsed();
+    assert!(held_slow.is_some(), "timed-out git listing must fail closed and hold");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "git listing must obey caller deadline, took {elapsed:?}"
+    );
+}

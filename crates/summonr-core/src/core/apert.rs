@@ -341,7 +341,16 @@ impl Core {
         op: &str,
         args: &Value,
     ) -> Option<(Vec<String>, Vec<String>)> {
-        let scope = match self.write_scope(op, args) {
+        self.check_cloister_apert_hold_with_deadline(op, args, None)
+    }
+
+    pub(crate) fn check_cloister_apert_hold_with_deadline(
+        &self,
+        op: &str,
+        args: &Value,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        let scope = match self.write_scope(op, args, deadline) {
             Ok(scope) => scope,
             Err(hold) => return Some(hold),
         };
@@ -385,7 +394,12 @@ impl Core {
     /// with a bounded deadline (for `git.commit`, from the same staged tree
     /// bound by `commit_digest`); any listing error or timeout crosses every
     /// configured and built-in inward cloister (fail closed).
-    fn write_scope(&self, op: &str, args: &Value) -> Result<WriteScope, (Vec<String>, Vec<String>)> {
+    fn write_scope(
+        &self,
+        op: &str,
+        args: &Value,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<WriteScope, (Vec<String>, Vec<String>)> {
         let mut targets = match extract_write_target_paths_checked(op, args) {
             Ok(paths) => paths,
             Err(sentinel) => {
@@ -395,7 +409,8 @@ impl Core {
                 ));
             }
         };
-        let git_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
+        let cap = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let git_deadline = Some(deadline.map_or(cap, |d| d.min(cap)));
         // Fail closed: if the write names an unknown repo, or a touched repo's
         // `.scry-wards.toml` is symlinked, oversized, or malformed, escalate
         // immediately to a `cloister_apert` hold.
@@ -416,7 +431,8 @@ impl Core {
         let mut extra_places: Vec<PathBuf> = Vec::new();
         let mut git_paths_unknown = false;
         if op == "cmd.write" {
-            let mut push_tokens = |cwd: &Path, tok: &str| {
+            let mut has_script_token = false;
+            let mut push_tokens = |cwd: &Path, cwd_canon: &Path, tok: &str| {
                 let mut candidates: Vec<&str> = vec![tok];
                 if let Some((_, v)) = tok.split_once('=') {
                     candidates.push(v);
@@ -433,21 +449,32 @@ impl Core {
                     }
                 }
                 for v in candidates.into_iter().chain(split_extra).filter(|v| !v.is_empty()) {
-                    push(&mut targets, &cwd.join(v));
+                    let joined = cwd.join(v);
+                    push(&mut targets, &joined);
+                    let joined_c = cwd_canon.join(v);
+                    push(&mut targets, &joined_c);
+                    if let Some(real) = resolve_through_existing(&joined_c) {
+                        push(&mut targets, &real);
+                    }
                 }
             };
             match crate::reagents::cmd_reagent::rendered_write(&self.cfg, args) {
                 Ok((cwd, argv, stdin)) => {
                     let cwd = PathBuf::from(cwd);
+                    let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or_else(|_| lexical_abs(&cwd));
                     for tok in &argv {
-                        push_tokens(&cwd, tok);
+                        if tok.chars().any(char::is_whitespace) {
+                            has_script_token = true;
+                        }
+                        push_tokens(&cwd, &cwd_canon, tok);
                     }
                     if let Some(body) = stdin {
                         for tok in body.split_whitespace() {
-                            push_tokens(&cwd, tok);
+                            push_tokens(&cwd, &cwd_canon, tok);
                         }
                     }
                     extra_places.push(cwd);
+                    extra_places.push(cwd_canon);
                 }
                 Err(_) => {
                     if let Some(c) = args
@@ -455,10 +482,16 @@ impl Core {
                         .and_then(Value::as_str)
                         .and_then(|c| self.cfg.commands.get(c))
                     {
-                        extra_places.push(PathBuf::from(&c.cwd));
+                        let p = PathBuf::from(&c.cwd);
+                        let pc = std::fs::canonicalize(&p).unwrap_or_else(|_| lexical_abs(&p));
+                        extra_places.push(p);
+                        extra_places.push(pc);
                     }
                 }
             }
+            let Ok(touched) = self.touched_repos(args, &targets, &extra_places, git_deadline) else {
+                return Err(invalid(&targets));
+            };
             let all_repos: Vec<PathBuf> = self
                 .cfg
                 .repos
@@ -475,11 +508,28 @@ impl Core {
                 .collect();
             let mut whole_repo_cloisters = BTreeSet::new();
             let mut whole_repos = Vec::new();
-            // Whenever any configured repo declares its own cloisters, every
-            // `cmd.write` crosses those declared cloisters regardless of cwd,
-            // argv, stdin, or script. Built-in cloisters are matched via
-            // `targets` (cwd + argv/stdin tokens split on `=`, `:`, `,`, `-X`)
-            // whether or not any repo or `.scry-wards.toml` is configured.
+            // 1. NM3: a canonicalised cwd or argv token inside a configured repo
+            //    crosses ALL of that repo's built-in and inward cloisters.
+            for root in &touched {
+                let Ok(own) = crate::apert::load_cloister_policy_checked(Some(root)) else {
+                    return Err(invalid(&targets));
+                };
+                let names: Vec<String> = own
+                    .cloisters
+                    .into_iter()
+                    .filter(|c| c.inward_requires_apert)
+                    .map(|c| c.name)
+                    .collect();
+                if !names.is_empty() {
+                    if !whole_repos.contains(root) {
+                        whole_repos.push(root.clone());
+                    }
+                    whole_repo_cloisters.extend(names);
+                }
+            }
+            // 2. M1: whenever any configured repo declares its own cloisters,
+            //    every `cmd.write` crosses those declared cloisters regardless
+            //    of cwd, argv, stdin, or script.
             for root in &all_repos {
                 let Ok(own) = crate::apert::load_cloister_policy_checked(Some(root)) else {
                     return Err(invalid(&targets));
@@ -495,6 +545,15 @@ impl Core {
                         whole_repos.push(root.clone());
                     }
                     whole_repo_cloisters.extend(names);
+                }
+            }
+            // 3. NM3: a script token (whitespace in argv) outside every repo is
+            //    unboundable and crosses all built-in inward cloisters.
+            if has_script_token {
+                for c in &policy.cloisters {
+                    if c.inward_requires_apert && builtin.contains(&c.name) {
+                        whole_repo_cloisters.insert(c.name.clone());
+                    }
                 }
             }
             return Ok(WriteScope {
@@ -601,6 +660,7 @@ impl Core {
         };
 
         let mut repo_commons: Vec<(&Path, Option<PathBuf>)> = Vec::new();
+        let has_place_git_entry = place_forms.iter().any(|p| nearest_git_entry_dir(p).is_some());
         for repo in self.cfg.repos.values() {
             let repo_path = Path::new(&repo.path);
             let repo_forms = forms(repo_path);
@@ -610,21 +670,32 @@ impl Core {
                 .map(|w| forms(Path::new(w)))
                 .unwrap_or_default();
             let mut porcelain_forms: Vec<PathBuf> = Vec::new();
-            if let Ok(wts) = crate::git_reagent::repo_worktree_paths(&self.cfg, repo_path, deadline)
-            {
-                for wt in wts {
-                    porcelain_forms.extend(forms(&wt));
+            let mut porcelain_failed = false;
+            match crate::git_reagent::repo_worktree_paths(&self.cfg, repo_path, deadline) {
+                Ok(wts) => {
+                    for wt in wts {
+                        porcelain_forms.extend(forms(&wt));
+                    }
                 }
+                Err(_) if repo_path.join(".git").symlink_metadata().is_ok() => {
+                    porcelain_failed = true;
+                }
+                Err(_) => {}
             }
-            let hit = place_forms.iter().any(|p| {
-                repo_forms.iter().any(|r| p.starts_with(r) || sibling(p, r))
-                    || wt_forms.iter().any(|w| p.starts_with(w))
-                    || porcelain_forms.iter().any(|w| p.starts_with(w))
-            });
+            let hit = porcelain_failed
+                || place_forms.iter().any(|p| {
+                    repo_forms.iter().any(|r| p.starts_with(r) || sibling(p, r))
+                        || wt_forms.iter().any(|w| p.starts_with(w))
+                        || porcelain_forms.iter().any(|w| p.starts_with(w))
+                });
             if hit {
                 touched.insert(repo_path.to_path_buf());
             }
-            let common = crate::git_reagent::git_common_dir(&self.cfg, repo_path, deadline);
+            let common = if has_place_git_entry {
+                crate::git_reagent::git_common_dir(&self.cfg, repo_path, deadline)
+            } else {
+                None
+            };
             repo_commons.push((repo_path, common));
         }
 
@@ -682,7 +753,7 @@ impl Core {
             return Some(hold);
         }
         // The plain check already held on unreadable args or policy.
-        let scope = self.write_scope(op, args).ok()?;
+        let scope = self.write_scope(op, args, None).ok()?;
         if scope.crossed().is_empty() {
             return None;
         }

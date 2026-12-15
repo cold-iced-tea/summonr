@@ -244,7 +244,7 @@ impl Run {
         // an open, non-expired `apert` window escalates deterministically to
         // `Outcome::Held` (`held_by: "cloister_apert"`) and queues a batched `offering`.
         let cloister_crossing = if is_write && !floor_denied_in_sim {
-            self.core.check_cloister_apert_hold(op, &args)
+            self.core.check_cloister_apert_hold_with_deadline(op, &args, self.min_deadline())
         } else {
             None
         };
