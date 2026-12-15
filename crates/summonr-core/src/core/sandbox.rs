@@ -46,6 +46,7 @@ impl Drop for Sandbox {
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, RpcErr> {
     let out = crate::git_reagent::command("git", true, None)
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
         .args(args)
         .current_dir(cwd)
         .output()
@@ -645,7 +646,7 @@ mod tests {
             summon_id: None,
             floor: None,
         };
-        let io = crate::io::Gated::sandboxed(std::sync::Arc::new(crate::io::Live));
+        let io = crate::io::Live;
         let out = crate::io::Io::call(
             &io,
             None,

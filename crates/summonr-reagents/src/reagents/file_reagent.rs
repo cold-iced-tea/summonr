@@ -124,6 +124,46 @@ pub(crate) fn open_parent_and_leaf<'a>(root: &str, path: &'a str) -> Result<(Fil
     }
     Ok((fd, leaf))
 }
+
+/// Refuse any `file.*` write targeting a `.git` file, a `.git` directory, or
+/// any git admin path of a configured repository or worktree.
+fn refuse_git_admin_write(
+    root: &str,
+    path: &str,
+    cfg: Option<&crate::util::Config>,
+) -> Result<(), Fail> {
+    let has_git_component = |p: &Path| {
+        p.components().any(|c| match c {
+            Component::Normal(n) => n.to_string_lossy().eq_ignore_ascii_case(".git"),
+            _ => false,
+        })
+    };
+    if has_git_component(Path::new(root)) || has_git_component(Path::new(path)) {
+        return Err(Fail::Denied(format!(
+            "refusing file write to git admin path `{path}` under `{root}`"
+        )));
+    }
+    if let Some(cfg) = cfg {
+        if !cfg.repos.is_empty() {
+            let target = std::fs::canonicalize(root)
+                .map(|r| r.join(path))
+                .unwrap_or_else(|_| Path::new(root).join(path));
+            for repo in cfg.repos.values() {
+                if let Some(common) =
+                    crate::reagents::git_reagent::git_common_dir(cfg, Path::new(&repo.path), None)
+                {
+                    if target == common || target.starts_with(&common) {
+                        return Err(Fail::Denied(format!(
+                            "refusing file write inside git admin directory `{}`",
+                            common.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
 fn open(root: &str, path: &str, directory: bool) -> Result<File, Fail> {
     let mut fd = open_root_dir(root)?;
     let parts = segments(path)?;
@@ -1137,6 +1177,7 @@ impl Reagent for Files {
                 if text.len() > 1048576 {
                     return Err(Fail::Invalid("write_text exceeds 1 MiB".into()));
                 }
+                refuse_git_admin_write(root, path, auth.config)?;
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
                 let target = verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;
@@ -1156,6 +1197,7 @@ impl Reagent for Files {
                 if line.len() > 1048576 {
                     return Err(Fail::Invalid("append_jsonl record exceeds 1 MiB".into()));
                 }
+                refuse_git_admin_write(root, path, auth.config)?;
                 let rec_hash = crate::util::sha256_hex(line.trim_end_matches('\n').as_bytes());
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
@@ -1182,6 +1224,7 @@ impl Reagent for Files {
                 }))
             }
             "delete" => {
+                refuse_git_admin_write(root, path, auth.config)?;
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 let _dir_lock = lock_dir_exclusive(&parent, auth.deadline, leaf)?;
                 let target = verify_expected_digest_in(&parent, leaf, path, auth.expected_digest)?;

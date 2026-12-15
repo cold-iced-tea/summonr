@@ -164,45 +164,25 @@ impl Gated {
         Self { policy: Gate::Sealed, inner }
     }
 
-    fn is_remote_git(operation: &str) -> bool {
-        matches!(
-            operation,
-            "git.push" | "git.delete_remote_branch" | "git.fetch" | "git.remote_head"
-        )
-    }
-
-    fn is_cmd(operation: &str) -> bool {
-        operation.split_once('.').is_some_and(|(r, _)| r == "cmd")
-    }
-
-    fn local(operation: &str) -> bool {
-        match operation.split_once('.') {
-            Some(("git", op)) => matches!(
-                op,
-                "repos"
-                    | "log"
-                    | "status"
-                    | "ahead_behind"
-                    | "merged"
-                    | "head"
-                    | "worktrees"
-                    | "branches"
-                    | "info"
-                    | "worktree_for"
-                    | "branch_exists"
-                    | "cleanup_plan"
-                    | "merge_ff"
-                    | "delete_branch"
-                    | "remove_worktree"
-                    | "worktree_add"
-                    | "commit"
-                    | "hash_paths"
-                    | "diff"
-                    | "apply_patch"
-            ),
-            Some(("file" | "trial", _)) => true,
-            _ => false,
-        }
+    /// The ONLY operations permitted to execute in a sandboxed drill until
+    /// OS-level confinement lands (see `summonr-team briefs/sandbox-os-confinement.md`).
+    /// `data.*` are pure built-ins; `file.*` are descriptor-relative and confined
+    /// to the sandbox's disposable copies (and refuse `.git` admin paths).
+    /// Every other operation (`cmd.*`, `trial.*`, `git.*`, external reagents, etc.)
+    /// is refused fail-closed.
+    pub fn sandbox_admits(operation: &str) -> bool {
+        Self::sealed_admits(operation)
+            || matches!(
+                operation,
+                "file.walk"
+                    | "file.read_text"
+                    | "file.read_json"
+                    | "file.stat"
+                    | "file.list"
+                    | "file.write_text"
+                    | "file.append_jsonl"
+                    | "file.delete"
+            )
     }
 
     /// Only the built-in `data` reagent's pure tools; never a configured
@@ -228,12 +208,7 @@ impl Io for Gated {
     fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
         match self.policy {
             Gate::Simulate => is_write(cfg, operation),
-            Gate::Sandboxed => {
-                Self::is_cmd(operation)
-                    || ((is_write(cfg, operation) || Self::is_remote_git(operation))
-                        && !Self::local(operation))
-                    || (self.offline() && is_exec(cfg, operation))
-            }
+            Gate::Sandboxed => !Self::sandbox_admits(operation),
             // Every operation but a pure `data` one is suppressed, so the
             // executor files no petition, takes no fence and charges no price.
             Gate::Sealed => !Self::sealed_admits(operation),
@@ -262,9 +237,9 @@ impl Io for Gated {
         args: &Value,
         auth: &reagent::Authority,
     ) -> Result<Value, reagent::Fail> {
-        if self.policy == Gate::Sandboxed && Self::is_cmd(operation) {
+        if self.policy == Gate::Sandboxed && !Self::sandbox_admits(operation) {
             return Err(reagent::Fail::Denied(format!(
-                "sandboxed drill: `{operation}` is refused; a sandboxed drill cannot run `cmd` steps until OS-level confinement lands (see summonr-team briefs/sandbox-os-confinement.md)"
+                "sandboxed drill: `{operation}` is refused; a sandboxed drill only allows pure `data.*` and sandbox-confined `file.*` operations until OS-level confinement lands (see summonr-team briefs/sandbox-os-confinement.md)"
             )));
         }
         if !self.simulates(operation, auth.config) {
@@ -1492,15 +1467,36 @@ mod tests {
     fn r22_0002_sandboxed_simulates_remote_git_and_allows_local_git() {
         let gated = Gated::sandboxed(Arc::new(Live));
         assert!(!gated.offline());
-        // Remote git mutations and remote reads must be simulated under Gate::Sandboxed
-        assert!(gated.simulates("git.push", None));
-        assert!(gated.simulates("git.delete_remote_branch", None));
-        assert!(gated.simulates("git.fetch", None));
-        assert!(gated.simulates("git.remote_head", None));
-        // Local git mutations remain local under Gate::Sandboxed
-        assert!(!gated.simulates("git.commit", None));
-        assert!(!gated.simulates("git.apply_patch", None));
-        assert!(!gated.simulates("git.merge_ff", None));
+        // Only pure `data.*` and sandbox-confined `file.*` are admitted under Gate::Sandboxed.
+        assert!(!gated.simulates("data.count", None));
+        assert!(!gated.simulates("file.read_text", None));
+        assert!(!gated.simulates("file.write_text", None));
+        assert!(!gated.simulates("file.delete", None));
+        // Every non-allowlisted op (`git.*`, `trial.*`, `cmd.*`, external) is refused fail-closed.
+        let selected = Mutex::new(HashSet::new());
+        let auth = auth_with(&[], &selected);
+        for refused_op in [
+            "git.push",
+            "git.delete_remote_branch",
+            "git.fetch",
+            "git.remote_head",
+            "git.status",
+            "git.commit",
+            "git.apply_patch",
+            "git.merge_ff",
+            "trial.run",
+            "cmd.read",
+            "cmd.write",
+            "ext.send",
+        ] {
+            assert!(gated.simulates(refused_op, None), "{refused_op} must not be admitted");
+            let err = gated.call(None, refused_op, &json!({}), &auth).unwrap_err();
+            assert!(
+                err.message().contains("briefs/sandbox-os-confinement.md"),
+                "{refused_op} refusal must name the confinement brief: {}",
+                err.message()
+            );
+        }
     }
 
     #[test]
