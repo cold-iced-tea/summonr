@@ -2717,4 +2717,154 @@ steps:
             .expect_err("accept without --confirm must be refused");
         assert_eq!(err.code, "state_conflict", "{err:?}");
     }
+
+    /// NH2 & NH3 regressions (end-to-end): when a ritual has an unheld write
+    /// sharing `(op, target)` with a held write, ANY change to that ritual —
+    /// including (c) a `fallback:` decoy's upstream step, (d) an `each:` body
+    /// feeding a guard, and (NH3) a file written then read back — must require
+    /// `--confirm` and refuse `proposal_accept` without it.
+    #[test]
+    fn r4_nh2_nh3_proposal_fallback_each_and_file_roundtrip_require_confirm() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir.to_string_lossy().to_string();
+
+        // Variant (c): fallback decoy
+        let mk_fb = |json_text: &str| {
+            format!(
+                r#"
+ritual: decoy-fb
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 4}}
+steps:
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: billing.rs, text: prod}}
+  - id: g
+    operation: data.parse_json
+    arguments:
+      text: '{json_text}'
+      schema:
+        type: object
+        required: [go]
+        properties:
+          go: {{type: boolean}}
+    fallback:
+      - id: decoy
+        operation: file.write_text
+        arguments: {{root: "{root}", path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (_, v1) = home.inscribe_yaml_version("fb-v1.yaml", &mk_fb(r#"{"go":false}"#), false);
+        let prop = home
+            .call("propose_ritual", json!({"definition": mk_fb("not json"), "revises_hash": v1}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        assert_eq!(shown["review"]["revision_diff"]["requires_confirm"], true, "NH2(c) fallback: {shown}");
+        assert_eq!(
+            home.call("proposal_accept", json!({"id": pid})).unwrap_err().code,
+            "state_conflict"
+        );
+
+        // Variant (d): `each:` body feeding guard
+        let mk_each = |json_text: &str| {
+            format!(
+                r#"
+ritual: decoy-each
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 6}}
+steps:
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: billing.rs, text: prod}}
+  - id: g
+    each: "item in [1]"
+    steps:
+      - id: inner
+        operation: data.parse_json
+        arguments:
+          text: '{json_text}'
+          schema:
+            type: object
+            required: [go]
+            properties:
+              go: {{type: boolean}}
+  - id: h
+    operation: data.get
+    arguments: {{value: "${{steps.g.values}}", path: /0/inner/go}}
+  - id: gate
+    if: "steps.h.output"
+    then:
+      - id: decoy
+        operation: file.write_text
+        arguments: {{root: "{root}", path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (_, v1e) = home.inscribe_yaml_version("each-v1.yaml", &mk_each(r#"{"go":false}"#), false);
+        let prop_e = home
+            .call("propose_ritual", json!({"definition": mk_each(r#"{"go":true}"#), "revises_hash": v1e}))
+            .unwrap();
+        let pide = prop_e["id"].as_str().unwrap();
+        let shown_e = home.call("proposal_show", json!({"id": pide})).unwrap();
+        assert_eq!(shown_e["review"]["revision_diff"]["requires_confirm"], true, "NH2(d) each body: {shown_e}");
+        assert_eq!(
+            home.call("proposal_accept", json!({"id": pide})).unwrap_err().code,
+            "state_conflict"
+        );
+
+        // NH3: file written then read back
+        let mk_file = |json_text: &str| {
+            format!(
+                r#"
+ritual: decoy-file-rt
+reagents:
+  file: {{select: [write_text, read_json]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+  - {{reagent: file, action: read_json, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 6}}
+steps:
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: billing.rs, text: prod}}
+  - id: w
+    operation: file.write_text
+    arguments: {{root: "{root}", path: flag.json, text: '{json_text}'}}
+  - id: g
+    operation: file.read_json
+    arguments: {{root: "{root}", path: flag.json}}
+  - id: gate
+    if: "steps.g.output.value.go"
+    then:
+      - id: decoy
+        operation: file.write_text
+        arguments: {{root: "{root}", path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (_, v1f) = home.inscribe_yaml_version("frt-v1.yaml", &mk_file(r#"{"go":false}"#), false);
+        let prop_f = home
+            .call("propose_ritual", json!({"definition": mk_file(r#"{"go":true}"#), "revises_hash": v1f}))
+            .unwrap();
+        let pidf = prop_f["id"].as_str().unwrap();
+        let shown_f = home.call("proposal_show", json!({"id": pidf})).unwrap();
+        assert_eq!(shown_f["review"]["revision_diff"]["requires_confirm"], true, "NH3 file round-trip: {shown_f}");
+        assert_eq!(
+            home.call("proposal_accept", json!({"id": pidf})).unwrap_err().code,
+            "state_conflict"
+        );
+    }
 }

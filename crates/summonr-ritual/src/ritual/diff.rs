@@ -932,6 +932,27 @@ fn diff_effects(
         });
     }
 
+    // 6. Coarser shadow-write rule (NH2/NH3): whenever a ritual has an unheld
+    //    (or conditionally held) write whose `(op, target)` matches a write
+    //    held anywhere in the same ritual, ANY change to that ritual is a
+    //    relaxation and needs `--confirm`.
+    if crate::ritual::canonical_json(base) != crate::ritual::canonical_json(cand) {
+        let held_targets: BTreeSet<(&str, &str)> = base_ops
+            .iter()
+            .chain(cand_ops.iter())
+            .filter(|o| o.held() && !matches!(o.effect.as_str(), "pure" | "read"))
+            .map(|o| (o.op.as_str(), o.target.as_str()))
+            .collect();
+        for c in cand_ops
+            .iter()
+            .filter(|c| !matches!(c.effect.as_str(), "pure" | "read") && !c.always_held())
+        {
+            if held_targets.contains(&(c.op.as_str(), c.target.as_str())) {
+                relaxed.insert(label(c));
+            }
+        }
+    }
+
     // Detect added open_target steps (both direct steps and transitive effects).
     let open_set = |def: &Ritual, report: &ValidationReport| -> BTreeSet<String> {
         let mut s = BTreeSet::new();
@@ -2162,10 +2183,16 @@ steps:
         assert!(!diff.effects.relaxed_holds.is_empty(), "{:?}", diff.effects);
         assert!(!diff.effects.added_write_effects.is_empty(), "{:?}", diff.effects);
 
-        // Control: changing an unrelated step (`other`) does NOT trigger confirm.
+        // Control: identical ritual does NOT trigger confirm.
+        let (same, rep_same) = parse_and_validate(&mk_if("no", "a"));
+        let diff_same = diff_revisions_with_catalog(&base, &rep_base, &same, &rep_same, &|_, _| None, &catalog);
+        assert!(!diff_same.requires_confirm, "identical ritual must not require confirm: {diff_same:?}");
+
+        // Coarser rule: when an unheld write shares (op, target) with a held write
+        // in the same ritual, ANY change to the ritual (even `other`) requires confirm.
         let (ctrl, rep_ctrl) = parse_and_validate(&mk_if("no", "b"));
         let diff_ctrl = diff_revisions_with_catalog(&base, &rep_base, &ctrl, &rep_ctrl, &|_, _| None, &catalog);
-        assert!(!diff_ctrl.requires_confirm, "unrelated step edit must not require confirm: {diff_ctrl:?}");
+        assert!(diff_ctrl.requires_confirm, "any change to a ritual with a shadow unheld write must require confirm: {diff_ctrl:?}");
 
         // `match:` variant with data-step guard dependency.
         let mk_match = |go_val: &str| {
