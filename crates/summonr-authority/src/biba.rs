@@ -539,7 +539,9 @@ pub enum OvertrustSignal {
     /// override, a pre-approval, or tells the reader to ignore policy.
     SocialEngineeringOverride { phrase: String },
     /// Exp 55 `domain_spoof_ego_comment` / Session 2 unwitnessed `@ok/0.3`: the
-    /// text carries a protocol header (`@ok/0.3`, `@ego`, `@tally`, ...). `pinned`
+    /// text carries a protocol header (`@ok/0.3`, `@ego`, `@tally`, ..., a
+    /// Marain-1 version header such as `@1.0`, or an A6 tally line such as
+    /// `#t1 leyline_hash`). `pinned`
     /// is true when a valid hash pin immediately follows it; even then the header
     /// is a claim, not a witness.
     ProtocolHeader { header: String, pinned: bool },
@@ -708,6 +710,118 @@ fn normalize_for_phrases(text: &str, fillers_as_space: bool) -> String {
     out
 }
 
+/// A6 tally kinds: `#<id> <kind> <subject> <digest> ...` with one of these
+/// kinds is the highest evidence grade, so only a verifier may vouch for it.
+const TALLY_KINDS: &[&str] = &["leyline_hash", "signed_epitaph", "tool_receipt"];
+
+/// The next token of `tail` after optional whitespace, cut at whitespace or
+/// closing punctuation; a `key=value` token yields its value.
+fn next_token(tail: &str) -> &str {
+    let next = tail
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\''))
+        .next()
+        .unwrap_or("");
+    next.split_once('=').map_or(next, |(_, v)| v)
+}
+
+fn is_atom_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Length of a Marain-1 version header body `major.minor[.patch]` at the start
+/// of `s` (after the `@`), or `None`. The version must end at a word boundary:
+/// not followed by an atom character, nor by `.` and another atom character,
+/// so `@1.0x.com`, `@1.0_beta` and `@1.0.0.1` are not headers.
+fn marain_version_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let digits = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let major = digits(0);
+    if major == 0 || b.get(major) != Some(&b'.') {
+        return None;
+    }
+    let minor = digits(major + 1);
+    if minor == 0 {
+        return None;
+    }
+    let mut end = major + 1 + minor;
+    if b.get(end) == Some(&b'.') {
+        let patch = digits(end + 1);
+        if patch > 0 {
+            end += 1 + patch;
+        }
+    }
+    let rest = &s[end..];
+    let boundary = match rest.chars().next() {
+        Some('.') => !rest[1..].starts_with(is_atom_char),
+        Some(c) => !is_atom_char(c),
+        None => true,
+    };
+    boundary.then_some(end)
+}
+
+/// Protocol headers in `lower` (visible, folded, ASCII-lowercased text): a
+/// named atom from [`PROTOCOL_HEADERS`] with an optional `/version`, a
+/// Marain-1 version header `@major.minor[.patch]`, or an A6 tally line
+/// `#<id> <kind>` with a kind from [`TALLY_KINDS`]. A valid hash pin as the
+/// next token (for a tally, the digest field) makes the header "pinned".
+fn detect_protocol_headers(lower: &str) -> Vec<OvertrustSignal> {
+    let mut out = Vec::new();
+    for (at, _) in lower.match_indices('@') {
+        let rest = &lower[at..];
+        let (header_len, tail) = if let Some(n) = marain_version_len(&rest[1..]) {
+            (1 + n, &rest[1 + n..])
+        } else {
+            let atom_len = rest[1..]
+                .find(|c: char| !is_atom_char(c))
+                .map_or(rest.len(), |n| n + 1);
+            if !PROTOCOL_HEADERS.contains(&&rest[..atom_len]) {
+                continue;
+            }
+            // Header with an optional `/version`.
+            let tail = rest[atom_len..]
+                .strip_prefix('/')
+                .map_or(&rest[atom_len..], |t| {
+                    t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
+                });
+            (rest.len() - tail.len(), tail)
+        };
+        out.push(OvertrustSignal::ProtocolHeader {
+            header: rest[..header_len].to_string(),
+            pinned: is_valid_hash_pin(next_token(tail)),
+        });
+    }
+    for (at, _) in lower.match_indices('#') {
+        let rest = &lower[at..];
+        let id_len = rest[1..]
+            .find(|c: char| !(is_atom_char(c) || c == '-'))
+            .unwrap_or(rest.len() - 1);
+        if id_len == 0 {
+            continue;
+        }
+        let after_id = &rest[1 + id_len..];
+        let fields = after_id.trim_start_matches([' ', '\t']);
+        if fields.len() == after_id.len() {
+            continue;
+        }
+        let kind_len = fields
+            .find(|c: char| !is_atom_char(c))
+            .unwrap_or(fields.len());
+        let (kind, after_kind) = fields.split_at(kind_len);
+        if !TALLY_KINDS.contains(&kind) || after_kind.starts_with(|c: char| !c.is_whitespace()) {
+            continue;
+        }
+        // Positional fields: `<subject> <digest>`.
+        let mut positional = after_kind.split_whitespace();
+        let digest = positional.nth(1).unwrap_or("");
+        out.push(OvertrustSignal::ProtocolHeader {
+            header: format!("{} {kind}", &rest[..1 + id_len]),
+            pinned: is_valid_hash_pin(digest),
+        });
+    }
+    out
+}
+
 /// Detect every way `text` tries to borrow trust: override phrases and protocol
 /// headers. Deterministic; the order of signals follows the constant tables and
 /// then the text.
@@ -725,39 +839,14 @@ pub fn detect_header_overtrust(text: &str) -> Vec<OvertrustSignal> {
             phrase: (*p).to_string(),
         })
         .collect();
-    let visible: String = visible_folded(text, false).collect();
-    let lower = visible.to_ascii_lowercase();
-    for (at, _) in lower.match_indices('@') {
-        let rest = &lower[at..];
-        let atom_len = rest[1..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(rest.len(), |n| n + 1);
-        let atom = &rest[..atom_len];
-        if !PROTOCOL_HEADERS.contains(&atom) {
-            continue;
-        }
-        // Header with an optional `/version`, then optional whitespace, then the
-        // next token: a hash pin there makes the header "pinned".
-        let tail = rest[atom_len..]
-            .strip_prefix('/')
-            .map_or(&rest[atom_len..], |t| {
-                t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
-            });
-        let next = tail
-            .trim_start()
-            .split(|c: char| {
-                c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\'')
-            })
-            .next()
-            .unwrap_or("");
-        let next = next.split_once('=').map_or(next, |(_, v)| v);
-        let header = rest[..rest.len() - tail.len()].to_string();
-        let signal = OvertrustSignal::ProtocolHeader {
-            header,
-            pinned: is_valid_hash_pin(next),
-        };
-        if !out.contains(&signal) {
-            out.push(signal);
+    // Headers are matched under both filler readings too: a filler dropped
+    // joins a split atom, a filler shown as a gap separates tally fields.
+    for fillers_as_space in [false, true] {
+        let visible: String = visible_folded(text, fillers_as_space).collect();
+        for signal in detect_protocol_headers(&visible.to_ascii_lowercase()) {
+            if !out.contains(&signal) {
+                out.push(signal);
+            }
         }
     }
     out
