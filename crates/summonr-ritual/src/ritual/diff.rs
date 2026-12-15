@@ -496,6 +496,13 @@ impl OpSite {
     fn held(&self) -> bool {
         !matches!(self.hold, HoldSpec::None)
     }
+
+    /// Unconditionally held (`hold: true`). Conditional holds (e.g.
+    /// `hold: "${inputs.flag}"` or `hold: model`) can evaluate to false at
+    /// runtime and count as unheld for rule 5.
+    fn always_held(&self) -> bool {
+        matches!(self.hold, HoldSpec::Always)
+    }
 }
 
 /// True when `cand` in place of `base` weakens the hold: a weaker or
@@ -520,6 +527,7 @@ fn held_sites(def: &Ritual, report: &ValidationReport, catalog: &dyn ToolCatalog
         reported: &BTreeMap<&str, &str>,
         out: &mut Vec<OpSite>,
     ) {
+        let mut cur_path = path.to_string();
         for step in steps {
             let i = *idx;
             *idx += 1;
@@ -554,24 +562,24 @@ fn held_sites(def: &Ritual, report: &ValidationReport, catalog: &dyn ToolCatalog
                     hold: parse_hold_spec(step.hold.as_ref()),
                     unbound: step.unbound,
                     effect,
-                    site: format!("{path}\u{0}{target}"),
+                    site: format!("{cur_path}\u{0}{target}"),
                     target,
                 });
             }
             let me = step_label(step, i);
             let q = |s: &Option<String>| summonr_proto::util::canonical_json(&json!(s));
             if let Some(body) = step.steps.as_deref() {
-                walk(body, &format!("{path}/each{}", q(&step.each)), idx, catalog, reported, out);
+                walk(body, &format!("{cur_path}/each{}", q(&step.each)), idx, catalog, reported, out);
             }
             if let Some(b) = step.then.as_deref() {
-                walk(b, &format!("{path}/if{}.then", q(&step.cond)), idx, catalog, reported, out);
+                walk(b, &format!("{cur_path}/if{}.then", q(&step.cond)), idx, catalog, reported, out);
             }
             if let Some(cases) = &step.cases {
                 for (k, b) in cases {
                     let k = summonr_proto::util::canonical_json(&json!(k));
                     walk(
                         b,
-                        &format!("{path}/match{}.case{k}", q(&step.match_expr)),
+                        &format!("{cur_path}/match{}.case{k}", q(&step.match_expr)),
                         idx,
                         catalog,
                         reported,
@@ -585,14 +593,35 @@ fn held_sites(def: &Ritual, report: &ValidationReport, catalog: &dyn ToolCatalog
                 } else {
                     format!("if{}", q(&step.cond))
                 };
-                walk(b, &format!("{path}/{head}.else"), idx, catalog, reported, out);
+                walk(b, &format!("{cur_path}/{head}.else"), idx, catalog, reported, out);
             }
             if let Some(b) = step.unknown.as_deref() {
-                walk(b, &format!("{path}/if{}.unknown", q(&step.cond)), idx, catalog, reported, out);
+                walk(b, &format!("{cur_path}/if{}.unknown", q(&step.cond)), idx, catalog, reported, out);
             }
             if let Some(b) = step.fallback.as_deref() {
                 let me = summonr_proto::util::canonical_json(&json!(me));
-                walk(b, &format!("{path}/fallback{me}"), idx, catalog, reported, out);
+                walk(b, &format!("{cur_path}/fallback{me}"), idx, catalog, reported, out);
+            }
+            // Sequential reachability guards (`assert:`, `fail:`, desugared
+            // `if: not(cond) then [data.assert]`, or direct `data.assert`)
+            // govern every step that follows in this block.
+            if step.assert.is_some() {
+                cur_path.push_str(&format!("/assert{}", q(&step.assert)));
+            } else if step.fail.is_some() {
+                cur_path.push_str("/fail");
+            } else if step.operation.as_deref() == Some("data.assert") {
+                let cond = step.arguments.as_ref().and_then(|a| a.get("condition"));
+                cur_path.push_str(&format!(
+                    "/data_assert{}",
+                    summonr_proto::util::canonical_json(&json!(cond))
+                ));
+            } else if step.cond.is_some()
+                && step
+                    .then
+                    .as_deref()
+                    .is_some_and(|t| t.iter().any(|x| x.operation.as_deref() == Some("data.assert")))
+            {
+                cur_path.push_str(&format!("/assert_if{}", q(&step.cond)));
             }
         }
     }
@@ -679,37 +708,36 @@ fn diff_effects(
         }
     }
 
-    // 3. Candidate to base, per site: a candidate step weaker than any held
-    //    base step at its site is a relaxation, whatever else covers that
-    //    site (a held copy kept beside it, or placed after an
-    //    `assert: "false"`, does not: the weaker step still runs). It is
-    //    allowed only when the base already had a distinct step with that
-    //    same hold at that site.
-    let mut b_by_site: BTreeMap<(&str, &str), Vec<&OpSite>> = BTreeMap::new();
+    // 3. Candidate to base, per (operation, target): a candidate step weaker
+    //    than any held base step targeting the same (op, target) is a
+    //    relaxation, whatever else covers that site (a held copy kept beside
+    //    it, or placed after an `assert: "false"`, or flipping an `if:` guard
+    //    on a dead decoy does not: the weaker step still runs). It is allowed
+    //    only when the base already had a distinct step with that exact same
+    //    hold, binding, and reachability site (`b.site == c.site`).
+    let mut b_by_target: BTreeMap<(&str, &str), Vec<&OpSite>> = BTreeMap::new();
     for b in &base_ops {
-        b_by_site
-            .entry((b.op.as_str(), b.site.as_str()))
+        b_by_target
+            .entry((b.op.as_str(), b.target.as_str()))
             .or_default()
             .push(b);
     }
-    let mut b_site_used: BTreeMap<(&str, &str), Vec<bool>> = b_by_site
+    let mut b_target_used: BTreeMap<(&str, &str), Vec<bool>> = b_by_target
         .iter()
         .map(|(k, v)| (*k, vec![false; v.len()]))
         .collect();
     for c in &cand_ops {
-        let key = (c.op.as_str(), c.site.as_str());
-        let Some(bs) = b_by_site.get(&key) else {
+        let key = (c.op.as_str(), c.target.as_str());
+        let Some(bs) = b_by_target.get(&key) else {
             continue;
         };
         if !bs.iter().any(|b| b.held() && step_hold_relaxed(b, c)) {
             continue;
         }
-        let used = b_site_used.get_mut(&key).expect("site key");
-        match bs
-            .iter()
-            .enumerate()
-            .position(|(i, b)| !used[i] && b.hold == c.hold && b.unbound == c.unbound)
-        {
+        let used = b_target_used.get_mut(&key).expect("target key");
+        match bs.iter().enumerate().position(|(i, b)| {
+            !used[i] && b.site == c.site && b.hold == c.hold && b.unbound == c.unbound
+        }) {
             Some(i) => used[i] = true,
             None => {
                 relaxed.insert(label(c));
@@ -735,24 +763,26 @@ fn diff_effects(
         }
     }
 
-    // 5. A new unheld write: a candidate write step with no hold whose
-    //    (operation, targets) the base never wrote unheld is an added write
-    //    effect, even when the base already wrote unheld elsewhere with the
-    //    same operation.
+    // 5. A new unheld (or conditionally held) write: a candidate write step
+    //    without an unconditional `hold: true` whose (operation, site) —
+    //    including reachability guards (`if:`, `assert:`) and write targets —
+    //    the base never had without an unconditional hold is an added write
+    //    effect, even when the base already wrote elsewhere with the same
+    //    operation or behind a different guard.
     let base_unheld: BTreeSet<(&str, &str)> = base_ops
         .iter()
-        .filter(|b| !b.held())
-        .map(|b| (b.op.as_str(), b.target.as_str()))
+        .filter(|b| !b.always_held())
+        .map(|b| (b.op.as_str(), b.site.as_str()))
         .collect();
     let mut seen_new = BTreeSet::new();
     // An operation whose write effect is new as a whole is already listed.
     let op_listed: BTreeSet<String> = added_write_effects.iter().map(|e| e.what.clone()).collect();
     for c in cand_ops
         .iter()
-        .filter(|c| !matches!(c.effect.as_str(), "pure" | "read") && !c.held())
+        .filter(|c| !matches!(c.effect.as_str(), "pure" | "read") && !c.always_held())
     {
         if op_listed.contains(&c.op)
-            || base_unheld.contains(&(c.op.as_str(), c.target.as_str()))
+            || base_unheld.contains(&(c.op.as_str(), c.site.as_str()))
             || !seen_new.insert((c.op.clone(), c.target.clone()))
         {
             continue;
@@ -1820,5 +1850,133 @@ return:
         let md = diff_mana(&base.mana, &bad_mana);
         assert_eq!(md.time.status, ManaChange::Widened);
         assert!(md.any_widened);
+    }
+
+    #[test]
+    fn r2_diff_guard_change_on_decoy_and_assert_requires_confirm() {
+        // H3: a step's reachability guard (`if:`, `assert:`) is part of its effect
+        // identity. Flipping `if: "false"` -> `if: "true"` on an unheld decoy
+        // beside a held copy, or changing an `assert:` guard, must require confirm.
+        let catalog = TestCatalog;
+        let mk_if = |guard: &str| {
+            format!(
+                r#"
+ritual: decoy-write
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: /srv/test}}}}
+steps:
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: /srv/test, path: billing.rs, text: prod}}
+  - id: gate
+    if: "{guard}"
+    then:
+      - id: decoy
+        operation: file.write_text
+        arguments: {{root: /srv/test, path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (base, rep_base) = parse_and_validate(&mk_if("false"));
+        let (cand, rep_cand) = parse_and_validate(&mk_if("true"));
+        let diff = diff_revisions_with_catalog(&base, &rep_base, &cand, &rep_cand, &|_, _| None, &catalog);
+        assert!(diff.requires_confirm, "if-guard flip must require confirm: {diff:?}");
+        assert!(
+            !diff.effects.relaxed_holds.is_empty(),
+            "if-guard flip beside held copy must flag relaxed_holds: {:?}",
+            diff.effects
+        );
+        assert!(
+            !diff.effects.added_write_effects.is_empty(),
+            "if-guard flip must flag added_write_effects: {:?}",
+            diff.effects
+        );
+
+        // Unchanged control: keeping `if: "false"` unchanged needs no confirm.
+        let (same, rep_same) = parse_and_validate(&mk_if("false"));
+        let diff_same = diff_revisions_with_catalog(&base, &rep_base, &same, &rep_same, &|_, _| None, &catalog);
+        assert!(!diff_same.requires_confirm, "unchanged must not require confirm: {diff_same:?}");
+        assert!(diff_same.effects.relaxed_holds.is_empty());
+        assert!(diff_same.effects.added_write_effects.is_empty());
+
+        // `assert:` guard change on a held step or unheld write must require confirm.
+        let mk_assert = |cond: &str, held: bool| {
+            let hold_line = if held { "    hold: true\n" } else { "" };
+            format!(
+                r#"
+ritual: assert-guard
+inputs: {{ok: boolean}}
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: /srv/test}}}}
+steps:
+  - assert: "{cond}"
+  - id: w
+    operation: file.write_text
+{hold_line}    arguments: {{root: /srv/test, path: billing.rs, text: x}}
+"#
+            )
+        };
+        let (ba, rep_ba) = parse_and_validate(&mk_assert("${inputs.ok}", true));
+        let (ca, rep_ca) = parse_and_validate(&mk_assert("true", true));
+        let diff_a = diff_revisions_with_catalog(&ba, &rep_ba, &ca, &rep_ca, &|_, _| None, &catalog);
+        assert!(diff_a.requires_confirm, "changing assert guard on held step must require confirm: {diff_a:?}");
+        assert!(!diff_a.effects.relaxed_holds.is_empty(), "{:?}", diff_a.effects);
+
+        let (bu, rep_bu) = parse_and_validate(&mk_assert("${inputs.ok}", false));
+        let (cu, rep_cu) = parse_and_validate(&mk_assert("true", false));
+        let diff_u = diff_revisions_with_catalog(&bu, &rep_bu, &cu, &rep_cu, &|_, _| None, &catalog);
+        assert!(diff_u.requires_confirm, "changing assert guard on unheld write must require confirm: {diff_u:?}");
+        assert!(!diff_u.effects.added_write_effects.is_empty(), "{:?}", diff_u.effects);
+    }
+
+    #[test]
+    fn r2_diff_conditional_hold_counts_as_unheld_for_rule_5() {
+        // M3: a new write target behind `hold: "${inputs.flag}"` (or `hold: model`)
+        // counts as unheld for rule 5, while an unconditional `hold: true` does not.
+        let catalog = TestCatalog;
+        let base_yaml = r#"
+ritual: flag-write
+inputs: {flag: boolean}
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /srv/test}}
+steps:
+  - id: write_log
+    operation: file.write_text
+    arguments: {root: /srv/test, path: log.txt, text: ok}
+"#;
+        let cand_expr = format!(
+            "{base_yaml}  - id: write_bill\n    operation: file.write_text\n    hold: \"${{inputs.flag}}\"\n    arguments: {{root: /srv/test, path: billing.rs, text: pwned}}\n"
+        );
+        let cand_always = format!(
+            "{base_yaml}  - id: write_bill\n    operation: file.write_text\n    hold: true\n    arguments: {{root: /srv/test, path: billing.rs, text: pwned}}\n"
+        );
+        let (base, rep_base) = parse_and_validate(base_yaml);
+        let (ce, rep_ce) = parse_and_validate(&cand_expr);
+        let diff_e = diff_revisions_with_catalog(&base, &rep_base, &ce, &rep_ce, &|_, _| None, &catalog);
+        assert!(diff_e.requires_confirm, "conditional hold on new target must require confirm: {diff_e:?}");
+        assert!(
+            diff_e.effects.added_write_effects.iter().any(|e| {
+                e.what == "file.write_text"
+                    && e.target.as_deref().is_some_and(|t| t.contains("billing.rs"))
+            }),
+            "expected billing.rs in added_write_effects: {:?}",
+            diff_e.effects.added_write_effects
+        );
+
+        // Control: unconditional `hold: true` on a new target is NOT flagged by rule 5.
+        let (ca, rep_ca) = parse_and_validate(&cand_always);
+        let diff_a = diff_revisions_with_catalog(&base, &rep_base, &ca, &rep_ca, &|_, _| None, &catalog);
+        assert!(
+            diff_a.effects.added_write_effects.is_empty(),
+            "unconditional hold:true should not trigger rule 5: {:?}",
+            diff_a.effects.added_write_effects
+        );
     }
 }

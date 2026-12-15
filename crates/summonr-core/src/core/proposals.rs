@@ -2518,4 +2518,149 @@ steps:
         .validate()
         .is_err());
     }
+
+    /// Both proposal call sites (submit and accept) must diff with the built-in
+    /// catalog so a content-only edit of a held `file.write_text` is not a hold change.
+    #[test]
+    fn r2_proposal_catalog_targets() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir.to_string_lossy().to_string();
+        let yaml = |text: &str, path: &str| {
+            format!(
+                r#"
+ritual: catalog-write
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 1}}
+steps:
+  - id: write_log
+    operation: file.write_text
+    hold: false
+    arguments: {{root: "{root}", path: log.txt, text: ok}}
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: "{path}", text: "{text}"}}
+"#
+            )
+        };
+        let base = yaml("prod", "out.txt");
+        let content = yaml("prod2", "out.txt");
+        let (_, v1_hash) = home.inscribe_yaml_version("cw-v1.yaml", &base, false);
+        let prop = home
+            .call("propose_ritual", json!({"definition": content, "revises_hash": v1_hash}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        let diff = &shown["review"]["revision_diff"];
+        assert!(
+            diff["effects"]["relaxed_holds"].as_array().unwrap().is_empty(),
+            "submit path must key the built-in on root/path, not text: {diff}"
+        );
+        assert_eq!(diff["requires_confirm"], false, "{diff}");
+        let accepted = home.call("proposal_accept", json!({"id": pid})).unwrap();
+        assert_eq!(
+            accepted["status"], "accepted",
+            "accept path recomputed the diff and must not demand confirm: {accepted}"
+        );
+        assert_eq!(accepted["version"], 2);
+    }
+
+    /// H3 regression: flipping a dead-branch decoy from `if: "false"` to `if: "true"`
+    /// beside a held copy must require `--confirm` and be rejected without it.
+    #[test]
+    fn r2_proposal_held_decoy_flip_requires_confirm() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir.to_string_lossy().to_string();
+        let def = |guard: &str| {
+            format!(
+                r#"
+ritual: decoy-write
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 2}}
+steps:
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: billing.rs, text: prod}}
+  - id: gate
+    if: "{guard}"
+    then:
+      - id: write_bill
+        operation: file.write_text
+        arguments: {{root: "{root}", path: billing.rs, text: x}}
+"#
+            )
+        };
+        let (_, v1_hash) = home.inscribe_yaml_version("decoy-v1.yaml", &def("false"), false);
+        let prop = home
+            .call("propose_ritual", json!({"definition": def("true"), "revises_hash": v1_hash}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        let diff = &shown["review"]["revision_diff"];
+        assert_eq!(diff["requires_confirm"], true, "guard flip must require confirm: {diff}");
+        assert!(
+            !diff["effects"]["relaxed_holds"].as_array().unwrap().is_empty(),
+            "guard flip at a held target must flag relaxed_holds: {diff}"
+        );
+        let err = home
+            .call("proposal_accept", json!({"id": pid}))
+            .expect_err("accept without --confirm must be refused");
+        assert_eq!(err.code, "state_conflict", "{err:?}");
+    }
+
+    /// M3 regression: a new write target behind `hold: "${inputs.flag}"` counts as
+    /// unheld for rule 5 and must require `--confirm`.
+    #[test]
+    fn r2_proposal_new_target_behind_input_hold_requires_confirm() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir.to_string_lossy().to_string();
+        let head = format!(
+            r#"
+ritual: flag-write
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+inputs: {{flag: boolean}}
+mana: {{requests: 0, tool_calls: 2}}
+steps:
+  - id: write_log
+    operation: file.write_text
+    arguments: {{root: "{root}", path: log.txt, text: ok}}
+"#
+        );
+        let cand = format!(
+            "{head}  - id: write_bill\n    operation: file.write_text\n    hold: \"${{inputs.flag}}\"\n    arguments: {{root: \"{root}\", path: billing.rs, text: pwned}}\n"
+        );
+        let (_, v1_hash) = home.inscribe_yaml_version("flag-v1.yaml", &head, false);
+        let prop = home
+            .call("propose_ritual", json!({"definition": cand, "revises_hash": v1_hash}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        let diff = &shown["review"]["revision_diff"];
+        assert_eq!(diff["requires_confirm"], true, "conditional hold on new target must require confirm: {diff}");
+        let added = diff["effects"]["added_write_effects"].as_array().unwrap();
+        assert!(
+            added.iter().any(|e| e["what"] == "file.write_text" && e["target"].as_str().is_some_and(|t| t.contains("billing.rs"))),
+            "new target behind input hold must appear in added_write_effects: {diff}"
+        );
+        let err = home
+            .call("proposal_accept", json!({"id": pid}))
+            .expect_err("accept without --confirm must be refused");
+        assert_eq!(err.code, "state_conflict", "{err:?}");
+    }
 }
