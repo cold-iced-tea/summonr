@@ -1082,3 +1082,51 @@ fn p1_a_run_id_never_stops_its_epitaph_or_the_core() {
     sealed.expect("the run is sealed");
     assert_eq!(h.call("chain_verify", json!({})).unwrap()["ok"], true);
 }
+
+#[test]
+fn r2_foil_shaped_run_id_seals_through_seal_summon_end_tx_and_core_stays_healthy() {
+    // Low A-3: drive a foil-shaped run id through `seal_summon_end_tx` (not
+    // `write_epitaph` directly) and confirm storage_health stays ok and a
+    // subsequent invoke succeeds.
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "plain-pure",
+            "inputs": {"text": "string"},
+            "steps": [{"id": "t", "operation": "data.trim", "arguments": {"text": "${inputs.text}"}}],
+            "return": {"out": "${steps.t.output}"}
+        }),
+        false,
+    );
+    let mut db = h.core.db.lock().unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO summons (id, ritual, version, hash, status, started, requests, tokens, inputs)
+         VALUES ('s-@foil-end-tx', 'plain-pure', 1, 'h1', 'running', 1000, 0, 0, '{}')",
+        [],
+    )
+    .unwrap();
+    let res = json!({"out": "ok"});
+    let proof = json!({});
+    let n = h
+        .core
+        .seal_summon_end_tx(
+            &tx,
+            "s-@foil-end-tx",
+            "returned",
+            "done",
+            &json!({}),
+            None,
+            Some((&res, &proof, Some(1))),
+            || "owner".to_string(),
+        )
+        .expect("seal_summon_end_tx must not error on foil-shaped run id");
+    assert_eq!(n, 1);
+    tx.commit().unwrap();
+    drop(db);
+    assert!(h.core.storage_health().is_ok(), "storage health must stay ok");
+    assert_eq!(h.call("chain_verify", json!({})).unwrap()["ok"], true);
+    let follow_up = h.run(json!({"target": "plain-pure", "args": {"text": "  hi  "}}));
+    assert_eq!(follow_up["outcome"], "returned", "{follow_up}");
+    assert_eq!(follow_up["result"]["out"], "hi");
+}

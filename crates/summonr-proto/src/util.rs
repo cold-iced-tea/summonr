@@ -327,12 +327,19 @@ pub fn parse_step_petition_ttl(raw: &str) -> Result<u64, String> {
 fn is_bidi_or_invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'
+            | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
             | '\u{E0000}'..='\u{E007F}'
     )
 }
@@ -695,4 +702,28 @@ fn r20_0006_validate_root_rejects_backslash_control_bidi_and_fmt_ago_no_panic() 
     assert!(ago_min.ends_with("d ago"), "unexpected fmt_ago(i64::MIN): {ago_min}");
     let ago_max = fmt_ago(i64::MAX);
     assert_eq!(ago_max, "0s ago");
+}
+
+#[test]
+fn r2_sanitize_terminal_escapes_invisible_fillers() {
+    let fillers = [
+        ('\u{00AD}', "⟦U+00AD⟧"),
+        ('\u{115F}', "⟦U+115F⟧"),
+        ('\u{1160}', "⟦U+1160⟧"),
+        ('\u{180E}', "⟦U+180E⟧"),
+        ('\u{2061}', "⟦U+2061⟧"),
+        ('\u{2064}', "⟦U+2064⟧"),
+        ('\u{3164}', "⟦U+3164⟧"),
+        ('\u{FE00}', "⟦U+FE00⟧"),
+        ('\u{FE0F}', "⟦U+FE0F⟧"),
+        ('\u{FFA0}', "⟦U+FFA0⟧"),
+        ('\u{FFF9}', "⟦U+FFF9⟧"),
+        ('\u{FFFB}', "⟦U+FFFB⟧"),
+    ];
+    for (ch, expected) in fillers {
+        let s = format!("a{ch}b");
+        let esc = sanitize_terminal_strict(&s);
+        assert_eq!(esc, format!("a{expected}b"), "filler U+{:04X}", ch as u32);
+        assert!(validate_root(&format!("/work/a{ch}b")).is_err());
+    }
 }

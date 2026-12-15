@@ -45,7 +45,8 @@ impl NonceCounts {
     }
 
     fn sweep_due(&self, now: i64) -> bool {
-        now.saturating_sub(self.last_sweep_ms) >= NONCE_SWEEP_MS || now < self.last_sweep_ms
+        now.saturating_sub(self.last_sweep_ms) >= NONCE_SWEEP_MS
+            || self.last_sweep_ms.saturating_sub(now) > NONCE_SWEEP_MS
     }
 }
 
@@ -594,5 +595,334 @@ impl Core {
                 format!("method `{method}` is not available to signed familiars"),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod r2_nonce_tests {
+    use super::super::test_home::Home;
+    use super::*;
+    use crate::keys::Keypair;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Barrier, Mutex as StdMutex};
+    use std::time::Duration;
+
+    static NONCE_SQL: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
+
+    unsafe extern "C" fn trace_nonce_stmt(
+        _kind: std::os::raw::c_uint,
+        _ctx: *mut std::ffi::c_void,
+        _stmt: *mut std::ffi::c_void,
+        sql: *mut std::ffi::c_void,
+    ) -> std::os::raw::c_int {
+        if !sql.is_null() {
+            let text =
+                std::ffi::CStr::from_ptr(sql.cast::<std::os::raw::c_char>()).to_string_lossy();
+            if text.contains("nonces") {
+                NONCE_SQL.lock().unwrap().push(text.into_owned());
+            }
+        }
+        0
+    }
+
+    fn set_nonce_trace(h: &Home, on: bool) {
+        let db = h.core.db.lock().unwrap();
+        unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(
+                db.handle(),
+                if on { 0x01 } else { 0 },
+                if on { Some(trace_nonce_stmt) } else { None },
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    struct Fam {
+        name: String,
+        key: Keypair,
+        id: String,
+    }
+
+    fn fam(h: &Home, name: &str) -> Fam {
+        let key = h.familiar_with_key(name, &[]);
+        let id = key.public().id();
+        Fam { name: name.to_string(), key, id }
+    }
+
+    fn mem(h: &Home) -> HashMap<String, usize> {
+        h.core.nonce_counts.lock().unwrap().per_key.clone()
+    }
+
+    fn last_sweep(h: &Home) -> i64 {
+        h.core.nonce_counts.lock().unwrap().last_sweep_ms
+    }
+
+    fn grouped(h: &Home) -> HashMap<String, i64> {
+        let db = h.core.db.lock().unwrap();
+        let mut st = db
+            .prepare("SELECT key_id, COUNT(*) FROM nonces GROUP BY key_id")
+            .unwrap();
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    fn sql_n(h: &Home, key: &str) -> i64 {
+        h.core
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM nonces WHERE key_id=?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn assert_cache_matches_sql(h: &Home) {
+        let g = grouped(h);
+        let m = mem(h);
+        assert_eq!(m.len(), g.len(), "memory keys {m:?} grouped {g:?}");
+        for (k, n) in &g {
+            assert_eq!(m.get(k).copied().unwrap_or(0) as i64, *n, "key {k}");
+        }
+    }
+
+    #[test]
+    fn r2_nonce_reopen() {
+        let h = Home::new("");
+        let a = fam(&h, "alpha");
+        let b = fam(&h, "beta");
+        let cap = 4usize;
+        let now = last_sweep(&h);
+        assert_eq!(mem(&h).get(&a.id).copied().unwrap_or(0), 0);
+        assert_eq!(sql_n(&h, &a.id), 0);
+        assert!(!h.core.nonce_seen_with_cap(&a.id, "n0", now, cap));
+        assert!(!h.core.nonce_seen_with_cap(&a.id, "n1", now, cap));
+        assert!(!h.core.nonce_seen_with_cap(&a.id, "n2", now, cap));
+        assert_eq!(mem(&h).get(&a.id).copied().unwrap(), 3);
+        assert_eq!(sql_n(&h, &a.id), 3);
+        // A duplicate must not consume the remaining slot.
+        assert!(h.core.nonce_seen_with_cap(&a.id, "n0", now, cap));
+        assert_eq!(mem(&h).get(&a.id).copied().unwrap(), 3);
+        assert_eq!(sql_n(&h, &a.id), 3);
+        assert!(!h.core.nonce_seen_with_cap(&a.id, "n3", now, cap));
+        assert_eq!(mem(&h).get(&a.id).copied().unwrap(), cap);
+        assert!(h.core.nonce_seen_with_cap(&a.id, "n4", now, cap));
+        assert_eq!(sql_n(&h, &a.id), cap as i64);
+        // The second key is independent, including a shared nonce string.
+        assert!(!h.core.nonce_seen_with_cap(&b.id, "n0", now, cap));
+        assert_eq!(mem(&h).get(&b.id).copied().unwrap(), 1);
+        assert_eq!(sql_n(&h, &b.id), 1);
+        // A zero cap refuses before any row is written.
+        assert!(h.core.nonce_seen_with_cap(&b.id, "zero", now, 0));
+        assert_eq!(sql_n(&h, &b.id), 1);
+        assert_cache_matches_sql(&h);
+
+        h.core
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE nonces SET expires=0 WHERE key_id=?1 AND nonce='n0'",
+                params![a.id],
+            )
+            .unwrap();
+        let h = h.restart();
+        let g = grouped(&h);
+        assert_eq!(g.get(&a.id).copied().unwrap_or(0), (cap as i64) - 1);
+        assert_eq!(g.get(&b.id).copied().unwrap_or(0), 1);
+        assert_cache_matches_sql(&h);
+        assert!(!h.core.nonce_seen_with_cap(&a.id, "after", last_sweep(&h), cap));
+        assert_eq!(sql_n(&h, &a.id), cap as i64);
+    }
+
+    #[test]
+    fn r2_nonce_concurrent_counts() {
+        let h = Home::new("");
+        let a = fam(&h, "alpha");
+        let b = fam(&h, "beta");
+        let cap = 5usize;
+        let now = last_sweep(&h);
+        for i in 0..3 {
+            assert!(!h.core.nonce_seen_with_cap(&a.id, &format!("seed-a-{i}"), now, cap));
+        }
+        assert!(!h.core.nonce_seen_with_cap(&b.id, "seed-b-0", now, cap));
+
+        let barrier = Arc::new(Barrier::new(8));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let core = Arc::clone(&h.core);
+        let a_id = a.id.clone();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = Arc::clone(&barrier);
+                let accepted = Arc::clone(&accepted);
+                let core = Arc::clone(&core);
+                let a_id = a_id.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    if !core.nonce_seen_with_cap(&a_id, "identical", now, cap) {
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(sql_n(&h, &a.id), 4);
+        assert_eq!(mem(&h).get(&a.id).copied().unwrap(), 4);
+
+        let barrier = Arc::new(Barrier::new(8));
+        let a_ok = Arc::new(AtomicUsize::new(0));
+        let b_ok = Arc::new(AtomicUsize::new(0));
+        let b_id = b.id.clone();
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let barrier = Arc::clone(&barrier);
+                let a_ok = Arc::clone(&a_ok);
+                let core = Arc::clone(&core);
+                let a_id = a_id.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    if !core.nonce_seen_with_cap(&a_id, &format!("dist-a-{i}"), now, cap) {
+                        a_ok.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+            for i in 0..4 {
+                let barrier = Arc::clone(&barrier);
+                let b_ok = Arc::clone(&b_ok);
+                let core = Arc::clone(&core);
+                let b_id = b_id.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    if !core.nonce_seen_with_cap(&b_id, &format!("dist-b-{i}"), now, cap) {
+                        b_ok.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(a_ok.load(Ordering::SeqCst), 1);
+        assert_eq!(b_ok.load(Ordering::SeqCst), 4);
+        assert_eq!(sql_n(&h, &a.id), cap as i64);
+        assert_eq!(mem(&h).get(&a.id).copied().unwrap(), cap);
+        assert_eq!(sql_n(&h, &b.id), 5);
+        assert_eq!(mem(&h).get(&b.id).copied().unwrap(), 5);
+        assert_cache_matches_sql(&h);
+    }
+
+    #[test]
+    fn r2_nonce_key_lifecycle() {
+        let h = Home::new("");
+        let a = fam(&h, "alpha");
+        let cap = 3usize;
+        let now = last_sweep(&h);
+        for i in 0..cap {
+            assert!(!h.core.nonce_seen_with_cap(&a.id, &format!("life-{i}"), now, cap));
+        }
+        h.call("familiar_revoke", json!({"name": a.name})).unwrap();
+        let err = h.signed_call(&a.key, "ping", json!({})).unwrap_err();
+        assert_eq!(err.code, "not_authenticated", "{err:?}");
+
+        let b = fam(&h, "beta");
+        for i in 0..cap {
+            assert!(!h.core.nonce_seen_with_cap(&b.id, &format!("repl-{i}"), now, cap));
+        }
+        assert!(h.core.nonce_seen_with_cap(&b.id, "repl-over", now, cap));
+
+        h.core
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE nonces SET expires=0 WHERE key_id=?1", params![a.id])
+            .unwrap();
+        let sweep_at = last_sweep(&h) + 60_000;
+        assert!(h.core.nonce_seen_with_cap(&b.id, "after-sweep", sweep_at, cap));
+        assert_eq!(sql_n(&h, &a.id), 0);
+        assert_eq!(
+            mem(&h).get(&a.id).copied().unwrap_or(0),
+            0,
+            "post-sweep refresh must drop the expired key"
+        );
+        assert_cache_matches_sql(&h);
+        let h = h.restart();
+        assert_cache_matches_sql(&h);
+    }
+
+    #[test]
+    fn r2_nonce_cap_before_db() {
+        let h = Home::new("");
+        let a = fam(&h, "alpha");
+        let origin = last_sweep(&h);
+        let cap = 1usize;
+        assert!(!h.core.nonce_seen_with_cap(&a.id, "only", origin, cap));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let guard = h.core.db.lock().unwrap();
+        let core = Arc::clone(&h.core);
+        let id = a.id.clone();
+        let worker = std::thread::spawn(move || {
+            let refused = core.nonce_seen_with_cap(&id, "blocked", origin, cap);
+            let _ = tx.send(refused);
+        });
+        let got = rx.recv_timeout(Duration::from_millis(400));
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(
+            got,
+            Ok(true),
+            "refusal must arrive while the database mutex is held, got {got:?}"
+        );
+    }
+
+    #[test]
+    fn r2_nonce_sweep_interval_and_out_of_order_now() {
+        let h = Home::new("");
+        let a = fam(&h, "alpha");
+        let cap = 2usize;
+        let origin = last_sweep(&h);
+        assert!(!h.core.nonce_seen_with_cap(&a.id, "eq", origin, cap));
+        assert!(!h.core.nonce_seen_with_cap(&a.id, "earlier", origin, cap));
+        {
+            let db = h.core.db.lock().unwrap();
+            db.execute(
+                "UPDATE nonces SET expires=?1 WHERE nonce='eq'",
+                params![origin + 60_000],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE nonces SET expires=?1 WHERE nonce='earlier'",
+                params![origin + 1_000],
+            )
+            .unwrap();
+        }
+        NONCE_SQL.lock().unwrap().clear();
+        set_nonce_trace(&h, true);
+        assert!(h.core.nonce_seen_with_cap(&a.id, "early", origin + 59_999, cap));
+        let early: Vec<String> = NONCE_SQL.lock().unwrap().clone();
+        assert_eq!(early.iter().filter(|s| s.starts_with("DELETE")).count(), 0);
+
+        NONCE_SQL.lock().unwrap().clear();
+        assert!(!h.core.nonce_seen_with_cap(&a.id, "on-time", origin + 60_005, cap));
+        let swept: Vec<String> = NONCE_SQL.lock().unwrap().clone();
+        assert_eq!(swept.iter().filter(|s| s.starts_with("DELETE")).count(), 1);
+        assert_eq!(swept.iter().filter(|s| s.contains("GROUP BY")).count(), 1);
+        assert_eq!(last_sweep(&h), origin + 60_005);
+
+        // Slightly older out-of-order clock readings must NOT re-sweep or lower last_sweep_ms.
+        NONCE_SQL.lock().unwrap().clear();
+        for delta in [4, 3, 2, 1] {
+            let _ = h
+                .core
+                .nonce_seen_with_cap(&a.id, &format!("ooo-{delta}"), origin + 60_000 + delta, cap);
+        }
+        let ooo: Vec<String> = NONCE_SQL.lock().unwrap().clone();
+        set_nonce_trace(&h, false);
+        assert_eq!(
+            ooo.iter().filter(|s| s.starts_with("DELETE")).count(),
+            0,
+            "out-of-order now must not re-sweep: {ooo:?}"
+        );
+        assert_eq!(last_sweep(&h), origin + 60_005);
     }
 }
