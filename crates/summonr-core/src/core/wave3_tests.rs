@@ -1993,7 +1993,10 @@ fn p7_t2_foil_and_feint_cannot_contaminate_epitaph_or_repute() {
         .unwrap_err();
     assert_eq!(e_obs.code, E_FOIL_IN_LIVE_PATH);
 
-    // 2. Real epitaph writer refuses `@foil` / `sim=true` runs.
+    // 2. The epitaph writer never errors on a run's id (Stage 3 L5-a): an
+    //    error inside the end transaction would stop the core. No core path
+    //    makes a foil-marked id, and the live-write firewall above refuses
+    //    foil-marked writes before dispatch. The transaction is rolled back.
     let epitaph_count_before: i64 = h
         .core
         .db
@@ -2010,11 +2013,10 @@ fn p7_t2_foil_and_feint_cannot_contaminate_epitaph_or_repute() {
             [],
         )
         .unwrap();
-        let err = super::epitaphs::write_epitaph(&tx, &h.core.key, "s-sim=true-foil").unwrap_err();
-        assert!(
-            err.to_string().contains(E_FOIL_IN_LIVE_PATH),
-            "expected {E_FOIL_IN_LIVE_PATH}: {err}"
-        );
+        let sealed = super::epitaphs::write_epitaph(&tx, &h.core.key, "s-sim=true-foil").map(|_| ());
+        drop(tx);
+        drop(db);
+        sealed.expect("the writer must not error inside the end transaction");
     }
 
     // 3. Running `feint_run` (`--simulate`) leaves repute, stipend, ward, and epitaphs bitwise unchanged!
