@@ -635,7 +635,7 @@ const SPECS: &[Spec] = &[
         flags: &["--dev", "--repo", "--bin-dir", "--system", "--sha256", "--allow-downgrade", "--force-unknown-schema", "--dry-run", "--json"],
         examples: &[
             "cargo build --release --locked -j 4 && ./target/release/summonr self-install",
-            "sudo ./target/release/summonr self-install --system --sha256 HEX",
+            "./target/release/summonr self-install --dry-run",
         ],
         data: &[
             ("binary", "the binary being installed, its sha256 and build"),
@@ -1044,5 +1044,18 @@ mod tests {
         assert!(flag_text.contains("--presence PATH"), "{flag_text}");
         let kw_text = text("pool", Style::Keyword).unwrap().join("\n");
         assert!(kw_text.contains("presence PATH"), "{kw_text}");
+    }
+
+    #[test]
+    fn no_help_example_runs_sudo_on_a_build_tree_binary() {
+        for spec in SPECS {
+            for ex in spec.examples {
+                assert!(
+                    !(ex.contains("sudo ") && (ex.contains("./target/") || ex.contains("target/release/") || ex.contains("target/debug/"))),
+                    "help example for `{}` must never advise sudo on a build-tree binary: {ex}",
+                    spec.verb
+                );
+            }
+        }
     }
 }

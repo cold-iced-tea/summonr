@@ -318,6 +318,7 @@ impl Core {
         }
         let mut db = Connection::open(&db_path)
             .map_err(|e| format!("cannot open the state database: {e}"))?;
+        upgrade::check_schema_not_newer(&db)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|e| startup_recovery(format!("cannot initialize state database: {e}")))?;
         let key = load_or_create_core_key(&paths)?;

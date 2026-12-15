@@ -5,14 +5,15 @@
 //! the work tree is clean (no modified, staged or untracked files), HEAD
 //! carries the tag `v<crate version>`, HEAD is on `origin/master`, and
 //! `SUMMONR_DEV_BUILD` is not set. Anything else is a *dev* build, and its
-//! version says so. Nothing here can make a dirty or off-master build look
-//! like a release: git runs with every `GIT_*` variable cleared (so
+//! version says so. On a trusted builder, checkout, Git configuration and
+//! toolchain, git runs with every `GIT_*` variable cleared (so
 //! `GIT_DIR`/`GIT_WORK_TREE` cannot point it at another checkout), and
 //! skip-worktree or assume-unchanged entries count as dirty.
 //!
-//! "On origin/master" and "tagged" are facts about this checkout's refs. The
-//! hall installs only CI-built release artifacts (`release.yml`), whose
-//! checkout comes from the pushed tag.
+//! "On origin/master" and "tagged" are facts about this checkout's refs;
+//! this stamp is not independent provenance on an untrusted host. The hall
+//! installs only CI-built release artifacts (`release.yml`), verified via
+//! `gh` against the release author, master ancestry, and workflow run.
 
 use std::path::{Path, PathBuf};
 
@@ -36,7 +37,7 @@ fn main() {
 
     // Rebuild the facts whenever the sources, the branch, the index or the
     // tags change. Directories are watched recursively by cargo.
-    for p in ["src", "crates", "Cargo.toml", "Cargo.lock", "build.rs"] {
+    for p in ["src", "crates", "examples", "Cargo.toml", "Cargo.lock", "build.rs"] {
         println!("cargo:rerun-if-changed={}", root.join(p).display());
     }
     println!("cargo:rerun-if-env-changed=SUMMONR_DEV_BUILD");

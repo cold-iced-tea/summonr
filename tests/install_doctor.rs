@@ -244,3 +244,97 @@ fn doctor_flags_a_drifted_copy() {
     let stale = binaries.iter().find(|b| b["path"] == cargo.join("summonr").to_str().unwrap()).unwrap();
     assert_eq!(stale["build"], Value::Null);
 }
+
+#[test]
+fn self_install_refuses_unsafe_bin_dir_and_never_prints_sudo_for_it() {
+    let home = CliHome::new("summonr-selfinstall-h1");
+    if version_json(&home)["channel"] == "release" || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let bin = home.join("writable-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let out = home
+        .cmd()
+        .args(["self-install", "--dev", "--force-unknown-schema", "--bin-dir", bin.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let code = out.status.code().unwrap();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(code, 2, "must refuse unsafe 0775 dir instead of printing sudo: {body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("unsafe install directory"), "{body}");
+    assert!(!out.stdout.windows(4).any(|w| w == b"sudo"), "must never emit sudo command: {body}");
+}
+
+#[test]
+fn self_install_repairs_symlink_or_0777_canonical_with_matching_bytes() {
+    let home = CliHome::new("summonr-selfinstall-m01");
+    if version_json(&home)["channel"] == "release" || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let bin = home.join("canon");
+    private_dir(&bin);
+    let real_copy = home.join("elsewhere");
+    std::fs::copy(env!("CARGO_BIN_EXE_summonr"), &real_copy).unwrap();
+    std::fs::set_permissions(&real_copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Case 1: canonical is a symlink pointing to identical bytes.
+    std::os::unix::fs::symlink(&real_copy, bin.join("summonr")).unwrap();
+    let out = home
+        .cmd()
+        .args(["self-install", "--dev", "--force-unknown-schema", "--bin-dir", bin.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let code = out.status.code().unwrap();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(code == 0 || code == 12, "{body}");
+    assert_eq!(body["data"]["canonical"]["current"], false, "symlink must not be treated as current: {body}");
+    let meta = std::fs::symlink_metadata(bin.join("summonr")).unwrap();
+    assert!(meta.file_type().is_file(), "symlink must be replaced by a regular file");
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o755);
+
+    // Case 2: canonical is a regular file with mode 0777 and identical bytes.
+    std::fs::set_permissions(bin.join("summonr"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let out = home
+        .cmd()
+        .args(["self-install", "--dev", "--force-unknown-schema", "--bin-dir", bin.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let code = out.status.code().unwrap();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(code == 0 || code == 12, "{body}");
+    assert_eq!(body["data"]["canonical"]["current"], false, "0777 file must not be treated as current: {body}");
+    assert_eq!(std::fs::symlink_metadata(bin.join("summonr")).unwrap().permissions().mode() & 0o7777, 0o755);
+}
+
+#[test]
+fn self_install_link_only_does_not_refuse_on_unreadable_foreign_unit_db() {
+    let home = CliHome::new("summonr-selfinstall-m03");
+    if version_json(&home)["channel"] == "release" || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let bin = home.join("canon");
+    private_dir(&bin);
+    // Pre-install canonical with proper type, mode and owner.
+    std::fs::copy(env!("CARGO_BIN_EXE_summonr"), bin.join("summonr")).unwrap();
+    std::fs::set_permissions(bin.join("summonr"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let other = home.join("service-home");
+    sqlite_at_schema(&other.join("state/summonr.db"), 1);
+    std::fs::set_permissions(other.join("state/summonr.db"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let units = home.join(".config/systemd/user");
+    std::fs::create_dir_all(&units).unwrap();
+    std::fs::write(
+        units.join("summonr-test.service"),
+        format!("[Service]\nEnvironment=SUMMONR_HOME={}\nExecStart={}/summonr core\n", other.display(), bin.display()),
+    )
+    .unwrap();
+    let out = home
+        .cmd()
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["self-install", "--dev", "--bin-dir", bin.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let code = out.status.code().unwrap();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(code == 0 || code == 12, "link-only pass must not fail with exit 5 on unreadable unit DB: {body}");
+    assert_eq!(body["data"]["canonical"]["current"], true, "{body}");
+}

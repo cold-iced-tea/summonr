@@ -65,6 +65,16 @@ fn user_version(db: &Connection) -> Result<i64, String> {
         .map_err(|e| format!("cannot read the state database schema version: {e}"))
 }
 
+/// Refuse a database whose schema is newer than this binary, before writing
+/// WAL files or creating keys.
+pub(super) fn check_schema_not_newer(db: &Connection) -> Result<(), String> {
+    let current = user_version(db)?;
+    if current > SCHEMA_VERSION {
+        return Err(newer_schema_error(db, current));
+    }
+    Ok(())
+}
+
 /// Before any migration, copy the database to `state/backups/`. Returns the
 /// backup's path, or `None` when nothing will be migrated (a new database or
 /// one already at this binary's schema). Refuses a database newer than this
@@ -439,8 +449,29 @@ mod tests {
         let (dir, paths) = home();
         one_schema_behind(&paths);
         std::fs::set_permissions(paths.db(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let wal = PathBuf::from(format!("{}-wal", paths.db().display()));
+        let shm = PathBuf::from(format!("{}-shm", paths.db().display()));
+        // Hold a read-only connection in WAL mode so -wal and -shm persist across migrate.
+        let holder = Connection::open(paths.db()).unwrap();
+        holder.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS keep_wal (x INTEGER); INSERT INTO keep_wal VALUES (1);").unwrap();
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(0o644)).unwrap();
         migrate_offline(&paths).unwrap();
         assert_eq!(std::fs::metadata(paths.db()).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&shm).unwrap().permissions().mode() & 0o777, 0o600);
+        drop(holder);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn core_open_refuses_newer_schema_before_wal_or_key() {
+        let (dir, paths) = home();
+        old_database(&paths, SCHEMA_VERSION + 1, "9.9.9");
+        let err = Core::open(paths.clone()).err().expect("newer schema must be refused");
+        assert!(err.contains("is newer than schema version"), "{err}");
+        assert!(!PathBuf::from(format!("{}-wal", paths.db().display())).exists(), "must not create WAL before schema check");
+        assert!(!paths.state.join("core.key").exists(), "must not create core key before schema check");
         let _ = std::fs::remove_dir_all(dir);
     }
 

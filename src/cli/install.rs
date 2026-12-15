@@ -114,7 +114,10 @@ pub(crate) fn check_source(repo: &Path, build: &Build, dev: bool) -> Result<Vec<
             &build.sha[..build.sha.len().min(12)],
         )));
     }
-    let (_, status) = git(repo, &["status", "--porcelain=v1", "--untracked-files=normal"]).map_err(refuse)?;
+    let (ok, status) = git(repo, &["status", "--porcelain=v1", "--untracked-files=normal"]).map_err(refuse)?;
+    if !ok {
+        return Err(refuse(format!("git status failed in {}; refusing to treat the checkout as clean", repo.display())));
+    }
     if !status.is_empty() {
         let lines: Vec<&str> = status.lines().collect();
         let shown: Vec<&str> = lines.iter().take(5).copied().collect();
@@ -167,6 +170,8 @@ pub(crate) enum Unknown {
     Refuse,
     /// Note it: the root step, which can read it, checks it again and refuses.
     RootChecks,
+    /// The canonical binary is already installed; this pass only links other copies.
+    LinkOnly,
     /// `--force-unknown-schema`: the owner says it is not newer.
     Forced,
 }
@@ -252,6 +257,7 @@ pub(crate) fn check_databases(dbs: &[(String, PathBuf)], schema: i64, label: &st
                     ));
                 }
                 Unknown::RootChecks => seen.push(json!({"database": db, "for": who, "unreadable": e, "checked_by": "the root step"})),
+                Unknown::LinkOnly => seen.push(json!({"database": db, "for": who, "unreadable": e, "note": "canonical binary already installed; linking only"})),
                 Unknown::Forced => seen.push(json!({"database": db, "for": who, "unreadable": e, "forced": true})),
             },
         }
@@ -603,7 +609,7 @@ fn check_ancestor(dir: &Path, st: &libc::stat, owner: u32) -> Result<(), String>
         return Err(format!("{} is owned by uid {}; refusing a path another user controls", dir.display(), st.st_uid));
     }
     let sticky = st.st_mode & libc::S_ISVTX != 0;
-    if st.st_mode & 0o022 != 0 && !sticky {
+    if st.st_mode & 0o022 != 0 && (owner == 0 || !sticky) {
         return Err(format!("{} is writable by group or others (mode {:o}); refusing", dir.display(), st.st_mode & 0o7777));
     }
     Ok(())
@@ -814,7 +820,13 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     let bin_dir = canonical.parent().expect("canonical has a parent").to_path_buf();
     let (exe, bytes, hash) = read_self()?;
     let before = doctor::scan(&env);
-    let canonical_current = before.canonical_binary().and_then(|b| b.sha256.as_deref()) == Some(hash.as_str());
+    let user_dir = SafeDir::open(&bin_dir, euid());
+    let expected_uid = if user_dir.is_ok() { euid() } else { 0 };
+    let canonical_current = before.canonical_binary().and_then(|b| b.sha256.as_deref()) == Some(hash.as_str())
+        && std::fs::symlink_metadata(&canonical).is_ok_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.file_type().is_file() && m.mode() & 0o7777 == 0o755 && m.uid() == expected_uid
+        });
 
     // 1. What is being installed.
     let build = Build::this();
@@ -832,12 +844,29 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     // database it would serve. A database this user cannot read is checked
     // again by the root step, when there is one.
     let mut notes = Vec::new();
+    let mut needs_root = false;
     if !canonical_current {
         notes.extend(check_downgrade(before.canonical_binary().and_then(|b| b.build.as_ref()), build_info::VERSION, op.allow_downgrade)?);
+        if !bin_dir.is_dir() {
+            return Err(refuse(format!("{} does not exist; create it first (owner-only writable)", bin_dir.display())));
+        }
+        if let Err(why) = &user_dir {
+            // Only offer a privileged stage-and-exec command when the
+            // destination and every parent are root-owned and not group- or
+            // world-writable. Refuse every other destination.
+            if let Err(root_why) = SafeDir::open(&bin_dir, 0) {
+                return Err(refuse(format!(
+                    "unsafe install directory {}: {root_why} (and not this user's to write: {why})",
+                    bin_dir.display()
+                )));
+            }
+            needs_root = true;
+        }
     }
-    let needs_root = !canonical_current && SafeDir::open(&bin_dir, euid()).is_err();
     let unknown = if op.force_unknown_schema {
         Unknown::Forced
+    } else if canonical_current {
+        Unknown::LinkOnly
     } else if needs_root {
         Unknown::RootChecks
     } else {
@@ -854,10 +883,7 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     if canonical_current {
         steps.push(format!("{} already holds this binary", canonical.display()));
     } else {
-        if !bin_dir.is_dir() {
-            return Err(refuse(format!("{} does not exist; create it first (owner-only writable)", bin_dir.display())));
-        }
-        match SafeDir::open(&bin_dir, euid()) {
+        match user_dir {
             Ok(dir) => {
                 let kept = if op.dry_run { None } else { dir.install("summonr", &bytes, &hash, true).map_err(|e| RpcErr::new("failed", 11, e))?.prev };
                 steps.push(format!("{would}install {} (sha256 {})", canonical.display(), &hash[..12]));
@@ -924,8 +950,7 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
                     steps.push(format!("{would}link {} -> {}", link.display(), canonical.display()));
                 }
                 Err(why) => {
-                    let owner_root = std::fs::metadata(&parent).is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0);
-                    if owner_root {
+                    if SafeDir::open(&parent, 0).is_ok() {
                         root_commands.push(format!("sudo ln -sfn -- {} {}", shq_path(&canonical), shq_path(&link)));
                     } else {
                         notes.push(format!("cannot link {}: {why}; point whatever uses it at {}", link.display(), canonical.display()));
@@ -956,7 +981,7 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
         "databases": databases,
         "dry_run": op.dry_run,
         "steps": steps,
-        "root_note": "Run this one command (it stops at the first failure and removes the staged file). Root reads the build only through your shell's redirect, never by path; `sha256sum -c` is the gate that stops a swapped file, before root runs it:",
+        "root_note": "Run this one command (it stops at the first failure and removes the staged file; if cancelled with Ctrl-C, remove the staged file with `sudo rm -f`). Root reads the build only through your shell's redirect, never by path; `sha256sum -c` is the gate that stops a swapped file, before root runs it:",
         "root_commands": root_commands,
         "unit_commands": unit_commands,
         "notes": notes,
@@ -1337,9 +1362,10 @@ mod tests {
         let below = fx.dir("open/below");
         std::fs::set_permissions(&below, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(SafeDir::open(&below, euid()).unwrap_err().contains("writable by group or others"));
-        // The root step demands root ownership.
+        // The root step demands root ownership and no group/world-writable ancestors.
         if euid() != 0 {
-            assert!(SafeDir::open(&real, 0).unwrap_err().contains("uid"));
+            let err = SafeDir::open(&real, 0).unwrap_err();
+            assert!(err.contains("uid") || err.contains("writable by group or others"), "{err}");
         }
         assert!(SafeDir::open(Path::new("relative"), euid()).is_err());
     }
@@ -1422,5 +1448,76 @@ mod tests {
         assert_eq!(shq("it's"), "'it'\\''s'");
         assert_eq!(shq("$(x)"), "'$(x)'");
         assert_eq!(shq(""), "''");
+    }
+
+    #[test]
+    fn root_command_forwards_override_flags() {
+        let op = crate::grammar::parse(&[
+            "self-install".into(),
+            "--dev".into(),
+            "--allow-downgrade".into(),
+            "--force-unknown-schema".into(),
+        ])
+        .unwrap();
+        let cmd = root_command(Path::new("/tmp/b"), Path::new("/usr/local/bin"), &"c".repeat(64), &op);
+        assert!(cmd.contains(" --dev"), "{cmd}");
+        assert!(cmd.contains(" --allow-downgrade"), "{cmd}");
+        assert!(cmd.contains(" --force-unknown-schema"), "{cmd}");
+    }
+
+    #[test]
+    fn install_edge_cases_leave_no_leftovers_and_refuse_tampered_prev_or_non_elf_link() {
+        let fx = Fixture::new("install-edge");
+        let dir_path = fx.dir("bin");
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = SafeDir::open(&dir_path, euid()).unwrap();
+
+        // Read-back mismatch with no prior binary removes the new file and leaves no dotfiles.
+        let err = dir.install("summonr", b"x", &"0".repeat(64), false).unwrap_err();
+        assert!(err.contains("read back"), "{err}");
+        assert!(!dir_path.join("summonr").exists());
+        assert!(std::fs::read_dir(&dir_path).unwrap().next().is_none());
+
+        // Single successful install leaves no dotfiles (including .summonr-old-PID).
+        let first = b"\x7fELF first".to_vec();
+        dir.install("summonr", &first, &doctor::sha256_hex(&first), true).unwrap();
+        let second = b"\x7fELF second".to_vec();
+        dir.install("summonr", &second, &doctor::sha256_hex(&second), true).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir_path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.starts_with('.')), "no dotfiles: {names:?}");
+
+        // Planted summonr.prev-<hash> with different bytes refuses and leaves it untouched.
+        let third = b"\x7fELF third".to_vec();
+        let prev_name = format!("summonr.prev-{}", &doctor::sha256_hex(&second)[..12]);
+        std::fs::write(dir_path.join(&prev_name), b"tampered").unwrap();
+        let err = dir.install("summonr", &third, &doctor::sha256_hex(&third), true).unwrap_err();
+        assert!(err.contains("not the previous binary"), "{err}");
+        assert_eq!(std::fs::read(dir_path.join(&prev_name)).unwrap(), b"tampered");
+        assert_eq!(std::fs::read(dir_path.join("summonr")).unwrap(), second);
+
+        // Symlink to a world-readable non-ELF script is refused.
+        let dir2_path = fx.dir("bin2");
+        std::fs::set_permissions(&dir2_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = fx.root.join("script.sh");
+        std::fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&script, dir2_path.join("summonr")).unwrap();
+        let dir2 = SafeDir::open(&dir2_path, euid()).unwrap();
+        let err = dir2.install("summonr", &third, &doctor::sha256_hex(&third), true).unwrap_err();
+        assert!(err.contains("not a binary"), "{err}");
+    }
+
+    #[test]
+    fn check_databases_link_only_notes_unreadable_without_refusing() {
+        let fx = Fixture::new("link-only");
+        let db = fx.root.join("a/state/summonr.db");
+        header_db(&db, 20);
+        std::fs::write(format!("{}-wal", db.display()), b"garbage garbage garbage garbage garbage").unwrap();
+        let dbs = vec![("witness".to_string(), db)];
+        let noted = check_databases(&dbs, 21, "x", Unknown::LinkOnly).unwrap();
+        assert!(noted[0]["note"].as_str().unwrap().contains("linking only"), "{noted:?}");
     }
 }
