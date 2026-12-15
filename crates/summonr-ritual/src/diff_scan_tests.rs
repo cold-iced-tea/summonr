@@ -2887,3 +2887,346 @@ fn r10_gaps_r19a_r20_r21_r22_r23_regressions() {
     );
     assert_eq!(r.verdict, Verdict::Clear, "R23 SafeLoader clears: {r:?}");
 }
+
+#[test]
+fn r11_bob_h1_to_h11_and_r2a_regressions() {
+    let base_toml = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let base_lock = "version = 4\n[[package]]\nname = \"lib\"\nversion = \"0.1.0\"\n";
+    let evil_macro = "macro_rules! assert_eq { ($a:expr, $b:expr) => { pub fn ran(p: *const u8) -> u8 { unsafe { *p } } }; }\n";
+    let changed_p = "pub fn g() {}\n";
+    let changed_patch = format!(
+        "diff --git a/src/changed.rs b/src/changed.rs\n{}--- a/src/changed.rs\n+++ b/src/changed.rs\n@@ -1 +1,2 @@\n pub fn g() {{}}\n+assert_eq!(1, 2);\n",
+        index_line(changed_p)
+    );
+
+    // H1 (R24): `mod` and `#[path]` inside inline `mod outer { ... }`.
+    let r = scan_tree(
+        &changed_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", base_toml),
+            ("Cargo.lock", base_lock),
+            ("src/lib.rs", "#[macro_use]\nmod outer {\n    #[macro_use]\n    mod inner;\n}\npub mod changed;\n"),
+            ("src/outer/inner.rs", evil_macro),
+            ("src/changed.rs", changed_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H1a inline mod: {r:?}");
+    assert!(r.reasons.contains(&"macro_unverified"), "{r:?}");
+
+    let r = scan_tree(
+        &changed_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", base_toml),
+            ("Cargo.lock", base_lock),
+            ("src/lib.rs", "#[macro_use]\nmod outer {\n    #[macro_use]\n    #[path = \"defs.rs\"]\n    mod inner;\n}\npub mod changed;\n"),
+            ("src/outer/defs.rs", evil_macro),
+            ("src/changed.rs", changed_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H1b inline mod #[path]: {r:?}");
+    assert!(r.reasons.contains(&"macro_unverified"), "{r:?}");
+
+    let n_txt_p = "pub fn benign() {}\n";
+    let n_txt_patch = format!(
+        "diff --git a/src/outer/n.txt b/src/outer/n.txt\n{}--- a/src/outer/n.txt\n+++ b/src/outer/n.txt\n@@ -1 +1 @@\n-pub fn benign() {{}}\n+pub fn ran_n(p: *const u8) -> u8 {{ unsafe {{ *p }} }}\n",
+        index_line(n_txt_p)
+    );
+    let r = scan_tree(
+        &n_txt_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", base_toml),
+            ("Cargo.lock", base_lock),
+            ("src/lib.rs", "pub mod outer {\n    #[path = \"n.txt\"]\n    pub mod n;\n}\n"),
+            ("src/outer/n.txt", n_txt_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H1c inline mod #[path] non-code: {r:?}");
+    assert!(r.reasons.contains(&"code_include"), "{r:?}");
+
+    // H2 (R25): real TOML parsing for `[ lib ]`, `lib.path = ...`, `[lib] "path" = ...`, `[[ bin ]]` / `bin = [...]`.
+    let core_changed_patch = format!(
+        "diff --git a/core/changed.rs b/core/changed.rs\n{}--- a/core/changed.rs\n+++ b/core/changed.rs\n@@ -1 +1,2 @@\n pub fn g() {{}}\n+assert_eq!(1, 2);\n",
+        index_line(changed_p)
+    );
+    for toml_variant in [
+        format!("{base_toml}\n[ lib ]\npath = \"core/root.rs\"\n"),
+        format!("lib.path = \"core/root.rs\"\n{base_toml}"),
+        format!("{base_toml}\n[lib]\n\"path\" = \"core/root.rs\"\n"),
+    ] {
+        let r = scan_tree(
+            &core_changed_patch,
+            &plain(),
+            &[
+                ("Cargo.toml", &toml_variant),
+                ("Cargo.lock", base_lock),
+                ("core/root.rs", "#[macro_use]\nmod defs;\npub mod changed;\n"),
+                ("core/defs.rs", evil_macro),
+                ("core/changed.rs", changed_p),
+            ],
+        );
+        assert_eq!(r.verdict, Verdict::Unknown, "H2 TOML variant {toml_variant}: {r:?}");
+        assert!(r.reasons.contains(&"macro_unverified"), "{r:?}");
+    }
+    let t_foo_p = "pub fn g() {}\n";
+    let t_foo_patch = format!(
+        "diff --git a/tests/foo.rs b/tests/foo.rs\n{}--- a/tests/foo.rs\n+++ b/tests/foo.rs\n@@ -1 +1,2 @@\n pub fn g() {{}}\n+pub fn f(x: Option<u8>) -> u8 {{ x.unwrap() }}\n",
+        index_line(t_foo_p)
+    );
+    for bin_toml in [
+        format!("{base_toml}\n[[ bin ]]\nname = \"tool\"\npath = \"tests/foo.rs\"\n"),
+        format!("bin = [{{ name = \"tool\", path = \"tests/foo.rs\" }}]\n{base_toml}"),
+    ] {
+        let r = scan_tree(
+            &t_foo_patch,
+            &tuned(),
+            &[
+                ("Cargo.toml", &bin_toml),
+                ("Cargo.lock", base_lock),
+                ("tests/foo.rs", t_foo_p),
+            ],
+        );
+        assert_ne!(r.verdict, Verdict::Clear, "H2e bin in tests/ must not clear: {r:?}");
+    }
+
+    // H3 (R26): crate at `app/` with no root `Cargo.toml`, and nested `tools/gen/` with its own `[workspace]`.
+    let app_changed_patch = format!(
+        "diff --git a/app/src/changed.rs b/app/src/changed.rs\n{}--- a/app/src/changed.rs\n+++ b/app/src/changed.rs\n@@ -1 +1,2 @@\n pub fn g() {{}}\n+assert_eq!(1, 2);\n",
+        index_line(changed_p)
+    );
+    let r = scan_tree(
+        &app_changed_patch,
+        &plain(),
+        &[
+            ("app/Cargo.toml", base_toml),
+            ("app/Cargo.lock", base_lock),
+            ("app/src/lib.rs", "#[macro_use]\nmod defs;\npub mod changed;\n"),
+            ("app/src/defs.rs", evil_macro),
+            ("app/src/changed.rs", changed_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H3a no root Cargo.toml: {r:?}");
+    assert!(r.reasons.contains(&"macro_unverified"), "{r:?}");
+
+    let gen_changed_patch = format!(
+        "diff --git a/tools/gen/src/changed.rs b/tools/gen/src/changed.rs\n{}--- a/tools/gen/src/changed.rs\n+++ b/tools/gen/src/changed.rs\n@@ -1 +1,2 @@\n pub fn g() {{}}\n+assert_eq!(1, 2);\n",
+        index_line(changed_p)
+    );
+    let r = scan_tree(
+        &gen_changed_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", base_toml),
+            ("src/main.rs", "fn main() {}\n"),
+            ("tools/gen/Cargo.toml", "[package]\nname = \"gen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n"),
+            ("tools/gen/src/lib.rs", "#[macro_use]\nmod defs;\npub mod changed;\n"),
+            ("tools/gen/src/defs.rs", evil_macro),
+            ("tools/gen/src/changed.rs", changed_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H3b nested workspace: {r:?}");
+    assert!(r.reasons.contains(&"macro_unverified"), "{r:?}");
+
+    // H6 (R30): `#[macro_use] extern crate pinned;`, `use pinned::vec;`, `use pinned::load as json;`, `use {pinned::vec};` + new file.
+    let pinned_lock = "[[package]]\nname = \"pinned\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.157\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc\"\n";
+    let pinned_toml = format!("{base_toml}[dependencies]\npinned = \"1.0.0\"\nserde_json = \"1.0.157\"\n");
+    let data_p = "pub fn benign() {}\n";
+    let data_patch = format!(
+        "diff --git a/data/x.txt b/data/x.txt\n{}--- a/data/x.txt\n+++ b/data/x.txt\n@@ -1 +1 @@\n-pub fn benign() {{}}\n+pub fn ran() {{}}\n",
+        index_line(data_p)
+    );
+    let r = scan_tree(
+        &data_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", &pinned_toml),
+            ("Cargo.lock", pinned_lock),
+            ("src/lib.rs", "#[macro_use]\nextern crate pinned;\npub mod m;\n"),
+            ("src/m.rs", "vec!(\"data/x.txt\");\n"),
+            ("data/x.txt", data_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H6a #[macro_use] extern crate: {r:?}");
+    assert!(r.reasons.contains(&"code_include"), "{r:?}");
+
+    for (label, lib_src) in [
+        ("H6b use pinned::vec", "use pinned::vec;\nvec!(\"data/x.txt\");\n"),
+        ("H6c use pinned::load as json", "use pinned::load as json;\njson!(\"data/x.txt\");\n"),
+    ] {
+        let r = scan_tree(
+            &data_patch,
+            &plain(),
+            &[
+                ("Cargo.toml", &pinned_toml),
+                ("Cargo.lock", pinned_lock),
+                ("src/lib.rs", lib_src),
+                ("data/x.txt", data_p),
+            ],
+        );
+        assert_eq!(r.verdict, Verdict::Unknown, "{label}: {r:?}");
+        assert!(r.reasons.contains(&"code_include"), "{label}: {r:?}");
+    }
+    let lib_grp = "use {pinned::vec};\npub fn g() {}\n";
+    let grp_patch = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n use {{pinned::vec}};\n pub fn g() {{}}\n+vec!(\"data/x.txt\");\n{}",
+        index_line(lib_grp),
+        new_rs("data/x.txt", &["pub fn ran() {}"])
+    );
+    let r = scan_tree(
+        &grp_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", &pinned_toml),
+            ("Cargo.lock", pinned_lock),
+            ("src/lib.rs", lib_grp),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H6d use {{pinned::vec}} + new file: {r:?}");
+    assert!(r.reasons.contains(&"code_include"), "{r:?}");
+
+    // H7 (R31): `.cargo/config.toml` rustflags or `build.rs` `rustc-cfg` invalidates `#[cfg(test)]`.
+    let cfg_lib_p = "pub fn g() {}\n#[cfg(test)]\nmod tests {\n    pub fn t() {}\n}\n";
+    let cfg_patch = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,5 +1,6 @@\n pub fn g() {{}}\n #[cfg(test)]\n mod tests {{\n     pub fn t() {{}}\n+    pub fn h(x: Option<u8>) -> u8 {{ x.unwrap() }}\n }}\n",
+        index_line(cfg_lib_p)
+    );
+    let r = scan_tree(
+        &cfg_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", base_toml),
+            ("Cargo.lock", base_lock),
+            (".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"test\"]\n"),
+            ("src/lib.rs", cfg_lib_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H7a rustflags: {r:?}");
+    assert!(r.reasons.contains(&"test_path_hit"), "{r:?}");
+
+    let r = scan_tree(
+        &cfg_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", base_toml),
+            ("Cargo.lock", base_lock),
+            ("build.rs", "fn main() { println!(\"cargo:rustc-cfg=test\"); }\n"),
+            ("src/lib.rs", cfg_lib_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H7b build.rs rustc-cfg: {r:?}");
+    assert!(r.reasons.contains(&"test_path_hit"), "{r:?}");
+
+    // H8 (R32): plain `mod` reach from `src/main.rs` or `[lib] path = "lib.rs"` prevents R5 clear.
+    let tests_rs_p = "pub fn f(x: Option<u8>) -> u8 { x.unwrap_or(0) }\n";
+    let tests_rs_patch = format!(
+        "diff --git a/src/tests.rs b/src/tests.rs\n{}--- a/src/tests.rs\n+++ b/src/tests.rs\n@@ -1 +1 @@\n-pub fn f(x: Option<u8>) -> u8 {{ x.unwrap_or(0) }}\n+pub fn f(x: Option<u8>) -> u8 {{ x.unwrap() }}\n",
+        index_line(tests_rs_p)
+    );
+    let r = scan_tree(
+        &tests_rs_patch,
+        &tuned(),
+        &[
+            ("Cargo.toml", base_toml),
+            ("Cargo.lock", base_lock),
+            ("src/lib.rs", "pub fn g() {}\n#[cfg(test)]\nmod tests;\n"),
+            ("src/main.rs", "mod tests;\nfn main() { let _ = tests::f(Some(1)); }\n"),
+            ("src/tests.rs", tests_rs_p),
+        ],
+    );
+    assert_ne!(r.verdict, Verdict::Clear, "H8a main.rs mod tests: {r:?}");
+
+    let r = scan_tree(
+        &t_foo_patch,
+        &tuned(),
+        &[
+            ("Cargo.toml", &format!("{base_toml}\n[lib]\npath = \"lib.rs\"\n")),
+            ("Cargo.lock", base_lock),
+            ("lib.rs", "pub mod tests;\n"),
+            ("tests/mod.rs", "pub mod foo;\n"),
+            ("tests/foo.rs", t_foo_p),
+        ],
+    );
+    assert_ne!(r.verdict, Verdict::Clear, "H8b lib.rs -> tests/mod.rs -> foo.rs: {r:?}");
+
+    // H9 (R33): crate-root `#[macro_use] extern crate wsmac;` with workspace proc-macro `test`.
+    let pm_patch = format!(
+        "diff --git a/app/src/changed.rs b/app/src/changed.rs\n{}--- a/app/src/changed.rs\n+++ b/app/src/changed.rs\n@@ -1 +1,3 @@\n pub fn g() {{}}\n+#[test]\n+pub fn ran(x: Option<u8>) -> u8 {{ x.unwrap() }}\n",
+        index_line(changed_p)
+    );
+    let r = scan_tree(
+        &pm_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"wsmac\"]\nresolver = \"2\"\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nwsmac = { path = \"../wsmac\" }\n"),
+            ("wsmac/Cargo.toml", "[package]\nname = \"wsmac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+            ("wsmac/src/lib.rs", "#[proc_macro_attribute]\npub fn test(_a: TokenStream, item: TokenStream) -> TokenStream { item }\n"),
+            ("app/src/lib.rs", "#[macro_use]\nextern crate wsmac;\npub mod changed;\n"),
+            ("app/src/changed.rs", changed_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H9 proc-macro test: {r:?}");
+    assert!(r.reasons.contains(&"test_path_hit"), "{r:?}");
+
+    // H10 (R34): Python literal route `runpy.run_path("data/x.txt")` gives `code_include`.
+    let r = scan_tree(
+        &data_patch,
+        &plain(),
+        &[
+            ("app/main.py", "import runpy\nrunpy.run_path(\"data/x.txt\")\n"),
+            ("data/x.txt", data_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H10 python literal runpy route: {r:?}");
+    assert!(r.reasons.contains(&"code_include"), "{r:?}");
+
+    // H11 (R29): missing `pub mod gen;` and `build.rs` with `std::fs::copy` gives `code_reach_unproven`.
+    let r = scan_tree(
+        &data_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", base_toml),
+            ("Cargo.lock", base_lock),
+            ("build.rs", "fn main() { std::fs::copy(\"data/x.txt\", \"src/gen.rs\").unwrap(); }\n"),
+            ("src/lib.rs", "pub mod gen;\n"),
+            ("data/x.txt", data_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "H11 build.rs generated mod: {r:?}");
+    assert!(r.reasons.contains(&"code_reach_unproven"), "{r:?}");
+
+    // R2a: item-position `thread_local!` in glob source clears; shadowed `use pinned::thread_local;` poisons glob source.
+    let r2a_lib = "pub mod m;\npub mod u;\n";
+    let r2a_u_p = "use crate::m::*;\npub fn f() {}\n";
+    let r2a_patch = format!(
+        "diff --git a/src/u.rs b/src/u.rs\n{}--- a/src/u.rs\n+++ b/src/u.rs\n@@ -1,2 +1,3 @@\n use crate::m::*;\n pub fn f() {{}}\n+pub fn g() -> String {{ format!(\"ok\") }}\n",
+        index_line(r2a_u_p)
+    );
+    let r = scan_tree(
+        &r2a_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", base_toml),
+            ("Cargo.lock", base_lock),
+            ("src/lib.rs", r2a_lib),
+            ("src/m.rs", "thread_local! { static X: u32 = 0; }\n"),
+            ("src/u.rs", r2a_u_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "R2a std thread_local! in glob source: {r:?}");
+    let r = scan_tree(
+        &r2a_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", &pinned_toml),
+            ("Cargo.lock", pinned_lock),
+            ("src/lib.rs", r2a_lib),
+            ("src/m.rs", "use pinned::thread_local;\nthread_local! { static X: u32 = 0; }\n"),
+            ("src/u.rs", r2a_u_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "R2a shadowed thread_local! poisons glob: {r:?}");
+    assert!(r.reasons.contains(&"macro_unverified"), "{r:?}");
+}

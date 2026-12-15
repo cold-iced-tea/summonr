@@ -27,6 +27,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-python = "0.25"
+toml = "0.8"
 
 [workspace.lints.clippy]
 redundant_closure_for_method_calls = "warn"

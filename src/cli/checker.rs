@@ -116,11 +116,17 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
     if op.root_manifest.is_some() && op.demo_repo.is_none() {
         return Err("--root-manifest requires --repo".into());
     }
-    let (root, invalid_root, unverified_plain_root) = match &op.demo_repo {
+    if op.parent_tree.is_some() && op.demo_repo.is_none() {
+        return Err("--parent-tree requires --repo".into());
+    }
+    // S12 + R15 + R27 + R28 + R35: verify root path, completeness, tracked symlinks, and optional parent tree OID.
+    let (root, allowed_files, parent_tree_oid, invalid_root, unverified_plain_root) = match &op
+        .demo_repo
+    {
         Some(dir) => {
             let p = Path::new(dir);
             if root_has_symlink_component(p) {
-                (None, true, false)
+                (None, None, None, true, false)
             } else if !std::fs::metadata(p).is_ok_and(|m| m.is_dir()) {
                 return Err(format!("--repo {dir}: not a readable directory"));
             } else {
@@ -128,40 +134,57 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
                     .ok()
                     .filter(|c| c.is_dir())
                     .ok_or_else(|| format!("--repo {dir}: not a readable directory"))?;
-                // R15: a rooted clear requires proof that the root is the whole parent tree:
-                // either `--root-manifest <path>` verified file by file, or a clean git work tree.
+                let expected_tree = op.parent_tree.as_deref().map(str::to_ascii_lowercase);
                 if let Some(mp) = &op.root_manifest {
-                    if verify_root_manifest(&canon, Path::new(mp), started) {
-                        (Some(canon), false, false)
+                    if let Some((files, tree_oid)) =
+                        verify_root_manifest(&canon, Path::new(mp), expected_tree.as_deref(), started)
+                    {
+                        (Some(canon), Some(files), Some(tree_oid), false, false)
                     } else {
-                        (None, true, false)
+                        (None, None, None, true, false)
                     }
                 } else if canon.join(".git").exists() {
-                    if verify_git_worktree_clean(&canon) {
-                        (Some(canon), false, false)
+                    if let Some((files, tree_oid)) =
+                        verify_git_worktree_clean(&canon, expected_tree.as_deref(), started)
+                    {
+                        (Some(canon), Some(files), Some(tree_oid), false, false)
                     } else {
-                        (None, true, false)
+                        (None, None, None, true, false)
                     }
                 } else {
-                    (None, false, true)
+                    (None, None, None, false, true)
                 }
             }
         }
-        None => (None, false, false),
+        None => (None, None, None, false, false),
     };
+    let allowed_set: Option<std::collections::BTreeSet<String>> =
+        allowed_files.as_ref().map(|v| v.iter().cloned().collect());
     let report = match read_diff(&path)? {
         Ok(bytes) => {
             let opts = Options::new(ruleset);
             let expired = || started.elapsed() > SCAN_DEADLINE;
-            let read = |rel: &str| root.as_deref().and_then(|root| read_context(root, rel));
+            let read = |rel: &str| {
+                if allowed_set.as_ref().is_some_and(|s| !s.contains(rel)) {
+                    return None;
+                }
+                root.as_deref().and_then(|root| read_context(root, rel))
+            };
             let read_bytes = |rel: &str| {
+                if allowed_set.as_ref().is_some_and(|s| !s.contains(rel)) {
+                    return None;
+                }
                 root.as_deref()
                     .and_then(|root| read_context_bytes(root, rel))
             };
             let list_files = || {
-                root.as_deref()
-                    .map(|r| list_tree_files(r, started))
-                    .unwrap_or_default()
+                if let Some(v) = &allowed_files {
+                    v.clone()
+                } else {
+                    root.as_deref()
+                        .map(|r| list_tree_files(r, started))
+                        .unwrap_or_default()
+                }
             };
             let env = Env {
                 context: root.as_ref().map(|_| &read as ContextFn<'_>),
@@ -175,11 +198,11 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
         }
         Err(reason) => diff_scan::unknown_report(reason),
     };
-    Ok(contract(
-        ruleset.name(),
-        &report,
-        started.elapsed().as_millis(),
-    ))
+    let (mut out, verdict) = contract(ruleset.name(), &report, started.elapsed().as_millis());
+    if let Some(tree_oid) = parent_tree_oid {
+        out["parent_tree"] = json!(tree_oid);
+    }
+    Ok((out, verdict))
 }
 
 /// The contract object, and the verdict its exit code must agree with.
@@ -315,8 +338,11 @@ pub(crate) fn read_context(root: &Path, rel: &str) -> Option<String> {
 
 /// List safe relative paths of regular files beneath `root`, never following
 /// symlinks, bounded by `MAX_TREE_FILES` and `SCAN_DEADLINE`.
-pub(crate) fn list_tree_files(root: &Path, started: std::time::Instant) -> Vec<String> {
+/// R27: never skips `target/` based on `CACHEDIR.TAG` alone.
+/// Returns `(files, saw_symlink)`.
+fn list_tree_files_checked(root: &Path, started: std::time::Instant) -> (Vec<String>, bool) {
     let mut out = Vec::new();
+    let mut saw_symlink = false;
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         if out.len() >= MAX_TREE_FILES || started.elapsed() > SCAN_DEADLINE {
@@ -333,6 +359,7 @@ pub(crate) fn list_tree_files(root: &Path, started: std::time::Instant) -> Vec<S
             }
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_symlink() {
+                saw_symlink = true;
                 continue;
             }
             let name = entry.file_name();
@@ -348,31 +375,22 @@ pub(crate) fn list_tree_files(root: &Path, started: std::time::Instant) -> Vec<S
                 if name_str == ".git" {
                     continue;
                 }
-                // R8: never skip `target` by name alone; skip only when proven to be a
-                // Cargo build output directory (sibling Cargo.toml + Cargo's CACHEDIR.TAG).
-                if name_str == "target"
-                    && dir.join("Cargo.toml").is_file()
-                    && entry.path().join("CACHEDIR.TAG").is_file()
-                {
-                    continue;
-                }
                 stack.push((entry.path(), rel));
             } else if ft.is_file() && diff_scan::is_safe_rel(&rel) {
                 out.push(rel);
             }
         }
     }
-    out
+    (out, saw_symlink)
 }
 
-/// R15: verify a plain directory root against a `git ls-tree -r --full-tree` manifest.
-fn verify_root_manifest(root: &Path, manifest_path: &Path, started: std::time::Instant) -> bool {
-    if root_has_symlink_component(manifest_path) {
-        return false;
-    }
-    let Ok(text) = std::fs::read_to_string(manifest_path) else {
-        return false;
-    };
+pub(crate) fn list_tree_files(root: &Path, started: std::time::Instant) -> Vec<String> {
+    list_tree_files_checked(root, started).0
+}
+
+/// Parse a `git ls-tree -r --full-tree` manifest into `(path, mode, oid)` entries.
+/// R28: refuses any symlink entry (`mode == "120000"`).
+fn parse_ls_tree_manifest(text: &str) -> Option<std::collections::BTreeMap<String, (String, String)>> {
     let mut expected: std::collections::BTreeMap<String, (String, String)> =
         std::collections::BTreeMap::new();
     for raw in text.lines() {
@@ -380,28 +398,28 @@ fn verify_root_manifest(root: &Path, manifest_path: &Path, started: std::time::I
         if line.is_empty() {
             continue;
         }
-        // Format: `<mode> <type> <oid>\t<path>` (git ls-tree -r --full-tree)
-        // or `<mode> <oid> <path>`
         let (mode, oid, path) = if let Some((meta, path)) = line.split_once('\t') {
             let mut parts = meta.split_whitespace();
-            let Some(m) = parts.next() else { return false };
-            let Some(_ty) = parts.next() else {
-                return false;
-            };
-            let Some(o) = parts.next() else { return false };
+            let m = parts.next()?;
+            let _ty = parts.next()?;
+            let o = parts.next()?;
             (m, o, path)
         } else {
             let mut parts = line.splitn(3, ' ');
             let (Some(m), Some(o), Some(p)) = (parts.next(), parts.next(), parts.next()) else {
-                return false;
+                return None;
             };
             (m, o, p)
         };
+        // R28: tracked symlink anywhere in the root gives `root_not_parent`.
+        if mode == "120000" {
+            return None;
+        }
         if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return false;
+            return None;
         }
         if !diff_scan::is_safe_rel(path) {
-            return false;
+            return None;
         }
         if expected
             .insert(
@@ -410,43 +428,127 @@ fn verify_root_manifest(root: &Path, manifest_path: &Path, started: std::time::I
             )
             .is_some()
         {
-            return false;
+            return None;
         }
     }
-    // Check every expected entry exists in `root` with matching git blob SHA-1.
-    for (rel, (mode, oid)) in &expected {
+    Some(expected)
+}
+
+/// Verify every entry in `expected` against `root` on disk, compute the git tree OID,
+/// and verify optional `expected_tree_oid` (R15 + R28 + R35).
+fn verify_entries_against_root(
+    root: &Path,
+    expected: &std::collections::BTreeMap<String, (String, String)>,
+    expected_tree_oid: Option<&str>,
+    check_no_extra_files: bool,
+    started: std::time::Instant,
+) -> Option<(Vec<String>, String)> {
+    let mut tree_entries: Vec<(String, String, String)> = Vec::with_capacity(expected.len());
+    let mut regular_files: Vec<String> = Vec::new();
+    for (rel, (mode, oid)) in expected {
         if started.elapsed() > SCAN_DEADLINE {
-            return false;
+            return None;
         }
+        tree_entries.push((rel.clone(), mode.clone(), oid.clone()));
         if mode == "160000" {
             // Gitlink: commit object, not a blob on disk.
             continue;
         }
-        let Some(bytes) = read_context_bytes(root, rel) else {
-            return false;
-        };
+        let bytes = read_context_bytes(root, rel)?;
         if diff_scan::git_blob_sha1_hex(&bytes) != *oid {
-            return false;
+            return None;
+        }
+        regular_files.push(rel.clone());
+    }
+    let tree_oid = diff_scan::git_tree_sha1_hex(&tree_entries)?;
+    if let Some(want) = expected_tree_oid {
+        if tree_oid != want {
+            return None;
         }
     }
-    // Ensure no extra regular files exist in `root` that are absent from the manifest.
-    let actual_files = list_tree_files(root, started);
-    for f in actual_files {
-        if !expected.contains_key(&f) {
-            return false;
+    if check_no_extra_files {
+        let (actual_files, saw_symlink) = list_tree_files_checked(root, started);
+        if saw_symlink {
+            return None;
+        }
+        for f in actual_files {
+            if !expected.contains_key(&f) {
+                return None;
+            }
         }
     }
-    true
+    Some((regular_files, tree_oid))
 }
 
-/// R15: verify a git work tree has no tracked deletions or modifications.
-fn verify_git_worktree_clean(root: &Path) -> bool {
+/// R15 + R27 + R28 + R35: verify a plain directory root against a `git ls-tree -r --full-tree` manifest.
+fn verify_root_manifest(
+    root: &Path,
+    manifest_path: &Path,
+    expected_tree_oid: Option<&str>,
+    started: std::time::Instant,
+) -> Option<(Vec<String>, String)> {
+    if root_has_symlink_component(manifest_path) {
+        return None;
+    }
+    let text = std::fs::read_to_string(manifest_path).ok()?;
+    let expected = parse_ls_tree_manifest(&text)?;
+    verify_entries_against_root(root, &expected, expected_tree_oid, true, started)
+}
+
+/// Run a safe git subprocess with fsmonitor and hooks disabled (R35 L2).
+fn safe_git(root: &Path, args: &[&str]) -> Option<std::process::Output> {
     std::process::Command::new("git")
+        .args(["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null"])
         .arg("-C")
         .arg(root)
-        .args(["status", "--porcelain=v1", "--untracked-files=no"])
+        .args(args)
         .output()
-        .is_ok_and(|o| o.status.success() && o.stdout.is_empty())
+        .ok()
+}
+
+/// R15 + R28 + R35: verify a git work tree to the same file-by-file standard as `--root-manifest`.
+/// Refuses sparse checkouts, skip-worktree / assume-unchanged entries, tracked symlinks,
+/// and any file mismatch against `HEAD`, and returns ONLY the tracked `HEAD` file list
+/// (untracked files are never trusted as parent context).
+fn verify_git_worktree_clean(
+    root: &Path,
+    expected_tree_oid: Option<&str>,
+    started: std::time::Instant,
+) -> Option<(Vec<String>, String)> {
+    // 1. Refuse sparse-checkout repos (M1).
+    if let Some(out) = safe_git(root, &["config", "--bool", "core.sparseCheckout"]) {
+        if out.status.success()
+            && String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .eq_ignore_ascii_case("true")
+        {
+            return None;
+        }
+    }
+    // 2. Refuse any skip-worktree / assume-unchanged / non-H index flag (M1).
+    let ls_files = safe_git(root, &["ls-files", "-v"])?;
+    if !ls_files.status.success() {
+        return None;
+    }
+    let ls_files_txt = String::from_utf8(ls_files.stdout).ok()?;
+    for line in ls_files_txt.lines() {
+        if !line.is_empty() && !line.starts_with("H ") {
+            return None;
+        }
+    }
+    // 3. No tracked modifications or deletions.
+    let status = safe_git(root, &["status", "--porcelain=v1", "--untracked-files=no"])?;
+    if !status.status.success() || !status.stdout.is_empty() {
+        return None;
+    }
+    // 4. Compare `git ls-tree -r --full-tree HEAD` file by file (refuses symlinks, verifies blobs).
+    let ls_tree = safe_git(root, &["ls-tree", "-r", "--full-tree", "HEAD"])?;
+    if !ls_tree.status.success() {
+        return None;
+    }
+    let ls_tree_txt = String::from_utf8(ls_tree.stdout).ok()?;
+    let expected = parse_ls_tree_manifest(&ls_tree_txt)?;
+    verify_entries_against_root(root, &expected, expected_tree_oid, false, started)
 }
 
 #[cfg(test)]
@@ -588,10 +690,81 @@ mod tests {
         let manifest = base.join("manifest.txt");
         std::fs::write(&manifest, format!("100644 blob {oid}\tsrc/lib.rs\n")).unwrap();
         let started = std::time::Instant::now();
-        assert!(verify_root_manifest(&root, &manifest, started));
+        assert!(verify_root_manifest(&root, &manifest, None, started).is_some());
         // Deleting a file listed in the manifest fails completeness verification.
         std::fs::remove_file(root.join("src/lib.rs")).unwrap();
-        assert!(!verify_root_manifest(&root, &manifest, started));
+        assert!(verify_root_manifest(&root, &manifest, None, started).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r11_bob_h4_h5_m1_l1_l2_root_mode_regressions() {
+        let base = tmp("r11-root-modes");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("target")).unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("target/defs.rs"), "pub fn x() {}\n").unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8(o.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "parent"]);
+        let head_tree = git(&["rev-parse", "HEAD^{tree}"]).trim().to_string();
+        let started = std::time::Instant::now();
+
+        // H4 (R27) + L1 (R35): committed target/defs.rs is listed; parent tree OID matches HEAD^{tree}; wrong OID rejected.
+        let (files, tree_oid) =
+            verify_git_worktree_clean(&repo, Some(&head_tree), started).expect("clean git root");
+        assert_eq!(tree_oid, head_tree);
+        assert!(files.iter().any(|f| f == "target/defs.rs"), "H4 must not skip committed target/: {files:?}");
+        assert!(
+            verify_git_worktree_clean(&repo, Some("0000000000000000000000000000000000000000"), started)
+                .is_none(),
+            "L1 wrong --parent-tree must fail"
+        );
+
+        // L2 (R35): untracked file is NOT included in tracked allowed_files.
+        std::fs::write(repo.join("Cargo.lock"), "version = 4\n").unwrap();
+        let (files_after_untracked, _) =
+            verify_git_worktree_clean(&repo, None, started).expect("untracked ok but excluded");
+        assert!(!files_after_untracked.iter().any(|f| f == "Cargo.lock"), "L2 untracked file must not be trusted");
+        std::fs::remove_file(repo.join("Cargo.lock")).unwrap();
+
+        // M1 (R35): skip-worktree + delete must fail git-root verification.
+        git(&["update-index", "--skip-worktree", "target/defs.rs"]);
+        std::fs::remove_file(repo.join("target/defs.rs")).unwrap();
+        assert!(verify_git_worktree_clean(&repo, None, started).is_none(), "M1 skip-worktree must fail");
+        git(&["update-index", "--no-skip-worktree", "target/defs.rs"]);
+        git(&["checkout", "-q", "--", "target/defs.rs"]);
+
+        // H5 (R28): tracked symlink (mode 120000) in git root must fail.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("lib.rs", repo.join("src/link.rs")).unwrap();
+            git(&["add", "src/link.rs"]);
+            git(&["commit", "-q", "-m", "add symlink"]);
+            assert!(verify_git_worktree_clean(&repo, None, started).is_none(), "H5 tracked symlink must fail");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

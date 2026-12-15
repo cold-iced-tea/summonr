@@ -229,8 +229,8 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "checker",
-        usage: "checker bug-scan|bug-scan-tuned FILE [--repo DIR] [--root-manifest FILE] | checker NAME --arg-file diff_patch=FILE | checker list [--json]",
-        flags: &["--arg-file", "--repo", "--root-manifest", "--json"],
+        usage: "checker bug-scan|bug-scan-tuned FILE [--repo DIR] [--root-manifest FILE] [--parent-tree OID] | checker NAME --arg-file diff_patch=FILE | checker list [--json]",
+        flags: &["--arg-file", "--repo", "--root-manifest", "--parent-tree", "--json"],
         examples: &[
             "summonr checker bug-scan-tuned change.diff",
             "summonr checker bug-scan --arg-file diff_patch=change.diff --repo ./parent",

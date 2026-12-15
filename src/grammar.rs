@@ -80,6 +80,7 @@ pub struct Op {
     pub yes: bool,
     pub demo_repo: Option<String>,
     pub root_manifest: Option<String>,
+    pub parent_tree: Option<String>,
     /// Start date for `demo` Git history or `exhume` / `dataset export` window (`since DATE` / `--since DATE`).
     pub since: Option<String>,
     pub boundaries: bool,
@@ -688,6 +689,7 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::bool_flag("yes", Some("yes"), "yes", ClauseScope::Verb("demo"), |op| op.yes, |op| &mut op.yes, "yes", "yes", "--yes", "Approve the held demo write without prompting"),
     ClauseDef::value("repo", "repo", "repo", ClauseScope::Verbs(&["demo", "temper", "inquest", "brace", "apert", "whet", "checker"]), |op| &op.demo_repo, |op| &mut op.demo_repo, "repo PATH", "the repository path", "repo PATH", "--repo PATH", "Repository path for demo, temper, inquest, brace, apert, or whet; for checker, the tree before the change"),
     ClauseDef::value("root_manifest", "root-manifest", "root-manifest", ClauseScope::Verbs(&["checker"]), |op| &op.root_manifest, |op| &mut op.root_manifest, "root-manifest PATH", "the parent root manifest path", "root-manifest PATH", "--root-manifest PATH", "Manifest (git ls-tree -r --full-tree) proving completeness of --repo for checker"),
+    ClauseDef::value("parent_tree", "parent-tree", "parent-tree", ClauseScope::Verbs(&["checker"]), |op| &op.parent_tree, |op| &mut op.parent_tree, "parent-tree OID", "expected parent git tree SHA-1", "parent-tree OID", "--parent-tree OID", "Expected parent git tree SHA-1 bound to --root-manifest or git --repo (R35)"),
     ClauseDef::bool_flag("boundaries", Some("boundaries"), "boundaries", ClauseScope::Verb("demo"), |op| op.boundaries, |op| &mut op.boundaries, "boundaries", "boundaries", "--boundaries", "Run the prompt injection and budget demo"),
     ClauseDef::bool_flag("benchmark", Some("benchmark"), "benchmark", ClauseScope::Verb("demo"), |op| op.benchmark, |op| &mut op.benchmark, "benchmark", "benchmark", "--benchmark", "Run the 5-question TAT-QA arithmetic benchmark live with your model"),
     ClauseDef::bool_flag("unbound", Some("unbound"), "unbound", ClauseScope::VerbSub("petition", &["permit"]), |op| op.unbound, |op| &mut op.unbound, "unbound", "unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
@@ -2098,6 +2100,7 @@ mod tests {
         ("validate ./r.yaml returning json", "compile ./r.yaml --json"),
         ("checker bug-scan ./c.diff repo ./checkout", "checker bug-scan ./c.diff --repo ./checkout"),
         ("checker bug-scan ./c.diff repo ./p root-manifest ./m.txt", "checker bug-scan ./c.diff --repo ./p --root-manifest ./m.txt"),
+        ("checker bug-scan ./c.diff repo ./p root-manifest ./m.txt parent-tree 0123456789abcdef0123456789abcdef01234567", "checker bug-scan ./c.diff --repo ./p --root-manifest ./m.txt --parent-tree 0123456789abcdef0123456789abcdef01234567"),
         ("checker bug-scan-tuned reading diff_patch=./c.diff", "checker bug-scan-tuned --arg-file diff_patch=./c.diff"),
         ("petition permit all", "approval permit --all"),
         ("petition permit all through p-123", "approval permit --all --through p-123"),

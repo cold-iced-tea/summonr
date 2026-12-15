@@ -44,6 +44,7 @@ struct CaseMeta {
     root_has_ancestor_symlink: bool,
     old_file_unreadable: bool,
     root_manifest_partial: bool,
+    root_manifest_wrong_tree: bool,
     expect: BTreeMap<String, ModeExpect>,
     positive_clears: Vec<PositiveClear>,
 }
@@ -125,6 +126,7 @@ fn parse_case_toml(text: &str) -> CaseMeta {
                 "root_has_ancestor_symlink" => meta.root_has_ancestor_symlink = val == "true",
                 "old_file_unreadable" => meta.old_file_unreadable = val == "true",
                 "root_manifest_partial" => meta.root_manifest_partial = val == "true",
+                "root_manifest_wrong_tree" => meta.root_manifest_wrong_tree = val == "true",
                 _ => {}
             }
         } else if section == "positive_clear" {
@@ -243,6 +245,7 @@ fn run_checker(
     diff: &Path,
     repo: Option<&Path>,
     manifest: Option<&Path>,
+    parent_tree: Option<&str>,
 ) -> Value {
     let mut cmd = Command::new(bin);
     cmd.args(["checker", checker]).arg(diff);
@@ -251,6 +254,9 @@ fn run_checker(
     }
     if let Some(m) = manifest {
         cmd.arg("--root-manifest").arg(m);
+    }
+    if let Some(pt) = parent_tree {
+        cmd.arg("--parent-tree").arg(pt);
     }
     let out = cmd.output().expect("spawn summonr checker");
     assert_ne!(
@@ -269,9 +275,15 @@ fn run_checker(
     })
 }
 
-fn write_root_manifest(root: &Path, out_path: &Path) {
+fn write_root_manifest(root: &Path, out_path: &Path) -> Option<String> {
     let mut lines = Vec::new();
-    fn walk(base: &Path, cur: &Path, lines: &mut Vec<String>) {
+    let mut entries_for_tree = Vec::new();
+    fn walk(
+        base: &Path,
+        cur: &Path,
+        lines: &mut Vec<String>,
+        entries_for_tree: &mut Vec<(String, String, String)>,
+    ) {
         let Ok(rd) = std::fs::read_dir(cur) else {
             return;
         };
@@ -287,7 +299,7 @@ fn write_root_manifest(root: &Path, out_path: &Path) {
                 if e.file_name() == ".git" {
                     continue;
                 }
-                walk(base, &p, lines);
+                walk(base, &p, lines, entries_for_tree);
             } else if ft.is_file() {
                 let rel = p
                     .strip_prefix(base)
@@ -297,14 +309,16 @@ fn write_root_manifest(root: &Path, out_path: &Path) {
                 if let Ok(bytes) = std::fs::read(&p) {
                     let oid = summonr_ritual::diff_scan::git_blob_sha1_hex(&bytes);
                     lines.push(format!("100644 blob {oid}\t{rel}"));
+                    entries_for_tree.push((rel, "100644".to_string(), oid));
                 }
             }
         }
     }
     if root.is_dir() {
-        walk(root, root, &mut lines);
+        walk(root, root, &mut lines, &mut entries_for_tree);
     }
     std::fs::write(out_path, lines.join("\n")).unwrap();
+    summonr_ritual::diff_scan::git_tree_sha1_hex(&entries_for_tree)
 }
 
 fn sorted_subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -516,24 +530,31 @@ fn checker_corpus_c1_c2_c3a_and_c4_report() {
                 }
             }
 
-            let manifest_arg: Option<PathBuf> = if mode == "rooted" && repo_arg.is_some() {
-                if !meta.root_is_symlink
-                    && !meta.root_has_ancestor_symlink
-                    && !meta.old_file_unreadable
-                {
-                    let src = if meta.root_manifest_partial {
-                        cdir.join("root_true")
+            let (manifest_arg, parent_tree_arg): (Option<PathBuf>, Option<String>) =
+                if mode == "rooted" && repo_arg.is_some() {
+                    if !meta.root_is_symlink
+                        && !meta.root_has_ancestor_symlink
+                        && !meta.old_file_unreadable
+                    {
+                        let src = if meta.root_manifest_partial {
+                            cdir.join("root_true")
+                        } else {
+                            cdir.join("root")
+                        };
+                        let tree_oid = write_root_manifest(&src, &manifest_file);
+                        let expected_tree = if meta.root_manifest_wrong_tree {
+                            let tmp_m = scratch_base.join("root-true-manifest.txt");
+                            write_root_manifest(&cdir.join("root_true"), &tmp_m)
+                        } else {
+                            tree_oid
+                        };
+                        (Some(manifest_file.clone()), expected_tree)
                     } else {
-                        cdir.join("root")
-                    };
-                    write_root_manifest(&src, &manifest_file);
-                    Some(manifest_file.clone())
+                        (None, None)
+                    }
                 } else {
-                    None
-                }
-            } else {
-                None
-            };
+                    (None, None)
+                };
 
             for checker in ["bug-scan", "bug-scan-tuned"] {
                 let out = run_checker(
@@ -542,6 +563,7 @@ fn checker_corpus_c1_c2_c3a_and_c4_report() {
                     &patch,
                     repo_arg.as_deref(),
                     manifest_arg.as_deref(),
+                    parent_tree_arg.as_deref(),
                 );
                 let verdict = out["verdict"].as_str().unwrap_or("");
                 let reasons: BTreeSet<&str> = out["reasons"]
