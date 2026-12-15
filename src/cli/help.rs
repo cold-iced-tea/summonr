@@ -233,7 +233,7 @@ const SPECS: &[Spec] = &[
         flags: &["--arg-file", "--repo", "--json"],
         examples: &[
             "summonr checker bug-scan-tuned change.diff",
-            "summonr checker bug-scan --arg-file diff_patch=change.diff --repo ./checkout",
+            "summonr checker bug-scan --arg-file diff_patch=change.diff --repo ./parent",
             "summonr checker list --json",
         ],
         data: &[

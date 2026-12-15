@@ -25,12 +25,16 @@ use std::io::Read;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
-use summonr_ritual::diff_scan::{self, ContextFn, Env, Options, Report, Ruleset, Verdict};
+use summonr_ritual::diff_scan::{
+    self, ContextBytesFn, ContextFn, Env, ListFilesFn, Options, Report, Ruleset, Verdict,
+};
 
 /// Exit code for a usage error, per the checker contract.
 pub(crate) const USAGE: i32 = 2;
 /// Largest context file read from `--repo`.
 const MAX_CONTEXT_BYTES: u64 = 2 * 1024 * 1024;
+/// Most files enumerated from `--repo` for S4/S7/S9 parent-tree checks.
+const MAX_TREE_FILES: usize = 10_000;
 /// Wall-clock budget for one scan, context reads included.
 const SCAN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -109,22 +113,43 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
         }
         _ => return Err("give the diff as FILE or `--arg-file diff_patch=FILE`".into()),
     };
-    let root = match &op.demo_repo {
-        Some(dir) => Some(
-            std::fs::canonicalize(dir)
-                .ok()
-                .filter(|p| p.is_dir())
-                .ok_or_else(|| format!("--repo {dir}: not a readable directory"))?,
-        ),
-        None => None,
+    let (root, invalid_root) = match &op.demo_repo {
+        Some(dir) => {
+            let p = Path::new(dir);
+            if !std::fs::metadata(p).is_ok_and(|m| m.is_dir()) {
+                return Err(format!("--repo {dir}: not a readable directory"));
+            }
+            if root_has_symlink_component(p) {
+                (None, true)
+            } else {
+                let canon = std::fs::canonicalize(p)
+                    .ok()
+                    .filter(|c| c.is_dir())
+                    .ok_or_else(|| format!("--repo {dir}: not a readable directory"))?;
+                (Some(canon), false)
+            }
+        }
+        None => (None, false),
     };
     let report = match read_diff(&path)? {
         Ok(text) => {
             let opts = Options::new(ruleset);
             let expired = || started.elapsed() > SCAN_DEADLINE;
             let read = |rel: &str| root.as_deref().and_then(|root| read_context(root, rel));
+            let read_bytes = |rel: &str| {
+                root.as_deref()
+                    .and_then(|root| read_context_bytes(root, rel))
+            };
+            let list_files = || {
+                root.as_deref()
+                    .map(|r| list_tree_files(r, started))
+                    .unwrap_or_default()
+            };
             let env = Env {
                 context: root.as_ref().map(|_| &read as ContextFn<'_>),
+                context_bytes: root.as_ref().map(|_| &read_bytes as ContextBytesFn<'_>),
+                list_files: root.as_ref().map(|_| &list_files as ListFilesFn<'_>),
+                invalid_root,
                 expired: Some(&expired),
             };
             diff_scan::scan_guarded(&text, &opts, env)
@@ -145,6 +170,7 @@ pub(crate) fn contract(checker: &str, report: &Report, timing_ms: u128) -> (Valu
         "verdict": report.verdict.as_str(),
         "findings": report.findings_json(),
         "reasons": report.reasons,
+        "files": report.reader_files_json(),
         "timing_ms": u64::try_from(timing_ms).unwrap_or(u64::MAX),
     });
     (out, report.verdict)
@@ -180,14 +206,37 @@ fn read_diff(path: &str) -> Result<Result<String, &'static str>, String> {
     Ok(String::from_utf8(bytes).map_err(|_| "not_utf8"))
 }
 
-/// Read one file the diff names, beneath `root`, for context. Refuses
-/// anything but a safe relative path to a regular file, and anything over
-/// the size cap. Each segment is opened relative to the one before with
-/// `O_NOFOLLOW`, so no symlink is followed at any step, even one swapped in
-/// while the read runs. A refusal is `None`: context is optional and never
-/// widens what the scan reaches.
+/// S12: check every component of the `--repo` path with `symlink_metadata`
+/// before canonicalizing. Any symlinked component returns `true`.
+pub(crate) fn root_has_symlink_component(path: &Path) -> bool {
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        return true;
+    };
+    let mut acc = std::path::PathBuf::new();
+    for comp in full.components() {
+        acc.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        ) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&acc) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Read raw bytes of one file beneath `root` without following any symlink.
 #[cfg(unix)]
-pub(crate) fn read_context(root: &Path, rel: &str) -> Option<String> {
+pub(crate) fn read_context_bytes(root: &Path, rel: &str) -> Option<Vec<u8>> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -230,13 +279,61 @@ pub(crate) fn read_context(root: &Path, rel: &str) -> Option<String> {
     if bytes.len() as u64 > MAX_CONTEXT_BYTES {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    Some(bytes)
 }
 
-/// Without `openat`, no context is read: the scan works from the diff alone.
 #[cfg(not(unix))]
-pub(crate) fn read_context(_root: &Path, _rel: &str) -> Option<String> {
+pub(crate) fn read_context_bytes(_root: &Path, _rel: &str) -> Option<Vec<u8>> {
     None
+}
+
+/// Read one UTF-8 file beneath `root` for context, refusing symlinks and files over the cap.
+pub(crate) fn read_context(root: &Path, rel: &str) -> Option<String> {
+    read_context_bytes(root, rel).and_then(|b| String::from_utf8(b).ok())
+}
+
+/// List safe relative paths of regular files beneath `root`, never following
+/// symlinks, bounded by `MAX_TREE_FILES` and `SCAN_DEADLINE`.
+pub(crate) fn list_tree_files(root: &Path, started: std::time::Instant) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        if out.len() >= MAX_TREE_FILES || started.elapsed() > SCAN_DEADLINE {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = entries.flatten().collect();
+        children.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in children {
+            if out.len() >= MAX_TREE_FILES || started.elapsed() > SCAN_DEADLINE {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let rel = if prefix.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            if ft.is_dir() {
+                if matches!(name_str, ".git" | "target") {
+                    continue;
+                }
+                stack.push((entry.path(), rel));
+            } else if ft.is_file() && diff_scan::is_safe_rel(&rel) {
+                out.push(rel);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -342,12 +439,29 @@ mod tests {
             assert_eq!(read_context(&root, bad), None, "{bad}");
         }
         // Through the scanner: a symlinked file is refused as context, so the
-        // edit gets `unknown` (`context_missing`) and never `clear`.
+        // rooted edit gets `unknown` (`root_not_parent`, S11) and never `clear`.
         let patch = "diff --git a/src/link.rs b/src/link.rs\n--- a/src/link.rs\n+++ b/src/link.rs\n@@ -1 +1,2 @@\n x\n+y.parse().ok();\n";
         let read = |rel: &str| read_context(&root, rel);
         let r = diff_scan::scan(patch, &Options::new(Ruleset::BugScanTuned), Some(&read));
         assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
-        assert!(r.reasons.contains(&"context_missing"), "{r:?}");
+        assert!(r.reasons.contains(&"root_not_parent"), "{r:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s12_symlinked_root_or_ancestor_component_is_refused() {
+        let base = tmp("s12-root");
+        let real_parent = base.join("real");
+        let real_root = real_parent.join("repo");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let link_root = base.join("repo-link");
+        let link_parent = base.join("parent-link");
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        assert!(!root_has_symlink_component(&real_root));
+        assert!(root_has_symlink_component(&link_root));
+        assert!(root_has_symlink_component(&link_parent.join("repo")));
         let _ = std::fs::remove_dir_all(&base);
     }
 }
