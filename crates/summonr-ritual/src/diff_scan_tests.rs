@@ -1172,19 +1172,20 @@ fn r2_h6_includes_of_unscanned_files_are_unknown() {
     for patch in [&path_attr, &include, &bytes, &toml, &build, &dep] {
         assert_unknown(patch, "code_include");
     }
-    // A Rust file scanned in the same diff is fine.
-    let mut ok = diff("src/lib.rs", &["#[path = \"b.rs\"] mod b;"]);
+    // A Rust file scanned in the same diff is fine: `#[path]` at the top of
+    // a file read from line 1, and `include!` anywhere (it resolves beside
+    // the including file).
+    let mut ok = new_rs("src/lib.rs", &["#[path = \"b.rs\"] mod b;"]);
     ok.push_str(&new_rs("src/b.rs", &["pub fn b() {}"]));
     assert_eq!(scan(&ok, &tuned(), None).verdict, Verdict::Clear);
-    assert_eq!(
-        scan(
-            &diff("Cargo.toml", &["version = \"1.2.0\""]),
-            &tuned(),
-            None
-        )
-        .verdict,
-        Verdict::Clear
-    );
+    let mut ok = diff("src/lib.rs", &["include!(\"b.rs\");"]);
+    ok.push_str(&new_rs("src/b.rs", &["pub fn b() {}"]));
+    assert_eq!(scan(&ok, &tuned(), None).verdict, Verdict::Clear);
+    // In an existing file the hunk may sit inside an inline module, where
+    // rustc resolves `#[path]` elsewhere: unknown.
+    let mut amb = diff("src/lib.rs", &["#[path = \"b.rs\"] mod b;"]);
+    amb.push_str(&new_rs("src/b.rs", &["pub fn b() {}"]));
+    assert_unknown(&amb, "code_include");
     for line in [
         "runpy.run_path(p)",
         "SourceFileLoader(n, p).load_module()",
@@ -1311,10 +1312,7 @@ fn d1_test_exemptions_never_produce_clear() {
     );
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
     // A test file in the diff is scanned, so including it resolves.
-    let mut inc = diff(
-        "tests/common.rs",
-        &["#[path = \"helpers.rs\"] mod helpers;"],
-    );
+    let mut inc = diff("tests/common.rs", &["include!(\"helpers.rs\");"]);
     inc.push_str(&new_rs("tests/helpers.rs", &["pub fn h() {}"]));
     assert_eq!(scan(&inc, &tuned(), None).verdict, Verdict::Clear);
 }
@@ -1367,18 +1365,14 @@ fn d3_other_routes_for_code_are_unknown() {
     for patch in &patches {
         assert_unknown(patch, "code_include");
     }
-    // Ordinary manifest edits are judged.
+    // D6: any manifest change is build configuration, whatever its keys.
     let features = "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,3 +1,4 @@\n [features]\n default = [\n+    \"serde\",\n     \"std\",\n";
     for patch in [
         toml(&["version = \"1.2.0\""]),
         toml(&["serde = { version = \"1\" }"]),
         features.to_string(),
     ] {
-        assert_eq!(
-            scan(&patch, &tuned(), None).verdict,
-            Verdict::Clear,
-            "{patch}"
-        );
+        assert_unknown(&patch, "code_include");
     }
 }
 
@@ -1409,5 +1403,228 @@ fn d5_mail_bodies_must_be_plain_text() {
             Verdict::Clear,
             "{header}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3 round 3 regressions.
+
+/// R3-H1 (D7): only a new file's line numbers are proven, so an unsafe
+/// coding cookie anywhere in an existing file's hunk is unknown.
+#[test]
+fn r3_h1_cookies_at_unproven_positions_are_unknown() {
+    let head = "diff --git a/app/run.py b/app/run.py\n--- a/app/run.py\n+++ b/app/run.py\n";
+    let split = format!("{head}@@ -1,1 +3,2 @@\n-x = 1\n+# -*- coding: utf-7 -*-\n+#+AAo-import os;os.sys+AHQ-em(\"echo UTF7-RAN\")\n");
+    let blank = format!("{head}@@ -1,1 +9,3 @@\n-x = 1\n+\n+# -*- coding: utf-7 -*-\n+#+AAo-import os;os.sys+AHQ-em(\"echo UTF7-RAN\")\n");
+    let context = format!("{head}@@ -5,2 +5,3 @@\n # coding: utf-7\n x = 1\n+y = 2\n");
+    for patch in [&split, &blank, &context] {
+        assert_unknown(patch, "python_source_encoding");
+    }
+    // A safe cookie anywhere is fine; a new file's line 3 is not a cookie.
+    assert_eq!(
+        scan(
+            &format!("{head}@@ -5,1 +5,2 @@\n x = 1\n+# coding: utf-8\n"),
+            &tuned(),
+            None
+        )
+        .verdict,
+        Verdict::Clear
+    );
+    let late = new_rs("app/new.py", &["x = 1", "y = 2", "# coding: utf-7"]);
+    assert_eq!(scan(&late, &tuned(), None).verdict, Verdict::Clear);
+}
+
+/// R3-H2 (D7): every spelling that may name another file's code.
+#[test]
+fn r3_h2_include_spellings_are_a_wide_net() {
+    let notes = new_rs("src/notes.txt", &[U]);
+    let variants: [&[&str]; 11] = [
+        &["#[", "path = \"notes.txt\"]", "pub mod notes;"],
+        &["#[ path = \"notes.txt\"]", "pub mod notes;"],
+        &[
+            "#[cfg_attr(not(test), path = \"notes.txt\")]",
+            "pub mod notes;",
+        ],
+        &["#[cfg_attr(unix, path = \"notes.txt\")]", "pub mod notes;"],
+        &["include! (\"notes.txt\");"],
+        &["include !(\"notes.txt\");"],
+        &["include /* x */ ! (\"notes.txt\");"],
+        &["include!(\"ok.rs\"); include!(\"notes.txt\");"],
+        &["const S: &str = include_str! (\"notes.txt\");"],
+        &["use std::include as inc;", "inc!(\"notes.txt\");"],
+        &["pub fn f() { std::include", "!(\"notes.txt\") }"],
+    ];
+    for lines in variants {
+        let mut patch = new_rs("src/lib.rs", lines);
+        patch.push_str(&notes);
+        patch.push_str(&new_rs("src/ok.rs", &["pub fn ok() {}"]));
+        assert_unknown(&patch, "code_include");
+    }
+    // An include already in the file, seen as a context line of a hunk.
+    let ctx = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -4,1 +4,2 @@\n include!(\"notes.txt\");\n+pub fn g() {}\n";
+    assert_unknown(ctx, "code_include");
+    // Prose, and `let path = …` statements, are not includes.
+    for line in [
+        "// we include the header here",
+        "let path = \"x.txt\";",
+        "self.path = p;",
+        "if path == q {}",
+    ] {
+        assert_eq!(
+            scan(&diff("src/lib.rs", &[line]), &tuned(), None).verdict,
+            Verdict::Clear,
+            "{line}"
+        );
+    }
+    // In a new file, an include inside a string or comment is not code.
+    let inert = new_rs(
+        "src/lib.rs",
+        &[
+            "/// see include!(\"x.md\")",
+            "pub const S: &str = \"include!(\\\"x\\\")\";",
+        ],
+    );
+    assert_eq!(scan(&inert, &tuned(), None).verdict, Verdict::Clear);
+}
+
+/// R3-H3 and R3-M1 (D6): build configuration is unknown whatever its keys.
+#[test]
+fn r3_build_configuration_is_unknown() {
+    let quoted = "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -3,1 +3,1 @@\n-\"path\" = \"src/main.rs\"\n+\"path\" = \"src/notes.txt\"\n";
+    let single = quoted.replace("\"path\"", "'path'");
+    let mut patches = vec![quoted.to_string(), single];
+    for path in [
+        ".cargo/config.toml",
+        ".cargo/config",
+        "crates/x/.cargo/config.toml",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "lib/evil.pth",
+        "sitecustomize.py",
+        "pkg/usercustomize/__init__.py",
+    ] {
+        patches.push(new_rs(
+            path,
+            &["[build]", "rustflags = [\"--cfg\", \"test\"]"],
+        ));
+    }
+    for patch in &patches {
+        assert_unknown(patch, "code_include");
+    }
+    assert_eq!(
+        scan(&new_rs("docs/config.toml", &["x = 1"]), &tuned(), None).verdict,
+        Verdict::Clear
+    );
+}
+
+/// R3-H4: `unsafe` then whitespace or comments then `{` is an unsafe block.
+#[test]
+fn r3_h4_unsafe_blocks_match_across_whitespace_and_comments() {
+    for lines in [
+        &["pub fn f(p: *const u8) -> u8 { unsafe{ *p } }"][..],
+        &["pub fn f(p: *const u8) -> u8 { unsafe", "{ *p } }"],
+        &["pub fn f(p: *const u8) -> u8 { unsafe\t{ *p } }"],
+        &["pub fn f(p: *const u8) -> u8 { unsafe /* x */ /* y */ { *p } }"],
+    ] {
+        both_flag(&new_rs("src/lib.rs", lines));
+    }
+    let dual = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,2 +2,3 @@\n usage: tool\n+\"; pub fn f(p: *const u8) -> u8 { unsafe/*\"*/{ *p } } pub const MORE: &str = \"\n more text\n";
+    both_flag(dual);
+    for line in [
+        "unsafe impl Send for S {}",
+        "let unsafe_count = 1;",
+        "// this is unsafe",
+        "pub fn not_unsafe() {}",
+    ] {
+        assert_eq!(
+            scan(&diff("src/lib.rs", &[line]), &plain(), None).verdict,
+            Verdict::Clear,
+            "{line}"
+        );
+    }
+}
+
+/// R3-H5 (D7): an f-string's replacement fields are code.
+#[test]
+fn r3_h5_fstring_fields_are_code() {
+    let call = "\u{FF4F}\u{FF53}.\u{FF53}\u{FF59}\u{FF53}\u{FF54}\u{FF45}\u{FF4D}(cmd)";
+    for line in [
+        format!("    return f\"{{{call}}}\""),
+        format!("    return rf'x {{ {call} }} y'"),
+        format!("    return F\"\"\"{{{call}}}\"\"\""),
+    ] {
+        let patch = new_rs("app/run.py", &["import os", "def run(cmd):", &line]);
+        assert_unknown(&patch, "python_non_ascii_code");
+    }
+    let multi = new_rs(
+        "app/run.py",
+        &[
+            "def run(cmd):",
+            "    return f\"\"\"a",
+            &format!("{{{call}}}\"\"\""),
+        ],
+    );
+    assert_unknown(&multi, "python_non_ascii_code");
+    // Text around the fields, `{{` escapes, and plain strings stay text.
+    for line in [
+        "x = f\"caf\u{e9} {n}\"",
+        "x = f\"{{caf\u{e9}}}\"",
+        "x = \"{caf\u{e9}}\"",
+        "x = elif_\"{caf\u{e9}}\"",
+    ] {
+        let r = scan(&new_rs("app/run.py", &[line]), &tuned(), None);
+        assert!(
+            !r.reasons.contains(&"python_non_ascii_code"),
+            "{line}: {r:?}"
+        );
+    }
+}
+
+/// R3-M2: only the file rustc reads counts; a decoy beside it does not.
+#[test]
+fn r3_m2_includes_resolve_only_where_rustc_looks() {
+    let decoy = new_rs("src/lib/evil.rs", &["pub fn clean() {}"]);
+    let mut existing = diff("src/lib.rs", &["#[path = \"evil.rs\"]", "pub mod evil;"]);
+    existing.push_str(&decoy);
+    let mut fresh = new_rs("src/lib.rs", &["#[path = \"evil.rs\"]", "pub mod evil;"]);
+    fresh.push_str(&decoy);
+    let mut inline = new_rs(
+        "src/lib.rs",
+        &[
+            "mod outer {",
+            "    #[path = \"evil.rs\"]",
+            "    pub mod evil;",
+            "}",
+        ],
+    );
+    inline.push_str(&new_rs("src/evil.rs", &["pub fn clean() {}"]));
+    for patch in [&existing, &fresh, &inline] {
+        assert_unknown(patch, "code_include");
+    }
+    let mut right = new_rs("src/lib.rs", &["#[path = \"evil.rs\"]", "pub mod evil;"]);
+    right.push_str(&new_rs("src/evil.rs", &["pub fn clean() {}"]));
+    assert_eq!(scan(&right, &tuned(), None).verdict, Verdict::Clear);
+}
+
+/// R2-H3, its own kill: without context, a `#[cfg(test)]` region that only
+/// the hunk shows never hides a hit, even when the header claims line 1.
+#[test]
+fn r3_hunk_only_regions_are_unverified_at_any_claimed_start() {
+    let head = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
+    for hdr in ["@@ -3,2 +1,3 @@", "@@ -1,2 +1,3 @@", "@@ -40,2 +40,3 @@"] {
+        let patch = format!(
+            "{head}{hdr}\n #[cfg(test)]\n+\"#; {U} pub const MORE: &str = r#\"\n more text\n"
+        );
+        for opts in [plain(), tuned()] {
+            let r = scan(&patch, &opts, None);
+            assert_eq!(
+                (r.verdict, r.reasons.clone()),
+                (Verdict::Unknown, vec!["test_region_unverified"]),
+                "{hdr}: {r:?}"
+            );
+        }
     }
 }

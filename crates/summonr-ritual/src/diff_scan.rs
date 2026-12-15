@@ -18,6 +18,10 @@
 //! `test_path_hit` where context confirms the region or the path is a test
 //! path, `test_region_unverified` where only the hunk's own lines show it.
 //! A hunk's start numbers are never evidence of position or of test code.
+//! Only a new file (one `-0,0 +1,N` hunk) has proven line numbers, so a
+//! Python coding cookie, an include or a `#[path]` is judged by a wide net
+//! over every added and context line anywhere else, and build configuration
+//! is unknown (`code_include`) whatever it says.
 //!
 //! Verdicts follow the checker contract: `flag` when a rule fired, `clear`
 //! when every added code line was scanned and none fired, and `unknown` when
@@ -277,6 +281,9 @@ enum Pat {
     Start(&'static str),
     /// `name(` not preceded by an identifier character or `.`: a free call.
     Call(&'static str),
+    /// The `unsafe` keyword, then optional whitespace and block comments,
+    /// then `{`, or the end of the line (the brace may follow on the next).
+    UnsafeBlock,
 }
 
 impl Pat {
@@ -290,7 +297,49 @@ impl Pat {
                 after.starts_with('(')
                     && !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
             }),
+            Self::UnsafeBlock => line.match_indices("unsafe").any(|(i, _)| {
+                let b = line.as_bytes();
+                let bounded = (i == 0 || !is_ident_byte(b[i - 1]))
+                    && b.get(i + 6).is_none_or(|&c| !is_ident_byte(c));
+                // At the end of the line the brace may follow on the next
+                // one, unless the keyword is itself in a `//` comment.
+                let line_end = !line[..i].contains("//");
+                bounded
+                    && match skip_blank_and_comments(&line[i + 6..]) {
+                        Some(rest) if rest.starts_with('{') => true,
+                        Some(rest) => line_end && (rest.is_empty() || rest.starts_with("//")),
+                        // An unclosed block comment: the brace may follow it.
+                        None => line_end,
+                    }
+            }),
         }
+    }
+}
+
+/// Skip whitespace and (nested) `/* */` comments; `None` when a comment is
+/// still open at the end of the text.
+fn skip_blank_and_comments(mut s: &str) -> Option<&str> {
+    loop {
+        s = s.trim_start();
+        let Some(mut rest) = s.strip_prefix("/*") else {
+            return Some(s);
+        };
+        let mut depth = 1;
+        while depth > 0 {
+            let open = rest.find("/*");
+            let close = rest.find("*/")?;
+            match open {
+                Some(o) if o < close => {
+                    depth += 1;
+                    rest = &rest[o + 2..];
+                }
+                _ => {
+                    depth -= 1;
+                    rest = &rest[close + 2..];
+                }
+            }
+        }
+        s = rest;
     }
 }
 
@@ -323,14 +372,14 @@ macro_rules! rule {
     };
 }
 
-use Pat::{Call, Start, Sub};
+use Pat::{Call, Start, Sub, UnsafeBlock};
 
 /// The original `bug-scan` sweep's patterns (unwrap/expect, unsafe, narrowing
 /// casts, range indexing), and their Python equivalents.
 const BUG_SCAN_RULES: &[Rule] = &[
     rule!("rust.unwrap", Rust, Medium, "unwrap panics on None or Err", all: [Sub(".unwrap(")], any: [], none: []),
     rule!("rust.expect", Rust, Medium, "expect panics on None or Err", all: [Sub(".expect(")], any: [], none: []),
-    rule!("rust.unsafe_block", Rust, Medium, "unsafe block", all: [Sub("unsafe {")], any: [], none: []),
+    rule!("rust.unsafe_block", Rust, Medium, "unsafe block", all: [UnsafeBlock], any: [], none: []),
     rule!("rust.unsafe_fn", Rust, Medium, "unsafe function", all: [Sub("unsafe fn")], any: [], none: []),
     rule!("rust.narrowing_cast", Rust, Medium, "narrowing or sign-changing `as` cast", all: [],
           any: [Sub(" as u8"), Sub(" as u16"), Sub(" as u32"), Sub(" as i32"), Sub(" as usize"), Sub(" as isize")], none: []),
@@ -378,7 +427,7 @@ const TUNED_RULES: &[Rule] = &[
     rule!("rust.parser_trap.find_quote", Rust, Medium, "ad-hoc quote search", all: [Sub(".find('\"')")], any: [], none: []),
     rule!("rust.parser_trap.match_arm", Rust, Medium, "match arm", all: [Sub(" => ")], any: [], none: []),
     // unsafe_panic
-    rule!("rust.unsafe_panic.unsafe_block", Rust, High, "unsafe block", all: [Sub("unsafe {")], any: [], none: []),
+    rule!("rust.unsafe_panic.unsafe_block", Rust, High, "unsafe block", all: [UnsafeBlock], any: [], none: []),
     rule!("rust.unsafe_panic.unwrap", Rust, Medium, "unwrap panics on None or Err", all: [Sub(".unwrap()")], any: [], none: []),
     // Python: security_auth
     rule!("python.security_auth.shell", Python, High, "command run through a shell", all: [], any: [Sub("shell=True"), Sub("os.system(")], none: []),
@@ -591,12 +640,13 @@ fn python_cookie_is_safe(line: &str) -> bool {
 }
 
 /// Python string state carried across lines: in code, or inside a
-/// triple-quoted string opened with this quote.
+/// triple-quoted string opened with this quote (an f-string, and how deep
+/// in its `{…}` replacement fields).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PyLex {
     #[default]
     Code,
-    Triple(u8),
+    Triple(u8, bool, u32),
 }
 
 /// Carry Python string state across one line; true when a non-ASCII
@@ -605,74 +655,194 @@ enum PyLex {
 fn py_lex_line(mut st: PyLex, text: &str) -> (PyLex, bool) {
     let b = text.as_bytes();
     let mut non_ascii = false;
+    // Inside a one-line string: (quote, f-string, replacement-field depth).
+    let mut single: Option<(u8, bool, u32)> = None;
     let mut i = 0;
     while i < b.len() {
-        match st {
-            PyLex::Code => match b[i] {
-                b'#' => break,
-                q @ (b'"' | b'\'') => {
-                    if b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q) {
-                        st = PyLex::Triple(q);
-                        i += 3;
-                        continue;
-                    }
-                    let mut j = i + 1;
-                    while j < b.len() && b[j] != q {
-                        j += if b[j] == b'\\' { 2 } else { 1 };
-                    }
-                    i = j + 1;
-                    continue;
+        // A string body, one-line or triple-quoted. Inside an f-string's
+        // replacement field the bytes are code, whatever quotes they hold.
+        let body = match (single, st) {
+            (Some(s), _) => Some((s, false)),
+            (None, PyLex::Triple(q, f, d)) => Some(((q, f, d), true)),
+            (None, PyLex::Code) => None,
+        };
+        if let Some(((q, f, mut depth), triple)) = body {
+            let c = b[i];
+            let mut step = 1;
+            let mut closed = false;
+            if depth > 0 {
+                match c {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    c if c >= 0x80 => non_ascii = true,
+                    _ => {}
                 }
-                c if c >= 0x80 => non_ascii = true,
-                _ => {}
-            },
-            PyLex::Triple(q) => {
-                if b[i] == b'\\' {
-                    i += 2;
-                    continue;
+            } else if c == b'\\' {
+                step = 2;
+            } else if f && c == b'{' {
+                if b.get(i + 1) == Some(&b'{') {
+                    step = 2;
+                } else {
+                    depth = 1;
                 }
-                if b[i] == q && b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q) {
-                    st = PyLex::Code;
-                    i += 3;
-                    continue;
+            } else if c == q {
+                if !triple {
+                    closed = true;
+                } else if b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q) {
+                    closed = true;
+                    step = 3;
                 }
             }
+            if triple {
+                st = if closed {
+                    PyLex::Code
+                } else {
+                    PyLex::Triple(q, f, depth)
+                };
+            } else {
+                single = (!closed).then_some((q, f, depth));
+            }
+            i += step;
+            continue;
+        }
+        match b[i] {
+            b'#' => break,
+            q @ (b'"' | b'\'') => {
+                // The prefix before the quote (at most two of r, b, u, f in
+                // either case): an f marks an f-string.
+                let run = b[..i]
+                    .iter()
+                    .rev()
+                    .take_while(|c| is_ident_byte(**c))
+                    .count();
+                let prefix = &b[i - run..i];
+                let f = run <= 2
+                    && prefix.iter().all(|c| b"rRbBuUfF".contains(c))
+                    && prefix.iter().any(|c| c.eq_ignore_ascii_case(&b'f'));
+                if b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q) {
+                    st = PyLex::Triple(q, f, 0);
+                    i += 3;
+                } else {
+                    single = Some((q, f, 0));
+                    i += 1;
+                }
+                continue;
+            }
+            c if c >= 0x80 => non_ascii = true,
+            _ => {}
         }
         i += 1;
     }
     (st, non_ascii)
 }
 
-/// `#[path = "X"]`, `include!("X")`, `include_str!("X")` or
-/// `include_bytes!("X")` in a line of
-/// Rust code: `Some(target)` when present, with `None` inside when the
-/// target is not a plain string literal.
-fn rust_include(text: &str) -> Option<Option<String>> {
-    let code = text.split("//").next().unwrap_or("");
-    let at = ["#[path", "include!(", "include_str!(", "include_bytes!("]
-        .iter()
-        .filter_map(|m| code.find(m).map(|i| i + m.len()))
-        .min()?;
-    let rest = code[at..].trim_start_matches([' ', '=', '(']);
-    let lit = rest
-        .strip_prefix('"')
-        .and_then(|r| r.split_once('"'))
-        .map(|(t, _)| t.to_string());
-    Some(lit.filter(|t| !t.is_empty() && !t.contains('\\')))
+/// What [`include_net`] found on a line: a macro include or a `path =` in
+/// what may be an attribute, with its target when it is a plain literal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IncludeHit {
+    Macro(Option<String>),
+    PathAttr(Option<String>),
 }
 
-/// A `Cargo.toml` line that sets `path`, `build` or `members`: code the
-/// build compiles from somewhere this diff may not show.
-fn manifest_sets_code_path(text: &str) -> bool {
+/// A wide net, not a parser: every place on a Rust line that may name code
+/// from another file. `in_code(i)` says whether byte `i` is code (always
+/// true where the lexer state is unknown).
+///
+/// - The identifiers `include`, `include_str` and `include_bytes`, unless
+///   what follows them shows plain prose (a word other than `as`).
+/// - `path` followed by `=` (not `==`) on a line with an attribute opener
+///   `#[` or `#![` before it, or on a line that is not a `let` or an
+///   assignment statement (an attribute can span lines, or sit inside
+///   `cfg_attr`).
+fn include_net(text: &str, in_code: impl Fn(usize) -> bool) -> Vec<IncludeHit> {
     let b = text.as_bytes();
-    ["path", "build", "members"].iter().any(|key| {
-        text.match_indices(key).any(|(i, _)| {
-            let before_ok = i == 0
-                || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'-');
-            let after = text[i + key.len()..].trim_start_matches([' ', '\t']);
-            before_ok && after.starts_with('=') && !after.starts_with("==")
-        })
-    })
+    let mut out = Vec::new();
+    let ident_at = |i: usize, len: usize| {
+        (i == 0 || !is_ident_byte(b[i - 1])) && b.get(i + len).is_none_or(|&c| !is_ident_byte(c))
+    };
+    let literal = |rest: &str| -> Option<String> {
+        let rest = skip_blank_and_comments(rest)?;
+        let rest = rest
+            .strip_prefix('r')
+            .map_or(rest, |r| r.trim_start_matches('#'));
+        let (lit, _) = rest.strip_prefix('"')?.split_once('"')?;
+        (!lit.is_empty() && !lit.contains('\\')).then(|| lit.to_string())
+    };
+    for name in ["include_bytes", "include_str", "include"] {
+        for (i, _) in text.match_indices(name) {
+            if !ident_at(i, name.len()) || !in_code(i) {
+                continue;
+            }
+            let after = &text[i + name.len()..];
+            let hit = match skip_blank_and_comments(after) {
+                None => Some(None),
+                Some(rest) if rest.is_empty() || rest.starts_with("//") => Some(None),
+                Some(rest) if rest.starts_with('!') => {
+                    let args = skip_blank_and_comments(&rest[1..]);
+                    Some(args.and_then(|a| a.strip_prefix(['(', '[', '{']).and_then(&literal)))
+                }
+                Some(rest) => {
+                    let path_use = text[..i].trim_end().ends_with("::")
+                        || rest.starts_with([',', '}', ';', ':'])
+                        || (rest.starts_with("as")
+                            && !rest[2..].starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+                    path_use.then_some(None)
+                }
+            };
+            if let Some(target) = hit {
+                out.push(IncludeHit::Macro(target));
+            }
+        }
+    }
+    let trimmed = text.trim_start();
+    let statement = trimmed.starts_with("let ")
+        || text
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .ends_with(';');
+    for (i, _) in text.match_indices("path") {
+        if !ident_at(i, 4) || !in_code(i) || text[..i].ends_with('.') {
+            continue;
+        }
+        let after = text[i + 4..].trim_start();
+        let Some(value) = after.strip_prefix('=') else {
+            continue;
+        };
+        if value.starts_with('=') {
+            continue;
+        }
+        let opener = text[..i].match_indices('#').any(|(h, _)| {
+            let r = text[h + 1..].trim_start();
+            r.strip_prefix('!')
+                .map_or(r, str::trim_start)
+                .starts_with('[')
+        });
+        if opener || !statement {
+            out.push(IncludeHit::PathAttr(literal(value)));
+        }
+    }
+    out
+}
+
+/// A file that changes how the build reads code, whatever its lines say:
+/// Cargo manifests and config, build scripts, toolchain pins, Python
+/// packaging, `.pth` files and site customization.
+fn is_build_config(path: &str) -> bool {
+    let comps: Vec<&str> = path.split('/').collect();
+    let name = comps.last().copied().unwrap_or("");
+    let parent = comps.len().checked_sub(2).map(|i| comps[i]);
+    let stem_is = |c: &str, s: &str| c.split('.').next() == Some(s);
+    matches!(
+        name,
+        "Cargo.toml" | "build.rs" | "pyproject.toml" | "setup.py" | "setup.cfg"
+    ) || (parent == Some(".cargo") && matches!(name, "config" | "config.toml"))
+        || name.starts_with("rust-toolchain")
+        || name.ends_with(".pth")
+        || comps
+            .iter()
+            .any(|c| stem_is(c, "sitecustomize") || stem_is(c, "usercustomize"))
 }
 
 /// A mail header that changes how the patch body is read: only 7bit, 8bit
@@ -697,56 +867,6 @@ fn mail_header_is_plain(line: &str) -> bool {
         }
         _ => true,
     }
-}
-
-/// Where a `Cargo.toml` hunk is, as far as its own lines show: not yet
-/// known (a hunk can start inside an array), outside any array, or inside a
-/// multi-line array (`members` or another key).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum TomlState {
-    #[default]
-    Unknown,
-    Outside,
-    InArray {
-        members: bool,
-    },
-}
-
-/// Track one `Cargo.toml` line; true when a changed line can bring code into
-/// the build: a `path`, `build` or `members` key, a `[[bin]]` or `[lib]`
-/// table, or an element of a `members` array or of an array the hunk does
-/// not show the start of.
-fn is_manifest(label: &str) -> bool {
-    label == "Cargo.toml" || label.ends_with("/Cargo.toml")
-}
-
-fn manifest_line(state: &mut TomlState, text: &str) -> bool {
-    let code = text.split('#').next().unwrap_or("");
-    let t = code.trim();
-    let before = *state;
-    let in_array = matches!(before, TomlState::InArray { .. });
-    let header = t.starts_with('[') && !in_array;
-    let norm: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    if header {
-        *state = TomlState::Outside;
-    } else if let Some((key, value)) = t.split_once('=') {
-        let key = key.trim().trim_matches(['"', '\'']);
-        let value = value.trim();
-        *state = if value.starts_with('[') && !value.contains(']') {
-            TomlState::InArray {
-                members: key == "members" || key.ends_with(".members"),
-            }
-        } else {
-            TomlState::Outside
-        };
-    } else if in_array && t.contains(']') {
-        *state = TomlState::Outside;
-    }
-    let element = !header && !t.is_empty() && !t.contains('=');
-    manifest_sets_code_path(code)
-        || norm == "[[bin]]"
-        || norm == "[lib]"
-        || (element && before != TomlState::InArray { members: false })
 }
 
 // ---------------------------------------------------------------------------
@@ -1356,7 +1476,12 @@ struct FileState {
     test_file: bool,
     regions: TestRegions,
     py: PyLex,
-    toml: TomlState,
+    /// Rust lexer state and brace depth from the hunk's own lines; exact
+    /// only when the position is proven (a new file read from line 1).
+    rlex: Lex,
+    rdepth: i64,
+    /// A new file: one `-0,0 +1,N` hunk, so line numbers are real.
+    proven: bool,
     context: Option<Ctx>,
     hunks: usize,
     added: usize,
@@ -2110,12 +2235,11 @@ impl Scanner<'_> {
             // Appliers refuse such a path; it is judged, never exempted.
             self.soft.insert("invalid_path");
         }
-        // A build script runs at build time, whatever its lines say.
-        let is_build_script = |p: &Option<String>| {
-            p.as_deref()
-                .is_some_and(|p| p == "build.rs" || p.ends_with("/build.rs"))
-        };
-        if is_build_script(&path) || is_build_script(&f.old_path) {
+        // Build configuration changes what is compiled or run, whatever its
+        // lines say.
+        if path.as_deref().is_some_and(is_build_config)
+            || f.old_path.as_deref().is_some_and(is_build_config)
+        {
             self.soft.insert("code_include");
         }
         let exclude = self.opts.exclude_test_files;
@@ -2145,30 +2269,13 @@ impl Scanner<'_> {
             if t.starts_with('/') || t.split('/').any(|seg| matches!(seg, ".." | "." | "")) {
                 return true;
             }
-            let dir = from.rsplit_once('/').map_or("", |(d, _)| d);
-            let stem = from
-                .rsplit('/')
-                .next()
-                .unwrap_or(from)
-                .trim_end_matches(".rs");
-            let join = |d: &str| {
-                if d.is_empty() {
-                    t.clone()
-                } else {
-                    format!("{d}/{t}")
-                }
+            // rustc reads the target beside the including file; nothing
+            // else stands in for it.
+            let target = match from.rsplit_once('/') {
+                Some((dir, _)) => format!("{dir}/{t}"),
+                None => t.clone(),
             };
-            let candidates = [
-                join(dir),
-                join(&if dir.is_empty() {
-                    stem.to_string()
-                } else {
-                    format!("{dir}/{stem}")
-                }),
-            ];
-            !candidates
-                .iter()
-                .any(|c| c.ends_with(".rs") && self.scanned_rust.contains(c))
+            !(target.ends_with(".rs") && self.scanned_rust.contains(&target))
         });
         if unresolved {
             self.soft.insert("code_include");
@@ -2341,7 +2448,9 @@ impl Scanner<'_> {
             f.hunks += 1;
             f.regions = TestRegions::default();
             f.py = PyLex::default();
-            f.toml = TomlState::default();
+            f.rlex = Lex::default();
+            f.rdepth = 0;
+            f.proven = matches!(f.minus, Some(HeaderPath::DevNull));
         }
         let ctx_ok = self
             .file
@@ -2421,6 +2530,38 @@ impl Scanner<'_> {
         });
     }
 
+    /// Rust new-side line bookkeeping (added and context lines): the lexer
+    /// state, and every place the line may pull in code from another file.
+    /// A `#[path]` target is resolvable only at brace depth 0 of a file read
+    /// from line 1; inside an inline module rustc resolves it elsewhere.
+    fn rust_line(&mut self, text: &str) {
+        let Some(f) = &mut self.file else { return };
+        if f.language != Some(Language::Rust) {
+            return;
+        }
+        let proven = f.proven;
+        let top = f.rdepth == 0;
+        let mut code_at = vec![false; text.len()];
+        let mut depth = f.rdepth;
+        f.rlex = lex_line(f.rlex, text, |i, c| {
+            code_at[i] = true;
+            match c {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+        });
+        f.rdepth = depth;
+        let from = f.label.clone();
+        for hit in include_net(text, |i| !proven || code_at[i]) {
+            let target = match hit {
+                IncludeHit::Macro(t) => t,
+                IncludeHit::PathAttr(t) => t.filter(|_| proven && top),
+            };
+            self.includes.push((from.clone(), target));
+        }
+    }
+
     /// Python new-side line bookkeeping: string state for non-ASCII code,
     /// and the coding cookie on lines 1 and 2. True when the line has
     /// non-ASCII characters in code.
@@ -2433,7 +2574,9 @@ impl Scanner<'_> {
         }
         let (st, non_ascii) = py_lex_line(f.py, text);
         f.py = st;
-        if line_no <= 2 && !python_cookie_is_safe(text) {
+        // Python honours a cookie on line 1 or 2. Only a new file's line
+        // numbers are proven; anywhere else any hunk line may be one.
+        if (line_no <= 2 || !f.proven) && !python_cookie_is_safe(text) {
             self.soft.insert("python_source_encoding");
         }
         non_ascii
@@ -2467,11 +2610,7 @@ impl Scanner<'_> {
     }
 
     fn context_line(&mut self, text: &str) {
-        if let Some(f) = &mut self.file {
-            if is_manifest(&f.label) {
-                manifest_line(&mut f.toml, text);
-            }
-        }
+        self.rust_line(text);
         let line_no = self.hunk.as_ref().map_or(0, |h| h.new_line);
         let _ = self.in_tests(text, line_no);
         self.python_line(text, line_no);
@@ -2483,11 +2622,6 @@ impl Scanner<'_> {
     }
 
     fn removed_line(&mut self, text: &str) {
-        if let Some(f) = &mut self.file {
-            if is_manifest(&f.label) && manifest_line(&mut f.toml, text) {
-                self.soft.insert("code_include");
-            }
-        }
         let guards = self.guard_count(text);
         if let Some(h) = &mut self.hunk {
             h.old_rem -= 1;
@@ -2530,22 +2664,10 @@ impl Scanner<'_> {
         }
         let (by_ctx, by_hunk) = self.in_tests(text, line_no);
         let py_non_ascii = self.python_line(text, line_no);
+        self.rust_line(text);
         let Some(f) = &mut self.file else { return };
         f.added += 1;
         let language = f.language.unwrap_or(Language::Unsupported);
-        if is_manifest(&f.label) {
-            if manifest_line(&mut f.toml, text) {
-                self.soft.insert("code_include");
-            }
-            return;
-        }
-        if language == Language::Rust && !text.trim_start().starts_with("//") {
-            if let Some(target) = rust_include(text) {
-                let from = f.label.clone();
-                self.includes.push((from, target));
-            }
-        }
-        let Some(f) = &mut self.file else { return };
         let lang = match language {
             Language::Rust => Lang::Rust,
             Language::Python => Lang::Python,
