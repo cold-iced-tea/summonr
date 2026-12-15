@@ -63,6 +63,14 @@ pub fn is_sensitive_env(name: &str, cfg: Option<&Config>) -> bool {
         || name.starts_with("GIT_CONFIG_KEY_")
         || name.starts_with("GIT_CONFIG_VALUE_")
         || name.starts_with("GIT_SSH")
+        || matches!(
+            name,
+            "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+                | "GIT_DIR"
+                | "GIT_WORK_TREE"
+                | "GIT_EXEC_PATH"
+        )
     {
         return true;
     }
@@ -642,5 +650,21 @@ providers:
         let mut guard = PgidGuard::new(0);
         let stored = guard.0.take();
         assert_eq!(stored, None, "PgidGuard::new(0) must store None");
+    }
+
+    #[test]
+    fn r9_l5_is_sensitive_env_blocks_git_config_and_dir_vars() {
+        for var in [
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_EXEC_PATH",
+        ] {
+            assert!(
+                is_sensitive_env(var, None),
+                "L5: {var} must be refused by is_sensitive_env"
+            );
+        }
     }
 }

@@ -251,7 +251,13 @@ impl Core {
             .as_deref()
             .and_then(|s| crate::util::parse_duration(s).ok())
             .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
-        let sb = Sandbox::build_with_deadline(&self.cfg, &repos, &roots, drill_deadline)?;
+        let sb = Sandbox::build_in_state_with_deadline(
+            &self.cfg,
+            &repos,
+            &roots,
+            &self.paths.state,
+            drill_deadline,
+        )?;
         let paths = crate::util::Paths {
             runtime: sb.dir.join("core/run"),
             state: sb.dir.join("core/state"),

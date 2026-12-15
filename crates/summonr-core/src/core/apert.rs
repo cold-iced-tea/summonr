@@ -577,9 +577,53 @@ impl Core {
                     whole_repo_cloisters.extend(names);
                 }
             }
-            // 3. NM3 + RM1: an interpreter program, any `stdin` parameter, or a
-            //    script token (whitespace in argv) is unboundable and crosses
+            // 3. NM3 + RM1 + R8H3: an interpreter program, any `stdin` parameter,
+            //    or a script token (whitespace in argv) is unboundable and crosses
             //    all built-in inward cloisters.
+            //    R8H3: also compare resolved absolute tokens against resolved
+            //    cloister locations beneath them (including tokens that resolve
+            //    to `cwd` or an ancestor of `cwd`, and `cp -r SRC/. DST` where
+            //    `DST` is `.`, `<cwd>`, or `../<dir>`).
+            let mut r8h3_cloisters: BTreeSet<String> = BTreeSet::new();
+            if let Ok((cwd_s, argv, _)) = crate::reagents::cmd_reagent::rendered_write(&self.cfg, args) {
+                let cwd_p = PathBuf::from(&cwd_s);
+                let cwd_c = std::fs::canonicalize(&cwd_p).unwrap_or_else(|_| lexical_abs(&cwd_p));
+                for tok in argv.iter().skip(1) {
+                    if tok.starts_with('-') && !tok.contains('=') {
+                        continue;
+                    }
+                    let raw = if tok.starts_with('-') {
+                        tok.split_once('=').map(|(_, v)| v).unwrap_or("")
+                    } else {
+                        tok.as_str()
+                    };
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let joined = cwd_c.join(raw);
+                    let resolved = resolve_through_existing(&joined).unwrap_or_else(|| lexical_abs(&joined));
+                    // If `resolved` is `cwd` or an ancestor of `cwd`, or is an
+                    // existing directory, do a bounded walk beneath it to detect
+                    // any built-in/inward cloister below it; fail closed if the
+                    // walk hits its bound.
+                    let is_cwd_or_ancestor = cwd_c == resolved || cwd_c.starts_with(&resolved);
+                    if is_cwd_or_ancestor || resolved.is_dir() {
+                        match find_cloisters_under_dir(&resolved, &policy) {
+                            Some(found) => r8h3_cloisters.extend(found),
+                            None => {
+                                // Incomplete bounded walk -> fail closed on every
+                                // built-in inward cloister.
+                                for c in &policy.cloisters {
+                                    if c.inward_requires_apert && builtin.contains(&c.name) {
+                                        r8h3_cloisters.insert(c.name.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            whole_repo_cloisters.extend(r8h3_cloisters);
             if has_unboundable_cmd {
                 for c in &policy.cloisters {
                     if c.inward_requires_apert && builtin.contains(&c.name) {
@@ -673,6 +717,127 @@ impl Core {
             whole_repo_cloisters,
             whole_repos,
         })
+    }
+
+    /// R8H4: Summonr's own config, state (including `ro-index`, `sandbox`,
+    /// `summonr.db`, `core.lock`) and runtime directories, plus `$HOME`-relative
+    /// defaults resolved from the core process's real environment. Never
+    /// writable by a ritual and never allowed to overlap a ritual grant.
+    pub(crate) fn summonr_protected_dirs(&self) -> Vec<PathBuf> {
+        let mut raw = vec![
+            self.paths.config.clone(),
+            self.paths.state.clone(),
+            self.paths.runtime.clone(),
+        ];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            raw.push(home.join(".config/summonr"));
+            raw.push(home.join(".local/state/summonr"));
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+            if !xdg.as_os_str().is_empty() {
+                raw.push(xdg.join("summonr"));
+            }
+        }
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from) {
+            if !xdg.as_os_str().is_empty() {
+                raw.push(xdg.join("summonr"));
+            }
+        }
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+            if !xdg.as_os_str().is_empty() {
+                raw.push(xdg.join("summonr"));
+            }
+        }
+        let mut out = Vec::new();
+        for p in raw {
+            let lex = lexical_abs(&p);
+            if !out.contains(&lex) {
+                out.push(lex);
+            }
+            if let Ok(c) = std::fs::canonicalize(&p) {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// True when `path` overlaps any Summonr protected directory in either
+    /// direction (`path` inside protected OR protected inside `path`).
+    pub(crate) fn overlaps_summonr_protected_dir(&self, path: &Path) -> Option<PathBuf> {
+        let lex = lexical_abs(path);
+        let resolved = resolve_through_existing(path).unwrap_or_else(|| lex.clone());
+        self.summonr_protected_dirs().into_iter().find(|prot| {
+            lex == *prot
+                || lex.starts_with(prot)
+                || prot.starts_with(&lex)
+                || resolved == *prot
+                || resolved.starts_with(prot)
+                || prot.starts_with(&resolved)
+        })
+    }
+
+    /// R8H4: Refuse any writing reagent (`file.*`, `cmd.write`, etc.) whose
+    /// target or command token overlaps Summonr's own config, state, or runtime
+    /// directories in either direction.
+    pub(crate) fn refuse_summonr_protected_write(
+        &self,
+        op: &str,
+        args: &Value,
+    ) -> Result<(), crate::reagent::Fail> {
+        let check_path = |p: &Path| -> Result<(), crate::reagent::Fail> {
+            if let Some(prot) = self.overlaps_summonr_protected_dir(p) {
+                return Err(crate::reagent::Fail::Denied(format!(
+                    "refusing {op}: path `{}` overlaps Summonr's protected directory `{}`",
+                    p.display(),
+                    prot.display()
+                )));
+            }
+            Ok(())
+        };
+        if op.starts_with("file.") {
+            if let Some(root) = args.get("root").and_then(Value::as_str) {
+                let root_p = Path::new(root);
+                if let Some(rel) = args.get("path").and_then(Value::as_str) {
+                    check_path(&root_p.join(rel))?;
+                } else {
+                    check_path(root_p)?;
+                }
+            }
+            for key in ["from", "to", "src", "dst", "dest", "target"] {
+                if let (Some(root), Some(rel)) = (
+                    args.get("root").and_then(Value::as_str),
+                    args.get(key).and_then(Value::as_str),
+                ) {
+                    check_path(&Path::new(root).join(rel))?;
+                }
+            }
+        } else if op == "cmd.write" {
+            if let Ok((cwd_s, argv, stdin)) = crate::reagents::cmd_reagent::rendered_write(&self.cfg, args) {
+                let cwd_p = PathBuf::from(&cwd_s);
+                let cwd_c = std::fs::canonicalize(&cwd_p).unwrap_or_else(|_| lexical_abs(&cwd_p));
+                check_path(&cwd_c)?;
+                for tok in argv.iter().skip(1) {
+                    let raw = if tok.starts_with('-') {
+                        tok.split_once('=').map(|(_, v)| v).unwrap_or("")
+                    } else {
+                        tok.as_str()
+                    };
+                    if !raw.is_empty() {
+                        check_path(&cwd_c.join(raw))?;
+                    }
+                }
+                if let Some(body) = stdin {
+                    for tok in body.split_whitespace() {
+                        if tok.starts_with('/') || tok.contains('/') {
+                            check_path(&cwd_c.join(tok))?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The configured repos one write touches. Wards come ONLY from
@@ -964,4 +1129,42 @@ fn nearest_git_entry_dir(path: &Path) -> Option<PathBuf> {
         }
         dir = dir.parent()?;
     }
+}
+
+/// R8H3: Bounded walk under `root` to detect any existing path beneath it that
+/// matches an inward cloister in `policy`. Returns `Some(matched_cloisters)`
+/// when the walk completes within its entry/depth budget, or `None` when the
+/// walk is incomplete or unreadable (caller fails closed).
+fn find_cloisters_under_dir(
+    root: &Path,
+    policy: &crate::apert::CloisterPolicy,
+) -> Option<BTreeSet<String>> {
+    const MAX_ENTRIES: usize = 2000;
+    const MAX_DEPTH: usize = 6;
+    let mut found = BTreeSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut seen: usize = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        let rd = std::fs::read_dir(&dir).ok()?;
+        for entry in rd {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let path_s = path.to_string_lossy().into_owned();
+            for c in policy.matched_inward_cloisters(&[path_s]) {
+                found.insert(c);
+            }
+            let ft = entry.file_type().ok()?;
+            if ft.is_dir() && !ft.is_symlink() {
+                if depth + 1 >= MAX_DEPTH {
+                    return None;
+                }
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    Some(found)
 }

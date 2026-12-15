@@ -1857,7 +1857,9 @@ fn inscribing_a_directory_with_a_cycle_names_it_and_inscribes_nothing() {
 #[test]
 fn grant_check_lists_what_a_ritual_and_its_children_still_need() {
     let h = super::test_home::Home::new("");
-    let root = h.root.to_str().unwrap().to_string();
+    let ws = h.root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let root = ws.to_str().unwrap().to_string();
     let req = format!("requires:\n  - {{reagent: file, action: read_text, on: {{root: {root}}}}}\n");
     let leaf = format!("ritual: reader\n{req}steps:\n  - {{id: r, operation: file.read_text, arguments: {{root: {root}, path: a.txt}}}}\nreturn: {{t: \"${{steps.r.output.text}}\"}}\n");
     let top = format!("ritual: wrapper\n{req}steps:\n  - {{id: c, ritual: reader}}\nreturn: {{t: \"${{steps.c.output.t}}\"}}\n");

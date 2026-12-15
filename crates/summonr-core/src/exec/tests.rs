@@ -74,6 +74,7 @@
                 selected: Arc::new(Mutex::new(HashSet::new())),
                 cancel: Arc::new(AtomicBool::new(false)),
                 grants: Arc::new(Vec::new()),
+                writable_roots: Arc::new(Vec::new()),
                 depth: 0,
                 io: Arc::new(crate::io::Live),
                 models_used: Arc::new(Mutex::new(BTreeSet::new())),

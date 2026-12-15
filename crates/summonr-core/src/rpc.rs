@@ -466,8 +466,25 @@ impl Client {
         client.with_signer_from_env(paths)
     }
 
+    /// Guard environment variable preventing recursive core autostart.
+    pub(crate) const AUTOSTART_DEPTH_ENV: &str = "SUMMONR_AUTOSTART_DEPTH";
+
     /// Spawn `summonr core` and wait for its socket until `deadline`.
     pub(crate) fn spawn_and_connect(paths: &Paths, deadline: Instant, mcp: bool) -> Result<Client, RpcErr> {
+        if cfg!(test) {
+            return Err(RpcErr::new(
+                "backend_unavailable",
+                8,
+                "refusing to autostart core from a test binary",
+            ));
+        }
+        if std::env::var_os(Self::AUTOSTART_DEPTH_ENV).is_some() {
+            return Err(RpcErr::new(
+                "backend_unavailable",
+                8,
+                "refusing recursive core autostart (SUMMONR_AUTOSTART_DEPTH is already set)",
+            ));
+        }
         let sock = paths.socket();
         // On Linux execute the running image even if an installer has replaced
         // the file at its original path.
@@ -491,7 +508,8 @@ impl Client {
         // never let it inherit systemd supervision variables from a shell/CI env.
         command
             .env_remove("INVOCATION_ID")
-            .env_remove("NOTIFY_SOCKET");
+            .env_remove("NOTIFY_SOCKET")
+            .env(Self::AUTOSTART_DEPTH_ENV, "1");
         if mcp {
             command.env(MCP_AUTOSTART, "1");
         } else {
@@ -745,5 +763,34 @@ mod tests {
         assert_eq!(tether_client.presence_key.as_ref(), Some(&presence));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r9_autostart_recursion_guard() {
+        // Recursion guard: a failing/missing socket path inside a test binary
+        // must never spawn a second core process.
+        let root = std::env::temp_dir().join(format!(
+            "summonr-r9-autostart-{}",
+            std::process::id()
+        ));
+        let paths = Paths {
+            config: root.join("config"),
+            state: root.join("state"),
+            runtime: root.join("run"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let err = Client::spawn_and_connect(&paths, deadline, false)
+            .err()
+            .expect("autostart from test binary must be refused");
+        assert_eq!(err.code, "backend_unavailable");
+        assert!(
+            err.message.contains("test binary") || err.message.contains("SUMMONR_AUTOSTART_DEPTH"),
+            "unexpected autostart refusal: {}",
+            err.message
+        );
+        assert!(
+            !paths.state.join("core.log").exists(),
+            "refused autostart must not even open core.log or spawn a child"
+        );
     }
 }

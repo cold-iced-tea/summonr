@@ -92,11 +92,44 @@ std::thread_local! {
     /// RL5: tree id checked by `write_changed_paths` for an upcoming unheld
     /// `git.commit`, bound to `(repo, branch)` and verified before `commit-tree`.
     static CHECKED_COMMIT_TREE: std::cell::RefCell<Option<(String, String, String)>> = const { std::cell::RefCell::new(None) };
+    /// L4: current git operation name (e.g. `status`, `commit`, `push`) so per-cwd
+    /// refusals report `git.<op>` instead of `git.git`.
+    static CURRENT_GIT_OP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// L3: non-fatal warnings collected during git config vetting (e.g. an included
+    /// `credential.helper` that was skipped) for run evidence.
+    static GIT_RUN_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Scope guard that registers all ritual-writable grant roots (TH3) and the
+pub fn take_git_run_warnings() -> Vec<String> {
+    GIT_RUN_WARNINGS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+fn push_git_run_warning(msg: String) {
+    GIT_RUN_WARNINGS.with(|c| {
+        let mut v = c.borrow_mut();
+        if !v.contains(&msg) {
+            v.push(msg);
+        }
+    });
+}
+
+struct GitOpGuard(Option<String>);
+impl GitOpGuard {
+    fn enter(op: &str) -> Self {
+        let prev = CURRENT_GIT_OP.with(|c| c.borrow_mut().replace(op.to_string()));
+        Self(prev)
+    }
+}
+impl Drop for GitOpGuard {
+    fn drop(&mut self) {
+        CURRENT_GIT_OP.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
+/// Scope guard that registers all ritual-writable grant roots (R8H1/TH3) and the
 /// private 0700 state directory for read-only index copies (TH2) for the
-/// duration of a step.
+/// duration of a step. Nested guards union with any outer roots and never shrink
+/// the root run's writable set.
 pub struct GitRunContextGuard {
     prev_roots: Vec<PathBuf>,
     prev_state_dir: Option<PathBuf>,
@@ -110,18 +143,24 @@ impl Drop for GitRunContextGuard {
 }
 
 pub fn enter_git_run_context(roots: Vec<PathBuf>, state_dir: Option<PathBuf>) -> GitRunContextGuard {
-    let mut expanded = Vec::new();
+    let mut expanded = RITUAL_WRITABLE_ROOTS.with(|c| c.borrow().clone());
     for r in roots {
         let lex = lexical_abs_path(&r);
-        expanded.push(lex.clone());
+        if !expanded.contains(&lex) {
+            expanded.push(lex.clone());
+        }
         if let Ok(canon) = std::fs::canonicalize(&r) {
-            if canon != lex {
+            if !expanded.contains(&canon) {
                 expanded.push(canon);
             }
         }
     }
     let prev_roots = RITUAL_WRITABLE_ROOTS.with(|c| std::mem::replace(&mut *c.borrow_mut(), expanded));
-    let prev_state_dir = RO_INDEX_STATE_DIR.with(|c| std::mem::replace(&mut *c.borrow_mut(), state_dir));
+    let prev_state_dir = RO_INDEX_STATE_DIR.with(|c| {
+        let cur = c.borrow().clone();
+        let next = state_dir.or_else(|| cur.clone());
+        std::mem::replace(&mut *c.borrow_mut(), next)
+    });
     GitRunContextGuard { prev_roots, prev_state_dir }
 }
 
@@ -219,6 +258,8 @@ const ALLOWED_EXACT_GIT_CONFIG_KEYS: &[&str] = &[
     "pull.rebase",
     "pull.ff",
     "push.default",
+    "push.followtags",
+    "push.pushoption",
     "fetch.prune",
     "fetch.prunetags",
     "fetch.parallel",
@@ -359,6 +400,8 @@ fn vetted_global_config_args(
 
     let mut local_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut global_entries: Vec<(String, String)> = Vec::new();
+    let mut saw_owner_cred_helper = false;
+    let mut included_cred_helper_origins: Vec<String> = Vec::new();
     let mut parts = out.split('\0');
     while let Some(scope) = parts.next() {
         if scope.is_empty() {
@@ -391,9 +434,19 @@ fn vetted_global_config_args(
             continue;
         }
         let allowed = if kl == "credential.helper" {
-            // SL5: credential.helper is copied ONLY from the owner's own
-            // `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`.
-            is_owner_global_config_file(&orig_p)
+            // SL5 + L3: credential.helper is copied ONLY from the owner's own
+            // `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`. If found only in
+            // an included file, report it in run evidence rather than dropping silently.
+            if is_owner_global_config_file(&orig_p) {
+                saw_owner_cred_helper = true;
+                true
+            } else {
+                let s = orig_canon.display().to_string();
+                if !included_cred_helper_origins.contains(&s) {
+                    included_cred_helper_origins.push(s);
+                }
+                false
+            }
         } else {
             matches!(
                 kl.as_str(),
@@ -404,6 +457,8 @@ fn vetted_global_config_args(
                     | "pull.rebase"
                     | "pull.ff"
                     | "push.default"
+                    | "push.followtags"
+                    | "push.pushoption"
                     | "fetch.prune"
                     | "fetch.prunetags"
                     | "fetch.parallel"
@@ -421,6 +476,12 @@ fn vetted_global_config_args(
         if allowed && !val.contains('\0') && !val.contains('\n') {
             global_entries.push((key.to_string(), val.to_string()));
         }
+    }
+    if !saw_owner_cred_helper && !included_cred_helper_origins.is_empty() {
+        push_git_run_warning(format!(
+            "credential.helper found only in included global git config ({}); ignored (only ~/.gitconfig or $XDG_CONFIG_HOME/git/config is carried)",
+            included_cred_helper_origins.join(", ")
+        ));
     }
 
     let mut out_args: Vec<String> = Vec::new();
@@ -543,7 +604,10 @@ fn run_git_proc(
                 // Only inspect if `cwd` is inside a git repo/worktree (avoids failing
                 // on scratch dirs before `git init`).
                 if canon_cwd.join(".git").symlink_metadata().is_ok() || is_bare_git_dir(&canon_cwd) {
-                    let inspected = inspect_repo_config(cfg, &canon_cwd, "git", deadline)?;
+                    let op_name = CURRENT_GIT_OP
+                        .with(|c| c.borrow().clone())
+                        .unwrap_or_else(|| args.first().copied().unwrap_or("git").to_string());
+                    let inspected = inspect_repo_config(cfg, &canon_cwd, &op_name, deadline)?;
                     INSPECTED_CWDS.with(|c| {
                         c.borrow_mut().insert(canon_cwd, inspected.clone());
                     });
@@ -956,7 +1020,7 @@ fn inspect_repo_config_inner(
         }
         let Some(origin) = parts.next() else { break };
         let Some(kv) = parts.next() else { break };
-        if !matches!(scope, "local" | "worktree" | "global") {
+        if !matches!(scope, "local" | "worktree" | "global" | "command") {
             continue;
         }
         let (key, val) = match kv.split_once('\n') {
@@ -964,6 +1028,33 @@ fn inspect_repo_config_inner(
             None => (kv, ""),
         };
         let kl = key.to_ascii_lowercase();
+        // L5: honour `command` scope: only our own exact `-c` safety pins are
+        // permitted at command scope; any other command-scope key (e.g. injected
+        // via GIT_CONFIG_PARAMETERS / GIT_CONFIG_COUNT) must pass the allowlist
+        // or refuse.
+        if scope == "command" {
+            let is_known_pin = matches!(
+                (kl.as_str(), val),
+                (
+                    "core.quotepath"
+                        | "core.fsmonitor"
+                        | "commit.gpgsign"
+                        | "tag.gpgsign"
+                        | "maintenance.auto",
+                    "false"
+                ) | ("core.hookspath", "/dev/null")
+                    | ("diff.external" | "core.alternaterefscommand", "")
+                    | ("gc.auto", "0")
+                    | ("protocol.allow", "never")
+                    | (
+                        "protocol.https.allow" | "protocol.ssh.allow" | "protocol.file.allow",
+                        "always"
+                    )
+            );
+            if is_known_pin {
+                continue;
+            }
+        }
         if kl == "core.bare" && val.eq_ignore_ascii_case("true") && scope == "local" {
             saw_bare_true = true;
         }
@@ -1006,6 +1097,11 @@ fn inspect_repo_config_inner(
             ))
         };
 
+        // R8H2: refuse ANY `include.path` or `includeIf.*.path` in a local bare
+        // remote's config, whether or not the target file exists.
+        if depth > 0 && (kl == "include.path" || (kl.starts_with("includeif.") && kl.ends_with(".path"))) {
+            return Err(refuse_key("includes are not allowed in a local bare remote's config"));
+        }
         if ALLOWED_EXACT_GIT_CONFIG_KEYS.contains(&kl.as_str()) {
             continue;
         }
@@ -1058,11 +1154,25 @@ fn inspect_repo_config_inner(
         }
         if let Some(rest) = kl.strip_prefix("remote.") {
             if let Some((_, attr)) = rest.rsplit_once('.') {
-                if matches!(attr, "fetch" | "prune" | "tagopt") {
+                if matches!(attr, "fetch" | "push" | "prune" | "tagopt") {
                     continue;
                 }
                 if attr == "mirror" {
-                    return Err(refuse_key("remote.*.mirror turns push into push --mirror and is refused"));
+                    let is_writing_op = matches!(
+                        op,
+                        "commit"
+                            | "push"
+                            | "merge_ff"
+                            | "worktree_add"
+                            | "apply_patch"
+                            | "delete_branch"
+                            | "delete_remote_branch"
+                            | "remove_worktree"
+                    );
+                    if is_writing_op {
+                        return Err(refuse_key("remote.*.mirror turns push into push --mirror and is refused for writing ops"));
+                    }
+                    continue;
                 }
                 if matches!(attr, "url" | "pushurl") {
                     if is_https_or_ssh_url(val, true) {
@@ -1086,6 +1196,12 @@ fn inspect_repo_config_inner(
                         let in_grant = grant_roots.iter().any(|w| remote_canon.starts_with(w));
                         if in_wt || in_cmd || in_grant {
                             return Err(refuse_key("local bare remote lies inside a worktree or ritual-writable path"));
+                        }
+                        // R8H2: refuse any `include.path` or `includeIf.*.path` in a
+                        // local bare remote's config, whether or not the target exists.
+                        let bare_includes = git_config_includes_via_git(cfg, &remote_canon.join("config"), deadline)?;
+                        if !bare_includes.is_empty() {
+                            return Err(refuse_key("includes are not allowed in a local bare remote's config"));
                         }
                         // Local push/fetch runs receive-pack/upload-pack on this host:
                         // check the bare repo's own config allowlist, `core.bare=true` (TL3),
@@ -1741,7 +1857,8 @@ pub(crate) fn commit_digest(
     let r = cfg.repos.get(name).ok_or_else(|| Fail::Denied(format!("unknown repository {name}")))?;
     let branch = arg(args, "branch")?;
     let internal_cap = deadline.is_none();
-    let bounded = Some(deadline.unwrap_or_else(|| Instant::now() + std::time::Duration::from_secs(15)));
+    let cap_15s = Instant::now() + std::time::Duration::from_secs(15);
+    let bounded = Some(deadline.map_or(cap_15s, |d| d.min(cap_15s)));
     let map_timeout = |e: Fail| match e {
         Fail::Exhausted(msg) if internal_cap => Fail::Failed(format!("git timeout: {msg}")),
         other => other,
@@ -2214,6 +2331,7 @@ impl Reagent for Git {
             }
         }
         let state_dir_cur = RO_INDEX_STATE_DIR.with(|c| c.borrow().clone());
+        let _op_guard = GitOpGuard::enter(name);
         let _ctx_guard = enter_git_run_context(auth_file_roots, state_dir_cur);
         let vetted_global = vetted_global_config_args(cfg, main, d);
         let _git_guard = ExtraGitArgsGuard::enter(Vec::new(), vetted_global);

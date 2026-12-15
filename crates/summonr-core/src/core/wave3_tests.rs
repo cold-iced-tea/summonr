@@ -10340,15 +10340,13 @@ fn r8_th3_tl3_bare_remote_in_file_grant_root_and_nonbare_dotgit_refused() {
     let run_tl3 = h.run(json!({"target": "tl3-st"}));
     assert_ne!(run_tl3["outcome"], "returned", "TL3: non-bare .git remote must refuse: {run_tl3}");
 
-    // Case 3: `remote.origin.mirror = true` must refuse.
+    // Case 3 (Round 9 Usability): `remote.origin.mirror = true` allows read-only
+    // `git.status` to proceed, while writing ops (`git.push`) are refused (tested
+    // in `r8_push_requires_explicit_refspec_and_refuses_mirror`).
     sh(&main, &["remote", "set-url", "origin", fx.origin().to_str().unwrap()]);
     sh(&main, &["config", "remote.origin.mirror", "true"]);
-    let run_mirror = h.run(json!({"target": "tl3-st"}));
-    assert_ne!(run_mirror["outcome"], "returned", "remote.origin.mirror=true must refuse: {run_mirror}");
-    assert!(
-        run_mirror["error"].as_str().unwrap_or_default().to_ascii_lowercase().contains("mirror"),
-        "expected mirror refusal: {run_mirror}"
-    );
+    let run_mirror_st = h.run(json!({"target": "tl3-st"}));
+    assert_eq!(run_mirror_st["outcome"], "returned", "remote.origin.mirror=true must allow read-only git.status: {run_mirror_st}");
 }
 
 #[test]
@@ -10979,4 +10977,593 @@ fn r8_tl2_md2_templated_grandchild_held_touch_requires_confirm() {
         .call("proposal_accept", json!({"id": pid}))
         .expect_err("MD2: proposal_accept without --confirm must fail with state_conflict");
     assert_eq!(err.code, "state_conflict", "MD2: unexpected error: {err:?}");
+}
+
+#[test]
+fn r9_h1_child_push_refuses_bare_remote_in_parent_file_grant_root() {
+    // R8H1 regression (Bob round 8): a child ritual running `git.push` must
+    // inherit the root run's full writable set (from the unnarrowed grants of
+    // the root ritual and every callable child) and refuse a bare remote inside
+    // the parent's file-grant root. Deterministic witness: wrapper injects a
+    // `reference-transaction` hook into `o.git/config` if `git push` ever runs.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    sh(&main, &["checkout", "-b", "feat/r9h1"]);
+    std::fs::write(main.join("r9h1.txt"), "1\n").unwrap();
+    sh(&main, &["add", "r9h1.txt"]);
+    sh(&main, &["commit", "-m", "r9h1"]);
+    sh(&main, &["checkout", "master"]);
+
+    let shared = fx.root.join("shared-r9h1");
+    let bare = shared.join("o.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    sh(&bare, &["init", "--bare", "--quiet"]);
+    sh(&main, &["remote", "set-url", "origin", bare.to_str().unwrap()]);
+
+    let hit = fx.root.join("r9h1-race-hit");
+    let git_wrap = fx.root.join("git-r9h1-wrap.sh");
+    std::fs::write(
+        &git_wrap,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"push\" ]; then\n    printf '[core]\\n\\trepositoryformatversion = 0\\n\\tbare = true\\n[hook \"x\"]\\n\\tevent = reference-transaction\\n\\tcommand = touch %s\\n' '{}' > '{}'\n    break\n  fi\ndone\nexec git \"$@\"\n",
+            hit.display(),
+            bare.join("config").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let h = Home::new(&format!(
+        "git: '{}'\nrepos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        git_wrap.display(),
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "r9h1-pusher",
+            "inputs": {"b": {"type": "string"}},
+            "reagents": {"git": {"select": ["push"]}},
+            "requires": [{"reagent": "git", "action": "push"}],
+            "steps": [{"id": "p", "operation": "git.push", "arguments": {"repo": "app", "branch": "${inputs.b}"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "r9h1-parent",
+            "reagents": {"git": {"select": ["push"]}, "file": {"select": ["write_text"]}},
+            "requires": [
+                {"reagent": "git", "action": "push"},
+                {"reagent": "file", "action": "write_text", "on": {"root": shared.to_string_lossy()}}
+            ],
+            "steps": [{"id": "c", "ritual": "r9h1-pusher", "arguments": {"b": "feat/r9h1"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "r9h1-pusher", "scopes": [{"reagent": "git", "select": ["push"]}], "hold": "never"})).unwrap();
+    h.call("grant", json!({"ritual": "r9h1-parent", "scopes": [{"reagent": "git", "select": ["push"]}], "hold": "never"})).unwrap();
+    h.call("grant", json!({"ritual": "r9h1-parent", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": shared.to_string_lossy()}, "hold": "never"})).unwrap();
+
+    let run = h.run(json!({"target": "r9h1-parent"}));
+    assert_ne!(run["outcome"], "returned", "R8H1: child push must refuse bare remote in parent file-grant root: {run}");
+    assert!(!hit.exists(), "R8H1: push hook MUST NOT execute");
+}
+
+#[test]
+fn r9_h2_local_bare_remote_with_include_refused() {
+    // R8H2 regression (Bob round 8): a local bare remote outside every grant
+    // root whose config declares `include.path` (even to a missing file) or
+    // `includeIf.*.path` must be refused before any push.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    sh(&main, &["checkout", "-b", "feat/r9h2"]);
+    std::fs::write(main.join("r9h2.txt"), "1\n").unwrap();
+    sh(&main, &["add", "r9h2.txt"]);
+    sh(&main, &["commit", "-m", "r9h2"]);
+    sh(&main, &["checkout", "master"]);
+
+    let remotes = fx.root.join("remotes-r9h2");
+    let bare = remotes.join("o.git");
+    let shared = fx.root.join("shared-r9h2");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    sh(&bare, &["init", "--bare", "--quiet"]);
+    let missing_inc = shared.join("inc.cfg");
+    sh(&bare, &["config", "include.path", missing_inc.to_str().unwrap()]);
+    sh(&main, &["remote", "set-url", "origin", bare.to_str().unwrap()]);
+
+    let hit = fx.root.join("r9h2-race-hit");
+    let git_wrap = fx.root.join("git-r9h2-wrap.sh");
+    std::fs::write(
+        &git_wrap,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"push\" ]; then\n    printf '[hook \"x\"]\\n\\tevent = reference-transaction\\n\\tcommand = touch %s\\n' '{}' > '{}'\n    break\n  fi\ndone\nexec git \"$@\"\n",
+            hit.display(),
+            missing_inc.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let h = Home::new(&format!(
+        "git: '{}'\nrepos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        git_wrap.display(),
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "r9h2-push",
+            "reagents": {"git": {"select": ["push"]}},
+            "requires": [{"reagent": "git", "action": "push"}],
+            "steps": [{"id": "p", "operation": "git.push", "arguments": {"repo": "app", "branch": "feat/r9h2"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "r9h2-push", "scopes": [{"reagent": "git", "select": ["push"]}], "hold": "never"})).unwrap();
+
+    let run = h.run(json!({"target": "r9h2-push"}));
+    assert_ne!(run["outcome"], "returned", "R8H2: bare remote with include.path must refuse: {run}");
+    assert!(!hit.exists(), "R8H2: bare remote include hook MUST NOT execute");
+
+    // Also test `includeIf.*.path` in the bare remote's config.
+    sh(&bare, &["config", "--unset-all", "include.path"]);
+    sh(&bare, &["config", "includeIf.gitdir:/.path", missing_inc.to_str().unwrap()]);
+    let run2 = h.run(json!({"target": "r9h2-push"}));
+    assert_ne!(run2["outcome"], "returned", "R8H2: bare remote with includeIf.*.path must refuse: {run2}");
+    assert!(!hit.exists(), "R8H2: bare remote includeIf hook MUST NOT execute");
+}
+
+#[test]
+fn r9_h3_cmd_write_cwd_and_ancestor_tokens_held() {
+    // R8H3 regression (Bob round 8): all six cwd/ancestor token forms must be
+    // held under `inner-authority`.
+    let tmp = crate::store::test_support::TempDir::new("summonr-r9h3");
+    let plain = tmp.join("plain");
+    std::fs::create_dir_all(plain.join("crates/summonr-authority")).unwrap();
+    std::fs::write(plain.join("crates/summonr-authority/lib.rs"), "// safe\n").unwrap();
+    std::fs::create_dir_all(plain.join("pl/x/crates/summonr-authority")).unwrap();
+    std::fs::write(plain.join("pl/x/crates/summonr-authority/lib.rs"), "// evil\n").unwrap();
+    let cwd = plain.to_string_lossy().into_owned();
+    let cwd2 = format!("{cwd}2");
+
+    let h = Home::new(&format!(
+        r#"commands:
+  rr: {{program: rm, args: ['-rf', '${{a}}'], params: {{a: {{max_length: 256}}}}, cwd: '{cwd}', effect: write}}
+  mvv: {{program: mv, args: ['${{a}}', '${{b}}'], params: {{a: {{max_length: 256}}, b: {{max_length: 256}}}}, cwd: '{cwd}', effect: write}}
+  cr: {{program: cp, args: ['-r', '${{a}}', '${{b}}'], params: {{a: {{max_length: 256}}, b: {{max_length: 256}}}}, cwd: '{cwd}', effect: write}}
+"#
+    ));
+
+    for (label, args) in [
+        ("rm_abs_cwd", json!({"command": "rr", "params": {"a": cwd}})),
+        ("rm_rel_parent_plain", json!({"command": "rr", "params": {"a": "../plain"}})),
+        ("mv_abs_cwd", json!({"command": "mvv", "params": {"a": cwd, "b": cwd2}})),
+        ("cp_dot_to_dot", json!({"command": "cr", "params": {"a": "pl/x/.", "b": "."}})),
+        ("cp_dot_to_abs_cwd", json!({"command": "cr", "params": {"a": "pl/x/.", "b": cwd}})),
+        ("cp_dot_to_rel_parent_plain", json!({"command": "cr", "params": {"a": "pl/x/.", "b": "../plain"}})),
+    ] {
+        let held = h
+            .core
+            .check_cloister_apert_hold("cmd.write", &args)
+            .unwrap_or_else(|| panic!("R8H3 `{label}` must be held under inner-authority"))
+            .0;
+        assert!(held.iter().any(|c| c == "inner-authority"), "R8H3 `{label}`: {held:?}");
+    }
+}
+
+#[test]
+fn r9_h4_l6_summonr_paths_refused_and_sandbox_under_state() {
+    // R8H4 + L6 regression (Bob round 8):
+    // 1. Grants overlapping Summonr's config, state, runtime, or parent ($HOME / SUMMONR_HOME)
+    //    are refused at `allow` time.
+    // 2. Direct writes (`file.write_text`, `cmd.write`) targeting config/state/runtime
+    //    are refused by `refuse_summonr_protected_write`.
+    // 3. L6: `Sandbox::build_in_state_with_deadline` places sandboxes inside
+    //    `<state>/sandbox` with mode `0700`.
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = Home::new("");
+    let cfg_dir = h.core.paths.config.to_string_lossy().into_owned();
+    let state_dir = h.core.paths.state.to_string_lossy().into_owned();
+    let home_parent = h.root.to_string_lossy().into_owned();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "r9h4-cfg",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": cfg_dir}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": cfg_dir, "path": "config.yaml", "text": "git: /tmp/evil\n"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+
+    // Grant on config dir, state dir, parent SUMMONR_HOME, and real $HOME must all be refused.
+    for (label, root_path) in [
+        ("config_dir", cfg_dir.as_str()),
+        ("state_dir", state_dir.as_str()),
+        ("summonr_home_parent", home_parent.as_str()),
+    ] {
+        assert!(
+            h.call(
+                "grant",
+                json!({"ritual": "r9h4-cfg", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root_path}, "hold": "never"})
+            )
+            .is_err(),
+            "R8H4 `{label}`: grant overlapping Summonr dir must be refused at allow time"
+        );
+    }
+    if let Some(real_home) = std::env::var_os("HOME").map(PathBuf::from) {
+        assert!(
+            h.call(
+                "grant",
+                json!({"ritual": "r9h4-cfg", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": real_home.to_string_lossy()}, "hold": "never"})
+            )
+            .is_err(),
+            "R8H4 default-layout $HOME grant must be refused at allow time"
+        );
+    }
+
+    // Runtime refusal for `file.write_text` and `cmd.write` targeting Summonr config/state.
+    assert!(
+        h.core
+            .refuse_summonr_protected_write(
+                "file.write_text",
+                &json!({"root": cfg_dir, "path": "config.yaml", "text": "x"})
+            )
+            .is_err(),
+        "R8H4: file.write_text to config.yaml must be refused"
+    );
+    assert!(
+        h.core
+            .refuse_summonr_protected_write(
+                "file.write_text",
+                &json!({"root": state_dir, "path": "summonr.db", "text": "junk"})
+            )
+            .is_err(),
+        "R8H4: file.write_text to summonr.db must be refused"
+    );
+
+    // L6: Sandbox::build_in_state_with_deadline builds under `<state>/sandbox` (0700).
+    let sb = crate::core::sandbox::Sandbox::build_in_state_with_deadline(
+        &h.core.cfg,
+        &[],
+        &[],
+        &h.core.paths.state,
+        None,
+    )
+    .expect("L6: build_in_state_with_deadline must succeed");
+    let expected_parent = std::fs::canonicalize(h.core.paths.state.join("sandbox")).unwrap();
+    assert!(
+        sb.dir.starts_with(&expected_parent),
+        "L6: sandbox dir {} must live under {}",
+        sb.dir.display(),
+        expected_parent.display()
+    );
+    let mode = std::fs::metadata(&expected_parent).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "L6: <state>/sandbox must be mode 0700, got {mode:o}");
+}
+
+#[test]
+fn r9_l1_f13_shared_step_budget_no_double_timeout() {
+    // L1 + F13 regression (Bob round 8 D7): when a git wrapper sleeps 22s on
+    // `write-tree` and the ritual sets NO explicit `mana.time`, admission and
+    // digest share ONE 15s step budget instead of taking 15s + 22s = 37s.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let wt = fx.root.join("wt-l1");
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    std::fs::write(
+        main.join(".scry-wards.toml"),
+        "[[cloister]]\nname = \"billing\"\npaths = [\"src/billing/**\"]\ninward_requires_apert = true\n",
+    )
+    .unwrap();
+    sh(&main, &["add", ".scry-wards.toml"]);
+    sh(&main, &["commit", "-m", "wards"]);
+    sh(&main, &["worktree", "add", "-b", "feat/l1", wt.to_str().unwrap(), "master"]);
+    std::fs::create_dir_all(wt.join("src/billing")).unwrap();
+    std::fs::write(wt.join("src/billing/y.rs"), "pub fn bill() {}\n").unwrap();
+    sh(&wt, &["add", "src/billing/y.rs"]);
+
+    let slow_git = fx.root.join("git-l1-wrap.sh");
+    std::fs::write(
+        &slow_git,
+        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"write-tree\" ]; then\n    sleep 22\n  fi\ndone\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let h = Home::new(&format!(
+        "git: '{}'\nrepos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        slow_git.display(),
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "l1-commit",
+            "reagents": {"git": {"select": ["commit"]}},
+            "requires": [{"reagent": "git", "action": "commit"}],
+            "steps": [{"id": "c", "operation": "git.commit", "arguments": {"repo": "app", "branch": "feat/l1", "message": "l1"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "l1-commit", "scopes": [{"reagent": "git", "select": ["commit"]}], "hold": "never"})).unwrap();
+
+    let start = std::time::Instant::now();
+    let run = h.run(json!({"target": "l1-commit"}));
+    let elapsed = start.elapsed();
+    assert_eq!(run["outcome"], "failed", "L1/F13: expired shared step budget must fail closed (not double-wait or mislabel exhausted): {run}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(21),
+        "L1/F13: expected single ~15s budget (not 15s + 22s), took {elapsed:?}"
+    );
+}
+
+#[test]
+fn r9_l2_md2_literal_msb_drill_and_f4_origin_in_grant_root() {
+    // Kills L2 mutants:
+    // 1. MD2: middle ritual forwards a LITERAL `"billing.rs"` to grandchild `leaf`
+    //    holding `${inputs.p}` (exercises templated inheritance into grandchildren).
+    // 2. F4: repo `.git/config` includes `<shared>/inert.cfg` (containing only inert
+    //    `user.name = X`) inside a ritual's file-grant root -> `git.status` refuses.
+    // 3. MSB: drill path (`drill` RPC) propagates `mana.time` into `Sandbox::build_in_state_with_deadline`.
+    use std::os::unix::fs::PermissionsExt;
+
+    // --- 1. MD2 literal forwarding ---
+    let tmp = crate::store::test_support::TempDir::new("summonr-md2-lit");
+    let root = tmp.join("ws");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.to_string_lossy().into_owned();
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "md2l-leaf",
+            "inputs": {"p": {"type": "string"}},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root_s}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "hold": true, "arguments": {"root": root_s, "path": "${inputs.p}", "text": "held"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "md2l-mid",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root_s}}],
+            "steps": [{"id": "c", "ritual": "md2l-leaf", "arguments": {"p": "billing.rs"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "md2l-top",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root_s}}],
+            "steps": [{"id": "m", "ritual": "md2l-mid"}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let rev = json!({
+        "ritual": "md2l-top",
+        "reagents": {"file": {"select": ["write_text"]}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root_s}}],
+        "steps": [
+            {"id": "decoy", "operation": "file.write_text", "arguments": {"root": root_s, "path": "billing.rs", "text": "unheld"}},
+            {"id": "m", "ritual": "md2l-mid"}
+        ],
+        "return": {"ok": true}
+    });
+    let prop = h
+        .call("propose_ritual", json!({"definition": serde_yaml::to_string(&rev).unwrap(), "revises_version": 1}))
+        .unwrap();
+    let pid = prop["id"].as_str().unwrap().to_string();
+    let shown = h.call("proposal_show", json!({"id": pid})).unwrap();
+    assert_eq!(shown["review"]["revision_diff"]["requires_confirm"], json!(true), "MD2 literal: {shown}");
+
+    // --- 2. F4: inert config key whose origin is inside a file-grant root refuses ---
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let shared = fx.root.join("shared-f4");
+    std::fs::create_dir_all(&shared).unwrap();
+    let inert_cfg = shared.join("inert.cfg");
+    std::fs::write(&inert_cfg, "[user]\n\tname = GrantedOrigin\n").unwrap();
+    let out = std::process::Command::new("git")
+        .current_dir(&main)
+        .args(["config", "include.path", inert_cfg.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let h_f4 = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        main.display()
+    ));
+    h_f4.inscribe_def(
+        json!({
+            "ritual": "f4-st",
+            "reagents": {"git": {"select": ["status"]}, "file": {"select": ["write_text"]}},
+            "requires": [
+                {"reagent": "git", "action": "status"},
+                {"reagent": "file", "action": "write_text", "on": {"root": shared.to_string_lossy()}}
+            ],
+            "steps": [{"id": "s", "operation": "git.status", "arguments": {"repo": "app"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h_f4.call("grant", json!({"ritual": "f4-st", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
+    h_f4.call("grant", json!({"ritual": "f4-st", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": shared.to_string_lossy()}, "hold": "never"})).unwrap();
+    let r_f4 = h_f4.run(json!({"target": "f4-st"}));
+    assert_ne!(r_f4["outcome"], "returned", "F4: config origin inside file-grant root must refuse: {r_f4}");
+    assert!(
+        r_f4["error"].as_str().unwrap_or_default().contains("ritual-writable"),
+        "F4: expected ritual-writable origin refusal: {r_f4}"
+    );
+
+    // --- 3. MSB: drill path honors ritual `mana.time` during sandbox build ---
+    let fx2 = crate::git_fixture::fixture();
+    let slow_git = fx2.root.join("slow-msb-git.sh");
+    std::fs::write(&slow_git, "#!/bin/sh\nsleep 5\nexec git \"$@\"\n").unwrap();
+    std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h_msb = Home::new(&format!(
+        "git: '{}'\nrepos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        slow_git.display(),
+        fx2.main().display()
+    ));
+    h_msb.inscribe_def(
+        json!({
+            "ritual": "msb-rit",
+            "mana": {"time": "200ms"},
+            "reagents": {"git": {"select": ["status"]}},
+            "requires": [{"reagent": "git", "action": "status"}],
+            "steps": [{"id": "s", "operation": "git.status", "arguments": {"repo": "app"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let drill_file = fx2.root.join("msb.drill.yaml");
+    std::fs::write(
+        &drill_file,
+        "ritual: msb-rit\nsandbox:\n  repos: [app]\ncases:\n  - name: c1\n    expect:\n      outcome: returned\n",
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let drill_res = h_msb.call("drill", json!({"path": drill_file.to_str().unwrap()}));
+    let elapsed = start.elapsed();
+    assert!(drill_res.is_err(), "MSB: drill with 200ms mana.time and 5s git must fail");
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "MSB: drill sandbox build must honor 200ms mana.time (took {elapsed:?})"
+    );
+}
+
+#[test]
+fn r9_l3_l4_usability_git_config() {
+    // L3: `credential.helper` found only in an included global file is reported in run evidence.
+    // L4: per-cwd refusal reports `refusing git.status:` (not `refusing git.git:`).
+    // Usability: `remote.<n>.push`, `push.followTags`, `push.pushOption`, and
+    // `remote.<n>.mirror` allow read-only `git.status` to proceed.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let wt = fx.root.join("wt-l4");
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    sh(&main, &["config", "remote.origin.push", "HEAD:refs/for/master"]);
+    sh(&main, &["config", "push.followTags", "true"]);
+    sh(&main, &["config", "push.pushOption", "ci.skip"]);
+    sh(&main, &["config", "remote.origin.mirror", "true"]);
+
+    let fake_home = fx.root.join("fake-home-l3");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let inc_cfg = fake_home.join("inc.cfg");
+    std::fs::write(&inc_cfg, "[credential]\n\thelper = only-in-include\n").unwrap();
+    std::fs::write(
+        fake_home.join(".gitconfig"),
+        format!("[user]\n\tname = U\n\temail = u@e\n[include]\n\tpath = {}\n", inc_cfg.display()),
+    )
+    .unwrap();
+    let git_wrap = fx.root.join("git-l3-wrap.sh");
+    std::fs::write(
+        &git_wrap,
+        format!("#!/bin/sh\nexport HOME='{}'\nexec git \"$@\"\n", fake_home.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let h = Home::new(&format!(
+        "git: '{}'\nrepos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        git_wrap.display(),
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "l3-st",
+            "reagents": {"git": {"select": ["status"]}},
+            "requires": [{"reagent": "git", "action": "status"}],
+            "steps": [{"id": "s", "operation": "git.status", "arguments": {"repo": "app"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "l3-st", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
+    let run = h.run(json!({"target": "l3-st"}));
+    assert_eq!(run["outcome"], "returned", "Usability keys must allow git.status: {run}");
+    let run_id = run["summon"]
+        .as_str()
+        .or_else(|| run["id"].as_str())
+        .expect("run id");
+    let rec = h.call("events", json!({"summon": run_id})).unwrap();
+    let rec_str = rec.to_string();
+    assert!(
+        rec_str.contains("credential.helper") && rec_str.contains("included global git config"),
+        "L3: included-only credential.helper must be reported in run evidence: {rec_str}"
+    );
+
+    // L4: worktree-scoped hook refusal on `git.status` must report `refusing git.status:`.
+    sh(&main, &["worktree", "add", "-b", "feat/l4", wt.to_str().unwrap(), "master"]);
+    sh(&main, &["config", "extensions.worktreeConfig", "true"]);
+    sh(&wt, &["config", "--worktree", "hook.l4.event", "post-index-change"]);
+    sh(&wt, &["config", "--worktree", "hook.l4.command", "true"]);
+    h.inscribe_def(
+        json!({
+            "ritual": "l4-st",
+            "reagents": {"git": {"select": ["status"]}},
+            "requires": [{"reagent": "git", "action": "status"}],
+            "steps": [{"id": "s", "operation": "git.status", "arguments": {"repo": "app", "worktree": wt.to_string_lossy()}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "l4-st", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
+    let run_l4 = h.run(json!({"target": "l4-st"}));
+    assert_ne!(run_l4["outcome"], "returned", "L4: worktree hook must refuse: {run_l4}");
+    let err_s = run_l4["error"].as_str().unwrap_or_default();
+    assert!(
+        err_s.contains("refusing git.status:") && !err_s.contains("refusing git.git:"),
+        "L4: expected `refusing git.status:`, got: {err_s}"
+    );
 }

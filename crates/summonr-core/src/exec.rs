@@ -302,6 +302,10 @@ pub struct Run {
     pub selected: Arc<Mutex<HashSet<String>>>,
     pub cancel: Arc<AtomicBool>,
     pub grants: Arc<Vec<Grant>>,
+    /// R8H1: one writable set per root run, computed from the unnarrowed grants
+    /// of the root ritual and every ritual it can transitively call, passed
+    /// unchanged into every child `Run`.
+    pub writable_roots: Arc<Vec<std::path::PathBuf>>,
     pub depth: u32,
     pub io: Arc<dyn Io>,
     pub models_used: Arc<Mutex<BTreeSet<String>>>,

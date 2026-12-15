@@ -1294,3 +1294,66 @@
         );
     }
 
+    #[test]
+    fn r9_l2_f12_run_git_proc_enforces_push_refspec() {
+        if !git_available() {
+            return;
+        }
+        // Kills F12: `run_git_proc` itself must call `validate_push_args` and
+        // refuse a push without an explicit refspec before spawning git.
+        let f = fixture();
+        let err = run_git_proc(
+            &f.cfg,
+            &["push", "origin"],
+            &f.main(),
+            None,
+            proc::OutputPolicy::Unbounded,
+            None,
+            None,
+        )
+        .expect_err("F12: run_git_proc must refuse `git push origin` without refspec");
+        assert!(
+            matches!(err, Fail::Invalid(ref m) if m.contains("refspec")),
+            "F12: expected Fail::Invalid mentioning refspec, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn r9_l2_mdl_commit_digest_none_deadline_bounded() {
+        if !git_available() {
+            return;
+        }
+        // Kills MDL: `commit_digest(..., None)` must apply its internal 15s cap
+        // rather than hanging when a slow git wrapper sleeps > 15s on `write-tree`.
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        std::fs::write(f.feature().join("mdl.txt"), "staged\n").unwrap();
+        sh(&f.feature(), &["add", "mdl.txt"]);
+        let slow_git = f.root.join("slow-mdl-git.sh");
+        std::fs::write(
+            &slow_git,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"write-tree\" ]; then\n    sleep 22\n  fi\ndone\nexec git \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = f.cfg.clone();
+        cfg.git = Some(slow_git.to_string_lossy().into_owned());
+        let start = Instant::now();
+        let err = commit_digest(
+            Some(&cfg),
+            &json!({"repo": "demo", "branch": "feature"}),
+            None,
+        )
+        .expect_err("MDL: commit_digest with None deadline must time out under 15s internal cap");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "MDL: commit_digest took {elapsed:?}, expected ~15s internal cap"
+        );
+        assert!(
+            format!("{err:?}").to_ascii_lowercase().contains("timeout")
+                || matches!(err, Fail::Failed(_) | Fail::Exhausted(_)),
+            "MDL: unexpected error: {err:?}"
+        );
+    }
+

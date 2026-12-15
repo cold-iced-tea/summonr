@@ -224,6 +224,7 @@ impl Sandbox {
     }
 
     /// Like [`Sandbox::build`], propagating the drill's run deadline (TL4).
+    #[cfg(test)]
     pub fn build_with_deadline(
         cfg: &Config,
         repos: &[String],
@@ -231,6 +232,24 @@ impl Sandbox {
         deadline: Option<std::time::Instant>,
     ) -> Result<Sandbox, RpcErr> {
         Self::build_in(cfg, repos, roots, &std::env::temp_dir(), deadline)
+    }
+
+    /// L6 + TL4: Build a drill sandbox inside `<state_dir>/sandbox` (mode 0700),
+    /// protected from ritual writes by R8H4, propagating the drill's run deadline.
+    pub fn build_in_state_with_deadline(
+        cfg: &Config,
+        repos: &[String],
+        roots: &[String],
+        state_dir: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Sandbox, RpcErr> {
+        let parent = state_dir.join("sandbox");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&parent)
+            .map_err(fs_error)?;
+        Self::build_in(cfg, repos, roots, &parent, deadline)
     }
 
     fn build_in(

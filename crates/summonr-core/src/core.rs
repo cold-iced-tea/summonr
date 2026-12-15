@@ -229,6 +229,9 @@ pub struct Resolved {
     pub model: Option<String>,
     pub settings: BTreeMap<String, Value>,
     pub grants: Vec<Grant>,
+    /// R8H1: union of all writable roots across the unnarrowed grants of the
+    /// root ritual and every ritual it can transitively call.
+    pub(crate) writable_roots: Vec<PathBuf>,
     pub missing: Vec<Grant>,
     pub paused_grants: Vec<Grant>,
     pub effects: Vec<Effect>,

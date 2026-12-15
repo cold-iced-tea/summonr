@@ -155,6 +155,35 @@ pub fn resolve_env(
     Ok(out)
 }
 
+/// Runtime hardening for an allowlisted `cmd.write` (MS2 + MS3):
+/// refuses any symlink in `cwd` or bound tokens and scrubs the child env.
+fn finalize_allowlisted_write(prepared: &mut Prepared) -> Result<(), Fail> {
+    let cwd_path = Path::new(&prepared.cfg.cwd);
+    if path_has_symlink_component(cwd_path, ".") {
+        return Err(Fail::Denied(format!(
+            "refusing cmd.write `{}`: cwd `{}` traverses a symlink",
+            prepared.name, prepared.cfg.cwd
+        )));
+    }
+    for tok in &prepared.args {
+        let candidate = if let Some((_, rhs)) = tok.split_once('=') {
+            if tok.starts_with('-') { rhs } else { tok.as_str() }
+        } else if tok.starts_with('-') {
+            continue;
+        } else {
+            tok.as_str()
+        };
+        if !candidate.is_empty() && path_has_symlink_component(cwd_path, candidate) {
+            return Err(Fail::Denied(format!(
+                "refusing cmd.write `{}`: bound token `{candidate}` traverses a symlink",
+                prepared.name
+            )));
+        }
+    }
+    prepared.launch.env = Some(scrub_allowlisted_env(prepared.launch.env.take()));
+    Ok(())
+}
+
 fn prepare_command<'a>(
     cfg: &'a Config,
     tool: &str,
@@ -386,6 +415,11 @@ fn all_components_root_immutable(_path: &Path) -> bool {
     true
 }
 
+fn is_forbidden_multicall_basename(canon_base: &str) -> bool {
+    let cb_l = canon_base.to_ascii_lowercase();
+    cb_l == "busybox" || cb_l == "toybox" || cb_l.contains("busybox") || cb_l.contains("toybox")
+}
+
 /// Resolve `prog` to `(canonical_path, allowlisted_arg0)` iff it satisfies
 /// Round 8 TM1:
 /// - `basename(configured)` MUST equal an allowlisted non-interpreting name.
@@ -432,8 +466,7 @@ pub fn resolve_allowlisted_token_binding_program(
         let Some(canon_base) = canon.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let cb_l = canon_base.to_ascii_lowercase();
-        if cb_l == "busybox" || cb_l == "toybox" || cb_l.contains("busybox") || cb_l.contains("toybox") {
+        if is_forbidden_multicall_basename(canon_base) {
             return None;
         }
         let Ok(meta) = std::fs::metadata(&canon) else {
@@ -749,28 +782,7 @@ impl Reagent for Cmd {
                             format!("resource state for command `{cmd_name}` changed after its petition was filed"))?;
                     }
                     if is_allowlisted_token_binding_program(&cmd_cfg.program) {
-                        let cwd_path = Path::new(&cmd_cfg.cwd);
-                        if path_has_symlink_component(cwd_path, ".") {
-                            return Err(Fail::Denied(format!(
-                                "refusing cmd.write `{cmd_name}`: cwd `{}` traverses a symlink",
-                                cmd_cfg.cwd
-                            )));
-                        }
-                        for tok in &prepared.args {
-                            let candidate = if let Some((_, rhs)) = tok.split_once('=') {
-                                if tok.starts_with('-') { rhs } else { tok.as_str() }
-                            } else if tok.starts_with('-') {
-                                continue;
-                            } else {
-                                tok.as_str()
-                            };
-                            if !candidate.is_empty() && path_has_symlink_component(cwd_path, candidate) {
-                                return Err(Fail::Denied(format!(
-                                    "refusing cmd.write `{cmd_name}`: bound token `{candidate}` traverses a symlink"
-                                )));
-                            }
-                        }
-                        prepared.launch.env = Some(scrub_allowlisted_env(prepared.launch.env.take()));
+                        finalize_allowlisted_write(&mut prepared)?;
                     }
                 }
                 let started = Instant::now();
@@ -1308,5 +1320,67 @@ commands:
             format!("{err:?}").to_ascii_lowercase().contains("symlink"),
             "MS2: expected symlink refusal, got {err:?}"
         );
+    }
+
+    #[test]
+    fn r9_l2_ms3_f7_f8_call_site_scrub_arg0_and_busybox() {
+        // Kills F8: busybox and toybox basenames are forbidden.
+        assert!(is_forbidden_multicall_basename("busybox"));
+        assert!(is_forbidden_multicall_basename("toybox"));
+        assert!(is_forbidden_multicall_basename("busybox-static"));
+        assert!(!is_forbidden_multicall_basename("coreutils"));
+        assert!(!is_forbidden_multicall_basename("touch"));
+
+        // Kills F7: `Prepared::run` forces `argv[0]` to the allowlisted name
+        // even when the configured path is `/usr/bin/../bin/cat`.
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/usr/bin/../bin/cat").exists() {
+            let tmp = summonr_test_support::TempDir::new("summonr-f7");
+            let yaml = format!(
+                "commands:\n  c:\n    program: /usr/bin/../bin/cat\n    args: ['/proc/self/cmdline']\n    cwd: '{}'\n    effect: read\n",
+                tmp.display()
+            );
+            let cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+            let grants = vec![reagent::need("cmd", "read", &[("command", "c")], &[])];
+            let selected = Mutex::new(HashSet::new());
+            let auth = Authority {
+                grants: &grants,
+                deadline: None,
+                on_item: None,
+                selected: &selected,
+                expected_digest: None,
+                config: Some(&cfg),
+                summon_id: None,
+                floor: None,
+            };
+            let out = Cmd
+                .call(None, "read", &json!({"command": "c"}), &auth)
+                .expect("F7: /usr/bin/../bin/cat must succeed");
+            let stdout = out["stdout"].as_str().unwrap_or_default();
+            let argv0 = stdout.split('\0').next().unwrap_or_default();
+            assert_eq!(argv0, "cat", "F7: argv[0] must be forced to `cat`, got `{argv0}`");
+        }
+
+        // Kills MS3 call site: `finalize_allowlisted_write` (invoked by `Cmd::call`
+        // for every allowlisted `cmd.write`) scrubs `prepared.launch.env`.
+        let tmp = summonr_test_support::TempDir::new("summonr-ms3-call");
+        let yaml_ms3 = format!(
+            "commands:\n  tp:\n    program: touch\n    args: ['out.txt']\n    cwd: '{}'\n    effect: write\n",
+            tmp.display()
+        );
+        let cfg_ms3: Config = serde_yaml::from_str(&yaml_ms3).unwrap();
+        let args_ms3 = json!({"command": "tp"});
+        let mut prepared = prepare_command(&cfg_ms3, "write", &args_ms3).unwrap();
+        prepared.launch.env = Some(vec![
+            ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+            ("PATH".into(), "/tmp/evil-bin".into()),
+        ]);
+        finalize_allowlisted_write(&mut prepared).unwrap();
+        let scrubbed = prepared.launch.env.expect("MS3: scrubbed env must be Some");
+        let map: std::collections::BTreeMap<String, String> = scrubbed.into_iter().collect();
+        assert!(!map.contains_key("LD_PRELOAD"), "MS3 call site: LD_PRELOAD must be stripped");
+        assert_eq!(map.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(map.get("LANG").map(String::as_str), Some("C"));
+        assert_eq!(map.get("LC_ALL").map(String::as_str), Some("C"));
     }
 }

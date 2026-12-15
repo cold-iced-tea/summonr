@@ -226,11 +226,14 @@ fn held_git_push_does_not_follow_annotated_tags() {
     let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
     h.inscribe_def(held_tool("git.push", json!({"repo":"demo","branch":"feature"})), false);
     h.call("grant", json!({"ritual":"held-tool","scopes":[{"reagent":"git","select":["push"]}],"hold":"never"})).unwrap();
-    // Round 7 allowlist refuses unlisted `push.followtags` before pushing, so
-    // neither the branch nor the unreviewed annotated tag is pushed.
+    // Round 9 Usability: `push.followTags` is inert because every `git push`
+    // passes `--no-follow-tags` and an explicit refspec, so the push is held
+    // normally and permitting it pushes the branch without pushing the tag.
     let run = h.run(json!({"target":"held-tool"}));
-    assert_eq!(run["outcome"], "failed", "{run}");
-    assert!(run["error"].as_str().unwrap_or_default().to_ascii_lowercase().contains("push.followtags"), "{run}");
+    assert_eq!(run["outcome"], "held", "{run}");
+    let pid = run["held"][0].as_str().unwrap();
+    let out = permit(&h, pid);
+    assert_eq!(out["decided"][0]["status"], "applied", "{out}");
     assert!(sh(&f.origin(), &["for-each-ref", "--format=%(refname)", "refs/tags"]).is_empty());
 }
 
@@ -382,7 +385,12 @@ fn held_gh_merge_refuses_advanced_base_sha() {
 }
 
 fn unbound_cmd_home() -> Home {
-    Home::new("commands:\n  poke: {program: /bin/true, cwd: /tmp, effect: write}\n")
+    let cwd = std::env::temp_dir().join("summonr-test-poke-cwd");
+    let _ = std::fs::create_dir_all(&cwd);
+    Home::new(&format!(
+        "commands:\n  poke: {{program: /bin/true, cwd: '{}', effect: write}}\n",
+        cwd.display()
+    ))
 }
 
 #[test]
