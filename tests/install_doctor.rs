@@ -347,7 +347,7 @@ fn recovery_marker_blocks_readonly_db_opens_and_client_start_locks() {
     sqlite_at_schema(&home.join("state/summonr.db"), version_json(&home)["schema"].as_i64().unwrap() as i32);
     let ritual = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rituals/classify-message.yaml");
     let shm = home.join("state/summonr.db-shm");
-    let start_lock = home.join("state/core.start.lock");
+    let start_lock = home.join("core.start.lock");
     let core_log = home.join("state/core.log");
     // Plant the recovery-intent marker.
     std::fs::write(home.join(".summonr-recovery-in-progress"), r#"{"phase":"switching"}"#).unwrap();
@@ -418,4 +418,21 @@ fn ambiguous_or_mid_transition_home_is_refused_without_creating_db_or_key() {
     assert_ne!(code, 0, "{body}");
     assert!(body["error"]["message"].as_str().unwrap_or("").contains("half-migrated home"), "{body}");
     assert!(!home3.join("current/state/summonr.db").exists());
+
+    // 4. M3: current/state without current/config refuses without minting core.key.
+    let home4 = CliHome::new("summonr-r6-m3-state-only");
+    std::fs::create_dir_all(home4.join("current/state")).unwrap();
+    sqlite_at_schema(&home4.join("current/state/summonr.db"), 20);
+    let (code, body) = home4.run_json(&["identity"]);
+    assert_ne!(code, 0, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("").contains("half-migrated home"), "{body}");
+    assert!(!home4.join("current/config/core.key").exists(), "must not mint core.key on half-migrated home");
+
+    // 5. M3 reverse: current/config without current/state refuses without creating DB.
+    let home5 = CliHome::new("summonr-r6-m3-config-only");
+    std::fs::create_dir_all(home5.join("current/config")).unwrap();
+    let (code, body) = home5.run_json(&["identity"]);
+    assert_ne!(code, 0, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("").contains("half-migrated home"), "{body}");
+    assert!(!home5.join("current/state/summonr.db").exists());
 }

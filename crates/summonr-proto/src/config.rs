@@ -65,12 +65,11 @@ impl Paths {
         self.state.join("core.lock")
     }
 
-    /// Cold-start serialization lock path.
+    /// Cold-start serialization lock path: one fixed path (`<home>/core.start.lock`)
+    /// for both flat and generation layouts.
     pub fn start_lock_path(&self) -> PathBuf {
-        if self.is_generation_layout() {
-            if let Some(h) = self.home() {
-                return h.join("core.start.lock");
-            }
+        if let Some(h) = self.home() {
+            return h.join("core.start.lock");
         }
         self.state.join("core.start.lock")
     }
@@ -1577,5 +1576,27 @@ mod whet_tests {
             zero_cached.cost_microusd_with_cache(1000, 500, 1000),
             Ok(1500)
         );
+    }
+
+    #[test]
+    fn flat_and_generation_homes_use_fixed_lock_and_start_lock_paths() {
+        let home = PathBuf::from("/tmp/summonr-lock-test");
+        let flat = Paths {
+            runtime: home.join("run"),
+            state: home.join("state"),
+            config: home.join("config"),
+        };
+        assert!(!flat.is_generation_layout());
+        assert_eq!(flat.lock_path(), home.join("core.lock"));
+        assert_eq!(flat.start_lock_path(), home.join("core.start.lock"));
+
+        let gen = Paths {
+            runtime: home.join("run"),
+            state: home.join("current/state"),
+            config: home.join("current/config"),
+        };
+        assert!(gen.is_generation_layout());
+        assert_eq!(gen.lock_path(), home.join("core.lock"));
+        assert_eq!(gen.start_lock_path(), home.join("core.start.lock"));
     }
 }

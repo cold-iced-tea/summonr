@@ -91,12 +91,12 @@ fn resolve_paths_from_env(
             ));
         }
         let (state, config) = if has_current {
-            if !current.join("state").is_dir() {
+            if !current.join("state").is_dir() || !current.join("config").is_dir() {
                 return Err(crate::rpc::RpcErr::new(
                     "backend_unavailable",
                     8,
                     format!(
-                        "half-migrated home {}: {} exists without current/state; refusing to create a fresh DB",
+                        "half-migrated home {}: {} must contain both current/state and current/config; refusing to create a fresh DB or key",
                         h.display(),
                         current.display()
                     ),

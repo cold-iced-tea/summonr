@@ -687,7 +687,7 @@ mod tests {
         let log = paths.state.join("core.log");
 
         // Case 1: another starter holds `core.start.lock`.
-        let start_guard = summonr_core::util::try_lock_file(&paths.state.join("core.start.lock"), true)
+        let start_guard = summonr_core::util::try_lock_file(&paths.start_lock_path(), true)
             .unwrap()
             .expect("acquired start lock");
         let Err(err) = connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) else {
