@@ -186,6 +186,8 @@ pub struct Core {
     pub(crate) last_refusal: Mutex<Option<String>>,
     /// Rate limiter for unauthenticated signed-request refusal audit/stderr logs.
     pub(crate) refusal_limiter: Mutex<signed::RefusalLimiter>,
+    /// Live signed-request nonces per key (see `signed::NonceCounts`).
+    pub(crate) nonce_counts: Mutex<signed::NonceCounts>,
     #[cfg(test)]
     pub(super) dispatch_principals: Mutex<Vec<(String, Option<principal::PrincipalId>)>>,
     /// One witness submission at a time from this core, so two never race.
@@ -378,10 +380,13 @@ impl Core {
                 eprintln!("summonr core: {warning}");
             }
         }
+        let nonce_counts = signed::NonceCounts::load(&db, crate::util::now_ms())
+            .map_err(|e| format!("cannot count signed-request nonces: {e}"))?;
         let core = Arc::new(Core {
             key,
             last_refusal: Mutex::new(None),
             refusal_limiter: Mutex::new(signed::RefusalLimiter::new()),
+            nonce_counts: Mutex::new(nonce_counts),
             #[cfg(test)]
             dispatch_principals: Mutex::new(Vec::new()),
             witnessing: Mutex::new(()),

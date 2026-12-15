@@ -982,6 +982,8 @@ fn p1_one_key_at_its_nonce_cap_does_not_lock_out_other_keys() {
         }
         tx.commit().unwrap();
     }
+    // As after a restart: the core recounts its live nonces per key.
+    h.core.reload_nonce_counts(now_ms());
     // The flooding key is refused fail-closed ...
     assert!(signed(&h, &alpha, "rituals", json!({})).is_err(), "alpha is at its own cap");
     // ... but another key's real signed request still goes through.
@@ -992,4 +994,62 @@ fn p1_one_key_at_its_nonce_cap_does_not_lock_out_other_keys() {
     let (now, once) = (now_ms(), new_nonce());
     signed_at(&h, &beta, "rituals", json!({}), now, &once).unwrap();
     assert!(signed_at(&h, &beta, "rituals", json!({}), now, &once).is_err());
+}
+
+#[test]
+fn p1_a_key_at_its_nonce_cap_does_not_slow_another_keys_requests() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let h = home();
+    let alpha = agent(&h, "alpha", &["total-receipt"]);
+    let beta = agent(&h, "beta", &["total-receipt"]);
+    // beta's signed pings completed in `span`, with `flood` threads sending
+    // alpha's refused frames the whole time.
+    let pings = |flood: usize, span: Duration| -> usize {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..flood {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = h.signed_call(&alpha.key, "ping", json!({}));
+                    }
+                });
+            }
+            let start = Instant::now();
+            let mut done = 0;
+            while start.elapsed() < span {
+                signed(&h, &beta, "ping", json!({})).expect("beta's ping");
+                done += 1;
+            }
+            stop.store(true, Ordering::Relaxed);
+            done
+        })
+    };
+    let span = Duration::from_millis(1500);
+    // Baseline with the same number of busy threads, before alpha is capped
+    // (its frames are accepted then), so CPU contention is alike.
+    let baseline = pings(2, span);
+    {
+        let mut db = h.core.db.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO nonces (key_id, nonce, expires) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for n in 0..super::signed::MAX_ACTIVE_NONCES {
+                ins.execute(params![alpha.key.public().id(), format!("flood-{n}"), i64::MAX]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    h.core.reload_nonce_counts(now_ms());
+    assert!(signed(&h, &alpha, "ping", json!({})).is_err(), "alpha is at its cap");
+    let flooded = pings(2, span);
+    eprintln!("beta pings: baseline {baseline}, with alpha capped and flooding {flooded}");
+    // Before the fix each refused frame swept and counted the table under
+    // the database lock, and beta kept about 1-2% of its throughput.
+    assert!(
+        flooded * 2 >= baseline,
+        "a key at its nonce cap slowed another key: {flooded} pings flooded vs {baseline} baseline"
+    );
 }

@@ -19,6 +19,36 @@ pub(super) const SIGNED_METHODS: &[&str] = &[
 /// core already knows reach this table, so the total stays bounded too.
 pub(super) const MAX_ACTIVE_NONCES: usize = 100_000;
 
+/// How often expired nonces are swept from the table. Between sweeps,
+/// expired rows still refuse a replay (they are outside the clock window
+/// anyway) and still count toward their key's cap.
+const NONCE_SWEEP_MS: i64 = 60_000;
+
+/// Live nonce rows per key, kept in memory so a key at its cap is refused
+/// without the database lock and without counting rows. Seeded from one
+/// grouped count when the core opens and again after each sweep.
+pub(crate) struct NonceCounts {
+    per_key: HashMap<String, usize>,
+    last_sweep_ms: i64,
+}
+
+impl NonceCounts {
+    /// Sweep expired rows, then count what is left per key.
+    pub(crate) fn load(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Self> {
+        db.execute("DELETE FROM nonces WHERE expires < ?1", params![now])?;
+        let mut st = db.prepare("SELECT key_id, COUNT(*) FROM nonces GROUP BY key_id")?;
+        let per_key = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .map(|r| r.map(|(k, n)| (k, usize::try_from(n).unwrap_or(usize::MAX))))
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(Self { per_key, last_sweep_ms: now })
+    }
+
+    fn sweep_due(&self, now: i64) -> bool {
+        now.saturating_sub(self.last_sweep_ms) >= NONCE_SWEEP_MS || now < self.last_sweep_ms
+    }
+}
+
 /// Maximum unauthenticated refusal audit/stderr writes allowed per rate-limit window.
 pub(super) const REFUSAL_AUDIT_BURST: u32 = 64;
 const REFUSAL_AUDIT_WINDOW_MS: i64 = 60_000;
@@ -283,12 +313,23 @@ impl Core {
         now: i64,
         max_nonces: usize,
     ) -> bool {
+        // Lock order: nonce counts, then the database.
+        let mut counts = self.nonce_counts.lock().unwrap();
+        let at_cap = |c: &NonceCounts| c.per_key.get(key).copied().unwrap_or(0) >= max_nonces;
+        // A key at its cap is refused here, without the database lock,
+        // unless a sweep is due that may free some of its rows.
+        if at_cap(&counts) && !counts.sweep_due(now) {
+            return true;
+        }
         let db = self.db.lock().unwrap();
-        let _ = db.execute("DELETE FROM nonces WHERE expires < ?1", params![now]);
-        let active: i64 = db
-            .query_row("SELECT COUNT(*) FROM nonces WHERE key_id=?1", params![key], |r| r.get(0))
-            .unwrap_or(i64::MAX);
-        if active >= max_nonces as i64 {
+        if counts.sweep_due(now) {
+            match NonceCounts::load(&db, now) {
+                Ok(fresh) => *counts = fresh,
+                // A failed sweep keeps the old counts, which only overcount.
+                Err(_) => counts.last_sweep_ms = now,
+            }
+        }
+        if at_cap(&counts) {
             return true;
         }
         let expires = now.saturating_add(envelope::WINDOW_MS.saturating_mul(3));
@@ -296,10 +337,21 @@ impl Core {
             "INSERT OR IGNORE INTO nonces (key_id, nonce, expires) VALUES (?1, ?2, ?3)",
             params![key, nonce, expires],
         ) {
-            Ok(1) => false,
+            Ok(1) => {
+                *counts.per_key.entry(key.to_string()).or_insert(0) += 1;
+                false
+            }
             // Already present, or storage failed: never accept on doubt.
             _ => true,
         }
+    }
+
+    /// Recount live nonces per key from the table (tests that write rows
+    /// directly use this to stand for a core restart).
+    #[cfg(test)]
+    pub(crate) fn reload_nonce_counts(&self, now: i64) {
+        let db = self.db.lock().unwrap();
+        *self.nonce_counts.lock().unwrap() = NonceCounts::load(&db, now).unwrap();
     }
 
     pub(super) fn dispatch_as(self: &Arc<Self>, caller: &str, method: &str, mut params: Value) -> Result<Value, RpcErr> {
