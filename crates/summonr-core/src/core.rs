@@ -275,7 +275,6 @@ pub struct Case {
 
 impl Core {
     fn open_inner(paths: Paths, mcp: bool) -> Result<Arc<Core>, String> {
-        upgrade::check_no_recovery_in_progress(&paths)?;
         let mut tightened = Vec::new();
         for d in [&paths.runtime, &paths.state, &paths.config] {
             if crate::util::ensure_private_dir(d)? {
@@ -1111,7 +1110,6 @@ fn load_or_create_core_key(paths: &Paths) -> Result<crate::keys::Keypair, String
 }
 
 pub fn check_mcp_start_version(paths: &Paths, version: &str) -> Result<(), RpcErr> {
-    upgrade::check_no_recovery_in_progress(paths).map_err(RpcErr::storage)?;
     if !paths.db().try_exists().map_err(|e| {
         RpcErr::storage(format!("cannot locate the state database: {e}"))
     })? {

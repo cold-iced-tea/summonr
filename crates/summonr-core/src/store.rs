@@ -123,7 +123,6 @@ pub fn error(e: rusqlite::Error) -> RpcErr {
 }
 
 pub fn check_saved_rituals(paths: &crate::util::Paths) -> Result<Value, RpcErr> {
-    crate::core::upgrade::check_no_recovery_in_progress(paths).map_err(RpcErr::storage)?;
     let db_path = paths.db();
     if !db_path
         .try_exists()

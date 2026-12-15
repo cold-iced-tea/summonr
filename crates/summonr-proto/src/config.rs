@@ -95,28 +95,6 @@ impl Paths {
         self.state.join("backups")
     }
 
-    /// Recovery-intent marker path checked before any DB open or core start.
-    pub fn recovery_marker(&self) -> PathBuf {
-        if let Some(h) = self.home() {
-            return h.join(".summonr-recovery-in-progress");
-        }
-        self.state
-            .parent()
-            .unwrap_or(&self.state)
-            .join(".summonr-recovery-in-progress")
-    }
-
-    /// Layout-transition marker path checked before any DB open or core start.
-    pub fn layout_marker(&self) -> PathBuf {
-        if let Some(h) = self.home() {
-            return h.join(".summonr-layout-transition");
-        }
-        self.state
-            .parent()
-            .unwrap_or(&self.state)
-            .join(".summonr-layout-transition")
-    }
-
     /// Directory for the group-accessible `agent.sock` (mode `0750`), kept
     /// separate from `runtime` (`0700`) so `core.sock` stays owner-only.
     pub fn agent_socket_dir(&self, agents: &AgentsConfig) -> PathBuf {

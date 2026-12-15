@@ -341,37 +341,6 @@ fn self_install_link_only_does_not_refuse_on_unreadable_foreign_unit_db() {
 }
 
 #[test]
-fn recovery_marker_blocks_readonly_db_opens_and_client_start_locks() {
-    let home = CliHome::new("summonr-n4-marker");
-    // Create a real migrated DB first, then stop (none running).
-    sqlite_at_schema(&home.join("state/summonr.db"), version_json(&home)["schema"].as_i64().unwrap() as i32);
-    let ritual = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rituals/classify-message.yaml");
-    let shm = home.join("state/summonr.db-shm");
-    let start_lock = home.join("core.start.lock");
-    let core_log = home.join("state/core.log");
-    // Plant the recovery-intent marker.
-    std::fs::write(home.join(".summonr-recovery-in-progress"), r#"{"phase":"switching"}"#).unwrap();
-
-    // 1. inscribe --check-all must refuse and not create/touch summonr.db-shm.
-    let (code, body) = home.run_json(&["inscribe", "--check-all"]);
-    assert_ne!(code, 0, "inscribe --check-all must refuse while marker exists: {body}");
-    assert!(body["error"]["message"].as_str().unwrap_or("").contains("recovery is in progress"), "{body}");
-    assert!(!shm.exists(), "inscribe --check-all must not create summonr.db-shm while marker exists");
-
-    // 2. compile / validate must refuse while marker exists when DB is present.
-    let (code, body) = home.run_json(&["compile", ritual.to_str().unwrap()]);
-    assert_ne!(code, 0, "compile must refuse while marker exists: {body}");
-    assert!(body["error"]["message"].as_str().unwrap_or("").contains("recovery is in progress"), "{body}");
-
-    // 3. client command (list) must refuse BEFORE creating core.start.lock or core.log.
-    let (code, body) = home.run_json(&["list"]);
-    assert_ne!(code, 0, "list must refuse while marker exists: {body}");
-    assert!(body["error"]["message"].as_str().unwrap_or("").contains("recovery is in progress"), "{body}");
-    assert!(!start_lock.exists(), "client command must not create core.start.lock while marker exists");
-    assert!(!core_log.exists(), "client command must not create core.log while marker exists");
-}
-
-#[test]
 fn generation_layout_resolves_current_state_and_keeps_backups_and_lock_outside() {
     let home = CliHome::new("summonr-gen-layout");
     let cur_state = home.join("current/state");
@@ -384,28 +353,37 @@ fn generation_layout_resolves_current_state_and_keeps_backups_and_lock_outside()
     assert_eq!(code, 5, "{body}");
     assert!(home.join("core.lock").exists(), "core.lock must live outside current/");
     assert!(!cur_state.join("core.lock").exists(), "core.lock must not be created inside current/state/");
-    // Marker in home root blocks migrate in generation layout too.
+    // L3: dead home-side marker files are no longer trusted or used as a gate by the binary
+    // (authoritative transition/recovery markers live in root-owned LEDGER_DIR, and placeholders
+    // enforce the transition window).
     std::fs::write(home.join(".summonr-recovery-in-progress"), r#"{"phase":"switching"}"#).unwrap();
     let (code, body) = home.run_json(&["core", "migrate"]);
-    assert_ne!(code, 0, "{body}");
-    assert!(body["error"]["message"].as_str().unwrap_or("").contains("recovery is in progress"), "{body}");
+    assert_eq!(code, 5, "dead home marker must not replace schema refusal: {body}");
 }
 
 #[test]
 fn ambiguous_or_mid_transition_home_is_refused_without_creating_db_or_key() {
-    // 1. Mid-transition marker refuses without creating DB or key.
-    let home1 = CliHome::new("summonr-r5-marker");
-    std::fs::write(home1.join(".summonr-layout-transition"), r#"{"phase":"building"}"#).unwrap();
-    let (code, body) = home1.run_json(&["list"]);
+    // 1. H1 placeholder: mode-0000 regular-file placeholders at state/config refuse without creating DB or key.
+    let home1 = CliHome::new("summonr-r7-placeholder");
+    std::fs::write(home1.join("state"), b"").unwrap();
+    std::fs::write(home1.join("config"), b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home1.join("state"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(home1.join("config"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let (code, body) = home1.run_json(&["identity"]);
     assert_ne!(code, 0, "{body}");
-    assert!(body["error"]["message"].as_str().unwrap_or("").contains("layout transition"), "{body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("").contains("placeholder"), "{body}");
     assert!(!home1.join("state/summonr.db").exists());
     assert!(!home1.join("config/core.key").exists());
 
-    // 2. Mixed home (both current/ and flat state/) refuses without guessing.
+    // 2. Mixed home (both current/ and flat state/ or placeholder) refuses without guessing.
     let home2 = CliHome::new("summonr-r5-mixed");
     std::fs::create_dir_all(home2.join("current/state")).unwrap();
-    std::fs::create_dir_all(home2.join("state")).unwrap();
+    std::fs::create_dir_all(home2.join("current/config")).unwrap();
+    std::fs::write(home2.join("state"), b"").unwrap();
     let (code, body) = home2.run_json(&["list"]);
     assert_ne!(code, 0, "{body}");
     assert!(body["error"]["message"].as_str().unwrap_or("").contains("ambiguous home"), "{body}");

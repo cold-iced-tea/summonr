@@ -218,8 +218,6 @@ pub fn connect_mcp(paths: &Paths) -> Result<Client, RpcErr> {
 }
 
 fn connect_core_inner(paths: &Paths, mcp: bool) -> Result<Client, RpcErr> {
-    crate::core::upgrade::check_no_recovery_in_progress(paths)
-        .map_err(|e| RpcErr::new("backend_unavailable", 8, e))?;
     let client = if let Some(client) = Client::try_connect(paths) {
         client
     } else {
@@ -239,8 +237,6 @@ pub fn connect_cold_with_timeout(
     timeout: Duration,
     mcp: bool,
 ) -> Result<Client, RpcErr> {
-    crate::core::upgrade::check_no_recovery_in_progress(paths)
-        .map_err(|e| RpcErr::new("backend_unavailable", 8, e))?;
     let sock = paths.socket();
     let deadline = Instant::now() + timeout;
     let _ = crate::util::ensure_private_dir(&paths.state);
