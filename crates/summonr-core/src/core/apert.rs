@@ -14,7 +14,8 @@
 use super::*;
 use crate::apert::{
     evaluate_apert_close, extract_write_target_paths_checked, load_apert_file,
-    load_cloister_policy_checked, save_apert_file, validate_cloister_name, ApertFile, ApertState,
+    load_cloister_policy_checked, load_cloister_policy_union, save_apert_file, validate_cloister_name,
+    ApertFile, ApertState, CloisterPolicy,
     BatchedOffering, ScryVowCli, VowVerifier, DEFAULT_APERT_DURATION_MS, MAX_APERT_DURATION_MS,
 };
 use crate::sidecar::validate_record_id;
@@ -350,11 +351,10 @@ impl Core {
             }
         };
 
-        let repo_root = self.cloister_policy_repo_root(args);
-
-        // Fail closed: if a configured repo's `.scry-wards.toml` is symlinked,
-        // oversized, or malformed, escalate immediately to a `cloister_apert` hold.
-        let Ok(policy) = load_cloister_policy_checked(repo_root.as_deref()) else {
+        // Fail closed: if the write names an unknown repo, or a touched repo's
+        // `.scry-wards.toml` is symlinked, oversized, or malformed, escalate
+        // immediately to a `cloister_apert` hold.
+        let Ok(policy) = self.cloister_policy_for(args, &target_paths) else {
             let targets = if target_paths.is_empty() {
                 vec![".scry-wards.toml".to_string()]
             } else {
@@ -387,13 +387,47 @@ impl Core {
         }
     }
 
-    /// Resolve `.scry-wards.toml` ONLY from configured `self.cfg.repos` roots
-    /// (NEVER from untrusted caller `args["root"]`).
-    fn cloister_policy_repo_root(&self, args: &Value) -> Option<PathBuf> {
-        args.get("repo")
-            .and_then(Value::as_str)
-            .and_then(|name| self.cfg.repos.get(name))
-            .map(|r| PathBuf::from(&r.path))
+    /// The cloister policy for one write: the built-in cloisters unioned with
+    /// the wards of every configured repo the write touches. Wards come ONLY
+    /// from configured `self.cfg.repos` roots, never from a caller's `root`.
+    ///
+    /// A repo is touched when the write names it (`repo`), or when its `root`,
+    /// `cwd`, or any target path lies inside the repo's path, compared both
+    /// lexically and after resolving symlinks. A write with no `repo` argument
+    /// is therefore still checked against the repo it writes into. An unknown
+    /// `repo` name or an unreadable wards file is an error (fail closed).
+    fn cloister_policy_for(&self, args: &Value, target_paths: &[String]) -> Result<CloisterPolicy, RpcErr> {
+        let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
+        match args.get("repo") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(name)) => {
+                let repo = self.cfg.repos.get(name).ok_or_else(|| {
+                    RpcErr::invalid(format!("write names unknown repo `{name}`"))
+                })?;
+                touched.insert(PathBuf::from(&repo.path));
+            }
+            Some(_) => return Err(RpcErr::invalid("write `repo` must be a repo name")),
+        }
+        let mut places: Vec<PathBuf> = target_paths.iter().map(|t| Path::new("/").join(t)).collect();
+        collect_root_args(args, 0, &mut places);
+        let mut place_forms: Vec<PathBuf> = Vec::new();
+        for place in &places {
+            place_forms.push(lexical_abs(place));
+            if let Some(real) = resolve_through_existing(place) {
+                place_forms.push(real);
+            }
+        }
+        for repo in self.cfg.repos.values() {
+            let repo_path = Path::new(&repo.path);
+            let mut repo_forms = vec![lexical_abs(repo_path)];
+            if let Ok(real) = std::fs::canonicalize(repo_path) {
+                repo_forms.push(real);
+            }
+            if place_forms.iter().any(|p| repo_forms.iter().any(|r| p.starts_with(r))) {
+                touched.insert(repo_path.to_path_buf());
+            }
+        }
+        load_cloister_policy_union(&touched.into_iter().collect::<Vec<_>>())
     }
 
     /// [`Core::check_cloister_apert_hold`] plus a Biba gate on the cloister
@@ -415,7 +449,7 @@ impl Core {
         }
         // The plain check already held on unreadable args or policy.
         let target_paths = extract_write_target_paths_checked(op, args).ok()?;
-        let policy = load_cloister_policy_checked(self.cloister_policy_repo_root(args).as_deref()).ok()?;
+        let policy = self.cloister_policy_for(args, &target_paths).ok()?;
         if target_paths.is_empty() || policy.matched_inward_cloisters(&target_paths).is_empty() {
             return None;
         }
@@ -446,5 +480,58 @@ impl Core {
             file.queue_offering(offering);
             let _ = save_apert_file(&self.paths.state, &file);
         }
+    }
+}
+
+/// Every `root`/`cwd` string in a write's arguments (bounded depth).
+fn collect_root_args(v: &Value, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth >= 16 {
+        return;
+    }
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                if let ("root" | "cwd", Value::String(s)) = (k.as_str(), x) {
+                    out.push(Path::new("/").join(s.trim_start_matches('/')));
+                }
+                collect_root_args(x, depth + 1, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| collect_root_args(x, depth + 1, out)),
+        _ => {}
+    }
+}
+
+/// `path` made absolute with `.` and `..` resolved lexically.
+fn lexical_abs(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for c in path.components() {
+        match c {
+            std::path::Component::Normal(n) => out.push(n),
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `path` with its longest existing ancestor resolved through symlinks and
+/// the rest appended, so a target that does not exist yet still resolves.
+fn resolve_through_existing(path: &Path) -> Option<PathBuf> {
+    let abs = lexical_abs(path);
+    let mut base = abs.as_path();
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(base) {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        rest.push(base.file_name()?);
+        base = base.parent()?;
     }
 }

@@ -371,6 +371,14 @@ pub fn load_cloister_policy_checked(repo_root: Option<&Path>) -> Result<Cloister
     })?;
 
     // Always union built-in cloisters with repo cloisters (never drop or weaken built-ins).
+    union_policy(&mut merged, parsed);
+    merged.policy_source = format!("builtin-defaults+{}", wards_path.display());
+    Ok(merged)
+}
+
+/// Union `parsed`'s cloisters and vows into `merged`, never dropping or
+/// weakening anything `merged` already has.
+fn union_policy(merged: &mut CloisterPolicy, parsed: CloisterPolicy) {
     for rc in parsed.cloisters {
         if let Some(existing) = merged
             .cloisters
@@ -405,7 +413,22 @@ pub fn load_cloister_policy_checked(repo_root: Option<&Path>) -> Result<Cloister
             merged.vows.push(rv);
         }
     }
-    merged.policy_source = format!("builtin-defaults+{}", wards_path.display());
+}
+
+/// The built-in cloisters unioned with every given repository's
+/// `.scry-wards.toml`. Any repository whose wards file is unreadable or
+/// malformed fails the whole load (fail closed).
+pub fn load_cloister_policy_union(repo_roots: &[PathBuf]) -> Result<CloisterPolicy, RpcErr> {
+    let mut merged = CloisterPolicy::default_policy();
+    let mut sources = vec!["builtin-defaults".to_string()];
+    for root in repo_roots {
+        let repo = load_cloister_policy_checked(Some(root))?;
+        if repo.policy_source != CloisterPolicy::default_policy().policy_source {
+            sources.push(root.join(".scry-wards.toml").display().to_string());
+        }
+        union_policy(&mut merged, repo);
+    }
+    merged.policy_source = sources.join("+");
     Ok(merged)
 }
 

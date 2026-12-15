@@ -7539,3 +7539,84 @@ return:
     assert_eq!(verified["ok"], true, "{verified}");
     h.core.storage_health().expect("daemon stays healthy");
 }
+
+#[test]
+fn p1_repo_cloisters_apply_to_writes_without_a_repo_argument() {
+    let scratch = Home::new("");
+    let repo = scratch.root.join("app-repo");
+    std::fs::create_dir_all(repo.join("src/billing")).unwrap();
+    std::fs::write(
+        repo.join(".scry-wards.toml"),
+        "[[cloister]]\nname = \"billing\"\ntier = \"millenarian\"\npaths = [\"src/billing\"]\ninward_requires_apert = true\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    let h = Home::new(&format!("repos:\n  app: {{path: '{repo_str}', trunk: main, remote: origin}}\n"));
+
+    // The real write path: a file write into the repo by `root`, naming no repo.
+    let ritual = format!(
+        r#"
+ritual: write-billing
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{repo_str}"}}}}
+mana:
+  requests: 0
+steps:
+  - id: write
+    operation: file.write_text
+    arguments: {{root: "{repo_str}", path: "src/billing/x.rs", text: "fn charge() {{}}"}}
+"#
+    );
+    let path = h.root.join("write-billing.yaml");
+    std::fs::write(&path, &ritual).unwrap();
+    h.call("inscribe", json!({"path": path.to_string_lossy()})).unwrap();
+    h.call(
+        "grant",
+        json!({
+            "ritual": "write-billing",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": repo_str},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    let inv = h.call("invoke", json!({"target": "write-billing"})).unwrap();
+    let run = h.call("wait", json!({"summon": inv["summon"]})).unwrap();
+    assert!(
+        !repo.join("src/billing/x.rs").exists(),
+        "a write into a repo cloister must be held even without a `repo` argument: {run}"
+    );
+    let held = run.to_string();
+    assert!(held.contains("cloister_apert") || held.contains("billing"), "{run}");
+
+    // The same write reached through a symlinked alias of the repo is matched too.
+    let alias = scratch.root.join("alias");
+    std::os::unix::fs::symlink(&repo, &alias).unwrap();
+    let crossed = h.core.check_cloister_apert_hold(
+        "file.write_text",
+        &json!({"root": alias.to_string_lossy(), "path": "src/billing/y.rs"}),
+    );
+    assert_eq!(crossed.map(|(c, _)| c), Some(vec!["billing".to_string()]));
+    // An absolute target inside the repo, with no root and no repo, is matched.
+    let crossed = h.core.check_cloister_apert_hold(
+        "file.write_text",
+        &json!({"path": repo.join("src/billing/z.rs").to_string_lossy()}),
+    );
+    assert_eq!(crossed.map(|(c, _)| c), Some(vec!["billing".to_string()]));
+    // Naming a repo that is not configured fails closed.
+    let unknown = h
+        .core
+        .check_cloister_apert_hold("file.write_text", &json!({"repo": "nope", "path": "README.md"}));
+    assert_eq!(unknown.map(|(c, _)| c), Some(vec!["cloister-policy-invalid".to_string()]));
+    // A write outside every configured repo keeps only the built-in cloisters.
+    let outside = scratch.root.join("elsewhere");
+    assert!(h
+        .core
+        .check_cloister_apert_hold(
+            "file.write_text",
+            &json!({"root": outside.to_string_lossy(), "path": "src/billing/x.rs"}),
+        )
+        .is_none());
+}
