@@ -804,12 +804,13 @@ impl Core {
                 return_types: return_types.clone(),
                 warnings: warnings.clone(),
             };
-            let diff = ritual::diff_revisions(
+            let diff = ritual::diff_revisions_with_catalog(
                 base_def,
                 &base_report,
                 &def,
                 &cand_report,
                 &|name, version| resolve(name, version).ok().flatten(),
+                &summonr_reagents::reagent::BuiltinCatalog(Some(&self.cfg)),
             );
             // Submitting runs the proposer's candidate, so it runs only on
             // what the proposer may already see. The proof against every
@@ -1261,12 +1262,13 @@ impl Core {
                         self.cfg.max_depth(),
                     )
                     .map_err(|errors| RpcErr::conflict(ritual::contract_message(&errors)))?;
-                    let diff = ritual::diff_revisions(
+                    let diff = ritual::diff_revisions_with_catalog(
                         &base_def,
                         &base_report,
                         &def,
                         &cand_report,
                         &|n, v| Store::ritual_in(tx, n, v).ok().flatten(),
+                        &summonr_reagents::reagent::BuiltinCatalog(Some(&self.cfg)),
                     );
                     if snapshot["proof_scope"] == "proposer" {
                         return Err(RpcErr::conflict(format!(
