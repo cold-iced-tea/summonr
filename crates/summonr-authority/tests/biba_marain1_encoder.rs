@@ -3,7 +3,10 @@
 //! reads back) is flagged by `detect_header_overtrust`, so untrusted text that
 //! marain would decode as a frame never reaches a high sink unwitnessed.
 
-use marain::{decode, try_encode, Frame, FrameBody, Header, Marker, Tally, TallyKind};
+use marain::{
+    decode, try_encode, CutoverState, EditFrame, Frame, FrameBody, Header, Marker, StagedCutover,
+    Tally, TallyKind,
+};
 use summonr_authority::biba::{
     detect_header_overtrust, require_verified_marain_endorsement, IntegritySink, OvertrustSignal,
     TextSource, E_INTEGRITY_VIOLATION,
@@ -110,8 +113,79 @@ fn digest(rng: &mut Rng) -> String {
     format!("{alg}:{hex}")
 }
 
-fn frame(rng: &mut Rng) -> Frame {
-    let markers = (0..1 + rng.below(3))
+const CUTOVER_STATES: &[CutoverState] = &[
+    CutoverState::Pending,
+    CutoverState::Staged,
+    CutoverState::Committed,
+    CutoverState::Aborted,
+    CutoverState::RolledBack,
+];
+
+fn distinct_digest(rng: &mut Rng, other: &str) -> String {
+    loop {
+        let d = digest(rng);
+        if d != other {
+            return d;
+        }
+    }
+}
+
+fn cutover(rng: &mut Rng, symbol_id: String, sig_hash: String, body_hash: String) -> StagedCutover {
+    let pre_hash = digest(rng);
+    let post_hash = distinct_digest(rng, &pre_hash);
+    StagedCutover {
+        staged_cutover_id: atom(rng),
+        symbol_id,
+        signature_hash: sig_hash,
+        body_hash,
+        pre_hash,
+        post_hash,
+        cutover_state: rng.pick(CUTOVER_STATES),
+    }
+}
+
+fn edit_frame(rng: &mut Rng) -> EditFrame {
+    let symbol_id = atom(rng);
+    let expected_sig_hash = digest(rng);
+    let expected_body_hash = digest(rng);
+    let new_sig_hash = (rng.below(2) == 0).then(|| distinct_digest(rng, &expected_sig_hash));
+    let mut new_body_hash = (rng.below(2) == 0).then(|| distinct_digest(rng, &expected_body_hash));
+    let embedded_cutover = (rng.below(2) == 0).then(|| {
+        let (pre_hash, post_hash) = match (&new_body_hash, &new_sig_hash) {
+            (Some(nb), _) => (expected_body_hash.clone(), nb.clone()),
+            (None, Some(ns)) => (expected_sig_hash.clone(), ns.clone()),
+            (None, None) => (
+                expected_body_hash.clone(),
+                distinct_digest(rng, &expected_body_hash),
+            ),
+        };
+        StagedCutover {
+            staged_cutover_id: atom(rng),
+            symbol_id: symbol_id.clone(),
+            signature_hash: expected_sig_hash.clone(),
+            body_hash: expected_body_hash.clone(),
+            pre_hash,
+            post_hash,
+            cutover_state: rng.pick(CUTOVER_STATES),
+        }
+    });
+    if new_sig_hash.is_none() && new_body_hash.is_none() && embedded_cutover.is_none() {
+        new_body_hash = Some(distinct_digest(rng, &expected_body_hash));
+    }
+    EditFrame {
+        symbol_id,
+        expected_sig_hash,
+        expected_body_hash,
+        patch_kind: atom(rng),
+        new_sig_hash,
+        new_body_hash,
+        cutover: embedded_cutover,
+        payload: None,
+    }
+}
+
+fn tally_markers(rng: &mut Rng) -> Vec<Marker> {
+    (0..1 + rng.below(3))
         .map(|i| {
             // Field rules from marain's validator: leyline_hash carries
             // neither `tool` nor `run_id`, signed_epitaph needs `run_id` and
@@ -132,11 +206,19 @@ fn frame(rng: &mut Rng) -> Frame {
                 run_id,
             })
         })
-        .collect();
+        .collect()
+}
+
+fn frame(rng: &mut Rng, v1: bool, body: FrameBody) -> Frame {
+    let header = if v1 {
+        Header::v1(atom(rng))
+    } else {
+        Header::new(atom(rng))
+    };
     Frame {
-        header: Header::v1(atom(rng)),
-        body: FrameBody::Empty,
-        markers,
+        header,
+        body,
+        markers: tally_markers(rng),
     }
 }
 
@@ -159,22 +241,62 @@ fn has_header(text: &str, pred: impl Fn(&str) -> bool) -> bool {
 fn every_encoded_marain1_header_and_tally_line_is_flagged() {
     let mut rng = Rng(0x5eed_b1ba_0000_0001);
     let mut tally_lines = 0usize;
+    let mut edit_lines = 0usize;
+    let mut cutover_lines = 0usize;
+    let mut ok03_headers = 0usize;
+    let mut v1_headers = 0usize;
+    let mut v03_tally_lines = 0usize;
+
     for case in 0..CASES {
-        let frame = frame(&mut rng);
+        let v1 = case % 2 == 0;
+        let body = match case % 3 {
+            0 => FrameBody::Empty,
+            1 => FrameBody::Edit(edit_frame(&mut rng)),
+            _ => {
+                let sym = atom(&mut rng);
+                let sig = digest(&mut rng);
+                let body_h = digest(&mut rng);
+                FrameBody::Cutover(cutover(&mut rng, sym, sig, body_h))
+            }
+        };
+        let frame = frame(&mut rng, v1, body);
         let wire = try_encode(&frame).unwrap_or_else(|e| panic!("case {case}: {e}: {frame:?}"));
         decode(&wire)
             .unwrap_or_else(|e| panic!("case {case}: encoder output does not decode: {e}\n{wire}"));
+        let expected_hdr = if v1 { "@1.0" } else { "@ok/0.3" };
         assert!(
-            has_header(&wire, |h| h == "@1.0"),
-            "case {case}: frame header not flagged\n{wire}"
+            has_header(&wire, |h| h == expected_hdr),
+            "case {case}: frame header {expected_hdr} not flagged\n{wire}"
         );
         assert_refused(&wire);
         for line in wire.lines() {
             if line.starts_with("@1.0") {
+                v1_headers += 1;
                 assert!(has_header(line, |h| h == "@1.0"), "case {case}: {line:?}");
                 assert_refused(line);
-            }
-            if line.starts_with('#') {
+            } else if line.starts_with("@ok/0.3") {
+                ok03_headers += 1;
+                assert!(
+                    has_header(line, |h| h == "@ok/0.3"),
+                    "case {case}: {line:?}"
+                );
+                assert_refused(line);
+            } else if line.starts_with("@edit") {
+                edit_lines += 1;
+                assert!(has_header(line, |h| h == "@edit"), "case {case}: {line:?}");
+                assert_refused(line);
+            } else if line.starts_with("@cutover") {
+                cutover_lines += 1;
+                assert!(
+                    has_header(line, |h| h == "@cutover"),
+                    "case {case}: {line:?}"
+                );
+                assert_refused(line);
+            } else if line.starts_with("@tally") {
+                v03_tally_lines += 1;
+                assert!(has_header(line, |h| h == "@tally"), "case {case}: {line:?}");
+                assert_refused(line);
+            } else if line.starts_with('#') {
                 tally_lines += 1;
                 let kind = KINDS
                     .iter()
@@ -189,9 +311,23 @@ fn every_encoded_marain1_header_and_tally_line_is_flagged() {
             }
         }
     }
+    assert!(v1_headers >= CASES / 2, "only {v1_headers} @1.0 headers");
     assert!(
-        tally_lines >= CASES,
-        "only {tally_lines} tally lines encoded"
+        ok03_headers >= CASES / 2,
+        "only {ok03_headers} @ok/0.3 headers"
+    );
+    assert!(edit_lines >= CASES / 3, "only {edit_lines} @edit lines");
+    assert!(
+        cutover_lines >= CASES / 3,
+        "only {cutover_lines} @cutover lines"
+    );
+    assert!(
+        tally_lines >= CASES / 2,
+        "only {tally_lines} v1 tally lines encoded"
+    );
+    assert!(
+        v03_tally_lines >= CASES / 2,
+        "only {v03_tally_lines} v0.3 @tally lines encoded"
     );
 }
 
