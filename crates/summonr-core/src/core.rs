@@ -47,8 +47,7 @@ mod runs;
 mod tools;
 mod host;
 mod schema;
-mod upgrade;
-pub use upgrade::{migrate_offline, state_schema_from_header, MigrateReport};
+pub mod upgrade;
 
 use crate::backend;
 use crate::exec::{Finished, Meter, Run};

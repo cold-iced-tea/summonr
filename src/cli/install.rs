@@ -173,7 +173,7 @@ fn known_databases(paths: &Paths, report: &Report) -> Vec<(String, PathBuf)> {
 pub(crate) fn check_databases(dbs: &[(String, PathBuf)], schema: i64, label: &str) -> Result<Vec<Value>, RpcErr> {
     let mut seen = Vec::new();
     for (who, db) in dbs {
-        match summonr_core::core::state_schema_from_header(db) {
+        match summonr_core::core::upgrade::state_schema_from_header(db) {
             Ok(None) => {}
             Ok(Some(v)) if v > schema => {
                 return Err(RpcErr::new(

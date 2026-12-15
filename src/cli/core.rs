@@ -535,7 +535,7 @@ fn migrate(paths: &Paths) -> Result<Value, RpcErr> {
             "a core is running on this state directory; stop it first (`summonr core stop`, or `systemctl stop` its unit)",
         ));
     }
-    match core::migrate_offline(paths) {
+    match core::upgrade::migrate_offline(paths) {
         Ok(report) => Ok(serde_json::to_value(report).expect("migrate report")),
         Err(e) if e.contains("a core is running") || e.contains("is newer than schema version") => {
             Err(RpcErr::new("conflict", 5, e))
