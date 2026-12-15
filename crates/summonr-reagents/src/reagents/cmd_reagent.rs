@@ -325,6 +325,124 @@ fn prepare_command<'a>(
     })
 }
 
+/// Programs that neither interpret code nor exec child processes nor create
+/// symlinks/redirections, and whose argv tokens can therefore be bound to
+/// filesystem paths (briefs/stage4/summonr-pr171-r7.md SM1 + Addendum).
+/// `sort` (`--compress-program`, `-o`), `ln` (symlink redirection), and
+/// `cargo`/`rustc` (build.rs, proc macros, linker) are excluded.
+const TOKEN_BINDING_PROGRAM_ALLOWLIST: &[&str] = &[
+    "touch",
+    "cp",
+    "mv",
+    "mkdir",
+    "rm",
+    "rmdir",
+    "tee",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "diff",
+    "cmp",
+    "sha256sum",
+];
+
+/// Whether `prog` resolves to a known system binary on the token-binding
+/// allowlist (matched by canonical path in `/usr/bin` or `/bin`, root
+/// ownership, and canonical basename — never by unverified basename alone).
+pub fn is_allowlisted_token_binding_program(prog: &str) -> bool {
+    let candidates: Vec<std::path::PathBuf> = if prog.contains('/') {
+        vec![std::path::PathBuf::from(prog)]
+    } else {
+        vec![
+            std::path::Path::new("/usr/bin").join(prog),
+            std::path::Path::new("/bin").join(prog),
+        ]
+    };
+    for cand in candidates {
+        let Ok(canon) = std::fs::canonicalize(&cand) else {
+            continue;
+        };
+        let in_sys = canon.starts_with("/usr/bin") || canon.starts_with("/bin");
+        if !in_sys {
+            continue;
+        }
+        let Some(base) = canon.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !TOKEN_BINDING_PROGRAM_ALLOWLIST.contains(&base) {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = std::fs::metadata(&canon) else {
+                continue;
+            };
+            if !meta.is_file() || meta.uid() != 0 {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// True if `path` (joined onto `cwd` when relative) or any of its existing
+/// ancestor components is a symbolic link (Addendum: runtime realpath check).
+pub fn path_has_symlink_component(cwd: &Path, raw: &str) -> bool {
+    let full = if Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        cwd.join(raw)
+    };
+    let mut prefix = std::path::PathBuf::new();
+    for comp in full.components() {
+        prefix.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&prefix) {
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_loader_or_locale_env(key: &str) -> bool {
+    let u = key.to_ascii_uppercase();
+    u.starts_with("LD_")
+        || matches!(
+            u.as_str(),
+            "GCONV_PATH"
+                | "LOCPATH"
+                | "NLSPATH"
+                | "HOSTALIASES"
+                | "RES_OPTIONS"
+                | "LOCALDOMAIN"
+                | "ENV"
+                | "BASH_ENV"
+                | "CDPATH"
+                | "GLOBIGNORE"
+                | "IFS"
+                | "PYTHONPATH"
+                | "PERL5LIB"
+                | "NODE_OPTIONS"
+                | "RUBYOPT"
+        )
+}
+
+fn scrub_allowlisted_env(env: Option<Vec<(String, String)>>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = env
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| !is_loader_or_locale_env(k) && k != "PATH" && k != "LANG" && k != "LC_ALL")
+        .collect();
+    out.push(("PATH".into(), "/usr/bin:/bin".into()));
+    out.push(("LANG".into(), "C".into()));
+    out.push(("LC_ALL".into(), "C".into()));
+    out
+}
+
 /// The working directory, rendered argv (program first), and optional rendered
 /// stdin a `cmd.write` with `args` would run, exactly as prepared. Used to
 /// check built-in and repo cloisters before the write.
@@ -559,12 +677,36 @@ impl Reagent for Cmd {
                 Ok(Value::Array(list))
             }
             "read" | "write" => {
-                let prepared = prepare_command(cfg, name, args)?;
+                let mut prepared = prepare_command(cfg, name, args)?;
                 let (cmd_name, cmd_cfg) = (prepared.name, prepared.cfg);
                 if name == "write" {
                     if let Some(want) = auth.expected_digest {
                         reagent::verify_digest(want, target_digest(Some(cfg), args, auth.deadline),
                             format!("resource state for command `{cmd_name}` changed after its petition was filed"))?;
+                    }
+                    if is_allowlisted_token_binding_program(&cmd_cfg.program) {
+                        let cwd_path = Path::new(&cmd_cfg.cwd);
+                        if path_has_symlink_component(cwd_path, ".") {
+                            return Err(Fail::Denied(format!(
+                                "refusing cmd.write `{cmd_name}`: cwd `{}` traverses a symlink",
+                                cmd_cfg.cwd
+                            )));
+                        }
+                        for tok in &prepared.args {
+                            let candidate = if let Some((_, rhs)) = tok.split_once('=') {
+                                if tok.starts_with('-') { rhs } else { tok.as_str() }
+                            } else if tok.starts_with('-') {
+                                continue;
+                            } else {
+                                tok.as_str()
+                            };
+                            if !candidate.is_empty() && path_has_symlink_component(cwd_path, candidate) {
+                                return Err(Fail::Denied(format!(
+                                    "refusing cmd.write `{cmd_name}`: bound token `{candidate}` traverses a symlink"
+                                )));
+                            }
+                        }
+                        prepared.launch.env = Some(scrub_allowlisted_env(prepared.launch.env.take()));
                     }
                 }
                 let started = Instant::now();

@@ -46,34 +46,60 @@ impl Drop for Sandbox {
 
 fn git(cfg: &Config, cwd: &Path, args: &[&str]) -> Result<String, RpcErr> {
     let bin = cfg.git.as_deref().unwrap_or("git");
-    let out = crate::git_reagent::command(bin, true, None)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("XDG_CONFIG_HOME", "/dev/null")
-        .args([
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgSign=false",
-            "-c",
-            "tag.gpgSign=false",
-        ])
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| RpcErr::invalid(format!("sandbox: cannot run git: {e}")))?;
-    if !out.status.success() {
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    let mut full: Vec<&str> = vec![
+        "--no-pager",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "commit.gpgSign=false",
+        "-c",
+        "tag.gpgSign=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.alternateRefsCommand=",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.file.allow=always",
+    ];
+    full.extend_from_slice(args);
+    let extra = [
+        ("LC_ALL", std::ffi::OsStr::new("C")),
+        ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
+        ("GIT_CONFIG_GLOBAL", std::ffi::OsStr::new("/dev/null")),
+        ("XDG_CONFIG_HOME", std::ffi::OsStr::new("/dev/null")),
+        ("GIT_EDITOR", std::ffi::OsStr::new("true")),
+        ("GIT_PAGER", std::ffi::OsStr::new("cat")),
+    ];
+    let (code, stdout, stderr) = crate::reagents::proc::run_process(&crate::reagents::proc::ProcSpec {
+        prog: bin,
+        args: &full,
+        cwd: Some(cwd),
+        deadline,
+        env: crate::reagents::proc::EnvPolicy::Base,
+        extra_env: &extra,
+        no_prompts: true,
+        stdin: None,
+        output: crate::reagents::proc::OutputPolicy::Unbounded,
+        detach_session: false,
+        cfg: Some(cfg),
+    })
+    .map(crate::reagents::proc::ProcOutput::into_strings)
+    .map_err(|e| RpcErr::invalid(format!("sandbox: cannot run git: {}", e.message())))?;
+    if code != 0 {
         return Err(RpcErr::invalid(format!(
             "sandbox: git {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            stderr.trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(stdout.trim().to_string())
 }
 
 fn fs_error(error: std::io::Error) -> RpcErr {
@@ -280,6 +306,9 @@ impl Sandbox {
                     bare_s,
                 ],
             )?;
+            // Strip the upstream remote pointing back at the real non-bare host
+            // repo so the sandbox's bare mirror is self-contained.
+            let _ = git(cfg, &bare, &["remote", "remove", "origin"]);
             let main = temp_parent.join(leaf);
             let main_s = path_utf8(&main)?;
             git(

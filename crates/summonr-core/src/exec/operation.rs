@@ -240,11 +240,16 @@ impl Run {
         } else {
             (false, false)
         };
-        // Pitch #6: Any inward write targeting a protected `cloister` path outside
-        // an open, non-expired `apert` window escalates deterministically to
-        // `Outcome::Held` (`held_by: "cloister_apert"`) and queues a batched `offering`.
+        // Pitch #6 + SL1: share one deadline budget across cloister admission
+        // and petition digesting so a slow git never doubles the timeout, and
+        // report an internal git timeout as a timeout failure rather than mana
+        // exhaustion when the ritual set no `mana.time`.
+        let mana_deadline = self.min_deadline();
+        let step_git_deadline = mana_deadline
+            .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(15));
         let cloister_crossing = if is_write && !floor_denied_in_sim {
-            self.core.check_cloister_apert_hold_with_deadline(op, &args, self.min_deadline())
+            self.core
+                .check_cloister_apert_hold_with_deadline(op, &args, Some(step_git_deadline))
         } else {
             None
         };
@@ -304,6 +309,8 @@ impl Run {
                 tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
                 &held_by,
                 scope,
+                Some(step_git_deadline),
+                mana_deadline.is_some(),
             )?;
             if let Some((cloisters, target_paths)) = cloister_crossing {
                 if let Some(pid) = held_res["petition"].as_str() {
@@ -455,9 +462,11 @@ impl Run {
         tag: Option<(&crate::core::pacts::PactTag, bool, bool)>,
         held_by: &[&str],
         scope: &mut Scope,
+        shared_deadline: Option<std::time::Instant>,
+        has_mana_deadline: bool,
     ) -> Result<Value, Fail> {
         let auth = self.authority(grants);
-        let deadline = auth.deadline;
+        let deadline = shared_deadline.or(auth.deadline);
         reagent::authorize(self.core.cfg.mail_root.as_deref(), op, args, &auth)?;
         self.check_live()?;
         self.charge_price(sid, op, args)?;
@@ -469,7 +478,11 @@ impl Run {
             deadline,
         )
         .map_err(|e| match e {
-            Fail::Exhausted(_) | Fail::Cancelled => e,
+            Fail::Exhausted(_) if has_mana_deadline => e,
+            Fail::Exhausted(msg) => Fail::Failed(format!(
+                "{op} was not held: timed out recording the current state of its target ({msg})"
+            )),
+            Fail::Cancelled => e,
             other => Fail::Failed(format!(
                 "{op} was not held: cannot record the current state of its target ({})",
                 other.message()

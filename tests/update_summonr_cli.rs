@@ -258,6 +258,10 @@ sys.exit(2)
             "--json",
         ]);
         assert_eq!(code, 0, "allow install failed: {v}");
+        // `update-summonr-install` runs a non-allowlisted helper script under
+        // `cmd.write`, which is unboundable under SM1 and crosses `inner-authority`.
+        let (code, v) = self.cli(&["apert", "open", "--cloister", "inner-authority", "--json"]);
+        assert_eq!(code, 0, "apert open failed: {v}");
     }
 
     fn run_update(&self, tag: &str, install_dir: &Path, simulate: bool) -> (i32, Value) {

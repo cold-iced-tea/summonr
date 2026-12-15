@@ -180,9 +180,11 @@
         let f = fixture();
         let hook = f.origin().join("hooks/pre-receive");
         crate::util::write_executable(&hook, "#!/bin/sh\necho 'protected branch' >&2\nexit 1\n");
-        call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        let e = call(&f, "push", json!({"repo": "demo", "branch": "master"})).unwrap_err();
-        assert!(matches!(e, Fail::Failed(_)), "{e:?}");
+        // Round 7 Local-path remotes ruling: a local bare origin with ANY
+        // executable hook refuses before push/merge runs the remote hook.
+        let e = call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
+        assert!(matches!(e, Fail::Invalid(_) | Fail::Failed(_)), "{e:?}");
+        assert!(e.message().contains("pre-receive"), "{e:?}");
     }
 
     #[test]

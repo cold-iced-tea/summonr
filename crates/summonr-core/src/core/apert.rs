@@ -462,14 +462,35 @@ impl Core {
                 Ok((cwd, argv, stdin)) => {
                     let cwd = PathBuf::from(cwd);
                     let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or_else(|_| lexical_abs(&cwd));
-                    if argv.first().is_some_and(|prog| is_interpreter_program(prog)) {
+                    if !argv
+                        .first()
+                        .is_some_and(|prog| crate::reagents::cmd_reagent::is_allowlisted_token_binding_program(prog))
+                    {
                         has_unboundable_cmd = true;
                     }
-                    for tok in &argv {
+                    if crate::reagents::cmd_reagent::path_has_symlink_component(&cwd, ".") {
+                        has_unboundable_cmd = true;
+                    }
+                    for tok in argv.iter().skip(1) {
                         if tok.chars().any(char::is_whitespace) {
                             has_unboundable_cmd = true;
                         }
+                        let candidate = if let Some((_, rhs)) = tok.split_once('=') {
+                            if tok.starts_with('-') { rhs } else { tok.as_str() }
+                        } else if tok.starts_with('-') {
+                            ""
+                        } else {
+                            tok.as_str()
+                        };
+                        if !candidate.is_empty()
+                            && crate::reagents::cmd_reagent::path_has_symlink_component(&cwd, candidate)
+                        {
+                            has_unboundable_cmd = true;
+                        }
                         push_tokens(&cwd, &cwd_canon, tok);
+                    }
+                    if let Some(prog) = argv.first() {
+                        push_tokens(&cwd, &cwd_canon, prog);
                     }
                     if let Some(body) = stdin {
                         has_unboundable_cmd = true;
@@ -486,7 +507,9 @@ impl Core {
                         .and_then(Value::as_str)
                         .and_then(|c| self.cfg.commands.get(c))
                     {
-                        if is_interpreter_program(&c.program) || c.stdin.is_some() {
+                        if !crate::reagents::cmd_reagent::is_allowlisted_token_binding_program(&c.program)
+                            || c.stdin.is_some()
+                        {
                             has_unboundable_cmd = true;
                         }
                         let p = PathBuf::from(&c.cwd);
@@ -586,17 +609,52 @@ impl Core {
         };
         let mut whole_repo_cloisters = BTreeSet::new();
         let mut whole_repos = Vec::new();
-        // RH3: hold writes to `.gitattributes` files that declare a filter,
-        // diff, or merge driver.
-        if op.starts_with("file.")
-            && targets
+        // RH3 + Round 7 Addendum: hold writes to `.gitattributes` files that
+        // declare a filter, diff, or merge driver, and hold writes to
+        // `~/.ssh/**`, `~/.gitconfig`, and `$XDG_CONFIG_HOME/git/**`.
+        if op.starts_with("file.") {
+            if targets
                 .iter()
                 .any(|t| Path::new(t).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".gitattributes")))
-        {
-            let body = args.get("text").and_then(Value::as_str).unwrap_or("");
-            let bl = body.to_ascii_lowercase();
-            if bl.contains("filter=") || bl.contains("diff=") || bl.contains("merge=") {
-                whole_repo_cloisters.insert("gitattributes-driver".to_string());
+            {
+                let body = args.get("text").and_then(Value::as_str).unwrap_or("");
+                let bl = body.to_ascii_lowercase();
+                if bl.contains("filter=") || bl.contains("diff=") || bl.contains("merge=") {
+                    whole_repo_cloisters.insert("gitattributes-driver".to_string());
+                }
+            }
+            let norm_target = |t: &str| {
+                let p = Path::new(t);
+                std::fs::canonicalize(p).unwrap_or_else(|_| lexical_abs(p))
+            };
+            let mut protected_dirs: Vec<(PathBuf, &'static str)> = Vec::new();
+            let mut protected_files: Vec<(PathBuf, &'static str)> = Vec::new();
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                let hc = std::fs::canonicalize(&home).unwrap_or(home);
+                protected_dirs.push((hc.join(".ssh"), "owner-ssh"));
+                protected_dirs.push((hc.join(".config/git"), "owner-git-config"));
+                protected_files.push((hc.join(".gitconfig"), "owner-git-config"));
+            }
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+                if !xdg.as_os_str().is_empty() {
+                    let xc = std::fs::canonicalize(&xdg).unwrap_or(xdg);
+                    protected_dirs.push((xc.join("git"), "owner-git-config"));
+                }
+            }
+            for t in &targets {
+                let nt = norm_target(t);
+                for (dir, name) in &protected_dirs {
+                    let nd = std::fs::canonicalize(dir).unwrap_or_else(|_| lexical_abs(dir));
+                    if nt == nd || nt.starts_with(&nd) {
+                        whole_repo_cloisters.insert((*name).to_string());
+                    }
+                }
+                for (f, name) in &protected_files {
+                    let nf = std::fs::canonicalize(f).unwrap_or_else(|_| lexical_abs(f));
+                    if nt == nf {
+                        whole_repo_cloisters.insert((*name).to_string());
+                    }
+                }
             }
         }
         if git_paths_unknown {
@@ -889,52 +947,6 @@ fn resolve_through_existing(path: &Path) -> Option<PathBuf> {
         rest.push(base.file_name()?);
         base = base.parent()?;
     }
-}
-
-/// Whether `prog` (matched by basename after canonicalisation when it is a
-/// path) is an interpreter or script runner whose writes cannot be bounded by
-/// lexical argv inspection (RM1).
-fn is_interpreter_program(prog: &str) -> bool {
-    let p = Path::new(prog);
-    let resolved = if prog.contains('/') {
-        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-    } else {
-        p.to_path_buf()
-    };
-    let Some(base) = resolved.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let bl = base.to_ascii_lowercase();
-    matches!(
-        bl.as_str(),
-        "sh" | "bash"
-            | "dash"
-            | "zsh"
-            | "ksh"
-            | "mksh"
-            | "ash"
-            | "fish"
-            | "csh"
-            | "tcsh"
-            | "busybox"
-            | "env"
-            | "xargs"
-            | "awk"
-            | "gawk"
-            | "mawk"
-            | "sed"
-            | "perl"
-            | "ruby"
-            | "node"
-            | "nodejs"
-            | "deno"
-            | "bun"
-            | "lua"
-            | "php"
-            | "make"
-            | "gmake"
-            | "cmake"
-    ) || bl.starts_with("python")
 }
 
 /// Nearest existing directory ancestor of `path` containing a `.git` file or

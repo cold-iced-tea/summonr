@@ -542,19 +542,21 @@ fn touches_overlap(a: &WriteTouch, b: &WriteTouch) -> bool {
     }
 }
 
-/// Collect unheld write touches contributed recursively by child `ritual:` calls.
-fn collect_child_unheld_writes(
+/// Collect both held and unheld write touches contributed recursively by child
+/// `ritual:` calls (RH2 / SH3).
+fn collect_child_writes(
     def: &Ritual,
     resolver: Resolver<'_>,
     catalog: &dyn ToolCatalog,
-) -> Vec<(String, WriteTouch)> {
+) -> (Vec<WriteTouch>, Vec<(String, WriteTouch)>) {
     fn walk_children(
         def: &Ritual,
         resolver: Resolver<'_>,
         catalog: &dyn ToolCatalog,
         depth: usize,
+        inherited_templated: bool,
         visited: &mut BTreeSet<String>,
-        out: &mut Vec<(String, WriteTouch)>,
+        out: &mut (Vec<WriteTouch>, Vec<(String, WriteTouch)>),
     ) {
         if depth >= 8 {
             return;
@@ -564,14 +566,15 @@ fn collect_child_unheld_writes(
                 continue;
             };
             let call_label = format!("{} (ritual:{child_name})", step_label(step, i));
-            let call_templated = step
-                .arguments
-                .as_ref()
-                .map(|a| summonr_proto::util::canonical_json(&json!(a)).contains("${"))
-                .unwrap_or(false);
+            let call_templated = inherited_templated
+                || step
+                    .arguments
+                    .as_ref()
+                    .map(|a| summonr_proto::util::canonical_json(&json!(a)).contains("${"))
+                    .unwrap_or(false);
             let Some((_, _, child)) = resolver(child_name, step.version) else {
                 // Fail closed when a child ritual cannot be resolved.
-                out.push((call_label, WriteTouch::AnyWrite));
+                out.1.push((call_label, WriteTouch::AnyWrite));
                 continue;
             };
             if !visited.insert(child_name.clone()) {
@@ -579,10 +582,6 @@ fn collect_child_unheld_writes(
             }
             for cs in lint::walk(&child.steps).chain(lint::walk(&child.finally)) {
                 if let Some(op) = &cs.operation {
-                    let hold = parse_hold_spec(cs.hold.as_ref());
-                    if matches!(hold, HoldSpec::Always) {
-                        continue;
-                    }
                     let meta = op.split_once('.').and_then(|(r, t)| catalog.tool_meta(r, t));
                     let is_write = meta
                         .as_ref()
@@ -608,16 +607,22 @@ fn collect_child_unheld_writes(
                     } else {
                         classify_write_touch(op, &args, &target_json)
                     };
-                    out.push((call_label.clone(), touch));
+                    let hold = parse_hold_spec(cs.hold.as_ref());
+                    if !matches!(hold, HoldSpec::None) {
+                        out.0.push(touch.clone());
+                    }
+                    if !matches!(hold, HoldSpec::Always) {
+                        out.1.push((call_label.clone(), touch));
+                    }
                 }
             }
-            walk_children(&child, resolver, catalog, depth + 1, visited, out);
+            walk_children(&child, resolver, catalog, depth + 1, call_templated, visited, out);
             visited.remove(child_name);
         }
     }
     let mut visited = BTreeSet::new();
-    let mut out = Vec::new();
-    walk_children(def, resolver, catalog, 0, &mut visited, &mut out);
+    let mut out = (Vec::new(), Vec::new());
+    walk_children(def, resolver, catalog, 0, false, &mut visited, &mut out);
     out
 }
 
@@ -1084,18 +1089,22 @@ fn diff_effects(
         });
     }
 
-    // 6. Coarser shadow-write rule (NH2/NH3/RH2): whenever a ritual has an
-    //    unheld (or conditionally held) write — direct, `cmd.write`, or inside
-    //    a child ritual — whose resolved target may overlap a write held
-    //    anywhere in the same ritual, ANY change to that ritual is a relaxation
-    //    and needs `--confirm`.
+    // 6. Coarser shadow-write rule (NH2/NH3/RH2/SH3): whenever a ritual tree
+    //    has an unheld (or conditionally held) write — direct, `cmd.write`, or
+    //    inside a child ritual — whose resolved target may overlap a write held
+    //    anywhere in the ritual tree (parent or child), ANY change to that
+    //    ritual is a relaxation and needs `--confirm`.
     if crate::ritual::canonical_json(base) != crate::ritual::canonical_json(cand) {
-        let held_touches: Vec<&WriteTouch> = base_ops
+        let (base_child_held, _) = collect_child_writes(base, resolver, catalog);
+        let (cand_child_held, cand_child_unheld) = collect_child_writes(cand, resolver, catalog);
+        let mut held_touches: Vec<WriteTouch> = base_ops
             .iter()
             .chain(cand_ops.iter())
             .filter(|o| o.held() && !matches!(o.effect.as_str(), "pure" | "read"))
-            .map(|o| &o.touch)
+            .map(|o| o.touch.clone())
             .collect();
+        held_touches.extend(base_child_held);
+        held_touches.extend(cand_child_held);
         if !held_touches.is_empty() {
             for c in cand_ops
                 .iter()
@@ -1105,7 +1114,7 @@ fn diff_effects(
                     relaxed.insert(label(c));
                 }
             }
-            for (child_label, child_touch) in collect_child_unheld_writes(cand, resolver, catalog) {
+            for (child_label, child_touch) in cand_child_unheld {
                 if held_touches.iter().any(|h| touches_overlap(h, &child_touch)) {
                     relaxed.insert(child_label);
                 }

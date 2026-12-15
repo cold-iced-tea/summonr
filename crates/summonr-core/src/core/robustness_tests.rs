@@ -2324,7 +2324,7 @@ fn r3_n1_n2_sandboxed_drill_refuses_trial_and_git_and_file_writes_refuse_git_adm
     );
     h.call("grant", json!({"ritual": "git-st-only", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
     let st_run = h.run(json!({"target": "git-st-only"}));
-    assert_eq!(st_run["outcome"], "returned", "{st_run}");
+    assert_eq!(st_run["outcome"], "failed", "Round 7 allowlist must refuse core.fsmonitor before git runs: {st_run}");
     assert!(!live.join("fsmonitor-preconfigured").exists(), "git.status executed core.fsmonitor!");
     // And in a sandboxed drill, `git.status` itself is refused naming the confinement brief.
     let d_git = h.root.join("git-st.drill.yaml");
