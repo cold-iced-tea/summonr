@@ -1874,7 +1874,11 @@ mod tests {
         let dir = summonr_test_support::TempDir::new("summonr-ml");
         let repo = dir.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::write(repo.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            "[core]\n\tbare = false\n[include]\n\tpath = extra.cfg\n",
+        )
+        .unwrap();
         let slow_git = dir.join("slow-git.sh");
         std::fs::write(&slow_git, "#!/bin/sh\nsleep 5\n").unwrap();
         std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
