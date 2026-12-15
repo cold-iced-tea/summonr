@@ -16,5 +16,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
+[dev-dependencies]
+# Test-only: Marain-1 frames from marain's own encoder drive the Biba header
+# property test. Pinned to the revision that defines Marain-1 (@1.0).
+marain = { git = "https://github.com/cold-iced-tea/marain.git", rev = "e513a77" }
+
 [lints]
 workspace = true

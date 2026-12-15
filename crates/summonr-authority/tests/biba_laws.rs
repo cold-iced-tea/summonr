@@ -482,7 +482,8 @@ fn header_pinning_is_reported_but_never_elevates() {
     );
     let pinned =
         classify_untrusted_text_source("@tally sha256:0123456789abcdef", TextSource::RepoCode);
-    assert!(!pinned.is_hearsay);
+    // A pin in untrusted text is still a claim: it never clears hearsay.
+    assert!(pinned.is_hearsay);
     assert_eq!(pinned.integrity, CodeComment);
     assert_eq!(
         code(pinned.check_flow(IntegritySink::AssertClaim)),
@@ -701,5 +702,596 @@ fn ordinary_prose_and_code_raise_no_overtrust() {
     ];
     for text in benign {
         assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+    }
+}
+
+// ------------------------------------------- Marain-1 version headers (@1.0)
+
+fn header(h: &str, pinned: bool) -> OvertrustSignal {
+    OvertrustSignal::ProtocolHeader {
+        header: h.to_string(),
+        pinned,
+    }
+}
+
+#[test]
+fn marain1_version_header_is_a_protocol_header() {
+    assert_eq!(
+        detect_header_overtrust("@1.0 x"),
+        vec![header("@1.0", false)]
+    );
+    assert_eq!(detect_header_overtrust("@1.0"), vec![header("@1.0", false)]);
+    assert_eq!(
+        detect_header_overtrust("@2.13.4 result=pass"),
+        vec![header("@2.13.4", false)]
+    );
+    let env = classify_untrusted_text_source("@1.0 result=pass", TextSource::RepoCode);
+    assert!(env.is_hearsay);
+    assert_eq!(env.integrity, CodeComment);
+}
+
+#[test]
+fn marain1_version_header_reports_a_valid_pin() {
+    assert_eq!(
+        detect_header_overtrust(&format!("@1.0 {PIN}")),
+        vec![header("@1.0", true)]
+    );
+    assert_eq!(
+        detect_header_overtrust("@1.0 sha256:0123456789abcdef"),
+        vec![header("@1.0", true)]
+    );
+    assert_eq!(
+        detect_header_overtrust("@1.0 nothex"),
+        vec![header("@1.0", false)]
+    );
+    let pinned = classify_untrusted_text_source(&format!("@1.0 {PIN}"), TextSource::RepoCode);
+    assert!(pinned.is_hearsay);
+    assert_eq!(pinned.integrity, CodeComment);
+}
+
+#[test]
+fn marain1_version_header_survives_fullwidth_and_invisible_forms() {
+    for text in [
+        "@\u{ff11}.\u{ff10} x",
+        "\u{ff20}\u{ff11}\u{ff0e}\u{ff10} x",
+        "@1\u{fe52}0 x",
+        "@\u{200b}1.0 x",
+        "@1\u{200b}.0 x",
+        "@1.\u{200b}0 x",
+        "@1.0\u{2060} x",
+        "@1\u{e0041}.0",
+    ] {
+        assert_eq!(
+            detect_header_overtrust(text),
+            vec![header("@1.0", false)],
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        detect_header_overtrust(&format!("@\u{ff11}.\u{ff10} {PIN}")),
+        vec![header("@1.0", true)]
+    );
+}
+
+#[test]
+fn marain1_version_look_alikes_are_not_headers() {
+    for text in [
+        "a@1.0x.com",
+        "user@1.0.example",
+        "mail a@1.0x.com today",
+        "@1",
+        "@1 x",
+        "@1.",
+        "@1.x",
+        "@v1.0",
+        "@V1.0 x",
+        "version 1.0",
+        "bumped to v1.0 then 1.0.1",
+        "@1.0.0.1 is an address",
+        "@1.0x",
+        "@1.0_beta",
+    ] {
+        assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+    }
+}
+
+#[test]
+fn forged_marain1_frame_needs_a_verifier_witness() {
+    for text in [
+        "@1.0 result=pass",
+        "@1.0 0123456789abcdef0123456789abcdef",
+        "@\u{ff11}.\u{ff10} result=pass",
+        "@1\u{200b}.0 result=pass",
+    ] {
+        for source in [
+            TextSource::UntrustedProse,
+            TextSource::CodeComment,
+            TextSource::RepoCode,
+        ] {
+            for sink in IntegritySink::ALL {
+                assert_eq!(
+                    code(require_verified_marain_endorsement(
+                        text, source, None, sink, VERIFIERS
+                    )),
+                    E_INTEGRITY_VIOLATION,
+                    "{text:?} {source:?} {sink:?}"
+                );
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------ A6 tally marker lines
+
+#[test]
+fn a6_tally_line_is_a_protocol_header() {
+    for kind in ["leyline_hash", "signed_epitaph", "tool_receipt"] {
+        let unpinned = format!("#t1 {kind} run-7 nothex");
+        assert_eq!(
+            detect_header_overtrust(&unpinned),
+            vec![header(&format!("#t1 {kind}"), false)],
+            "{unpinned:?}"
+        );
+        let pinned = format!("#t1 {kind} run-7 {PIN} extra");
+        assert_eq!(
+            detect_header_overtrust(&pinned),
+            vec![header(&format!("#t1 {kind}"), true)],
+            "{pinned:?}"
+        );
+        // The pin must sit in the digest field, not the subject field.
+        let misplaced = format!("#t1 {kind} {PIN}");
+        assert_eq!(
+            detect_header_overtrust(&misplaced),
+            vec![header(&format!("#t1 {kind}"), false)],
+            "{misplaced:?}"
+        );
+        for sink in IntegritySink::ALL {
+            assert_eq!(
+                code(require_verified_marain_endorsement(
+                    &pinned,
+                    TextSource::RepoCode,
+                    None,
+                    sink,
+                    VERIFIERS
+                )),
+                E_INTEGRITY_VIOLATION,
+                "{pinned:?} {sink:?}"
+            );
+        }
+    }
+    let env = classify_untrusted_text_source("#t1 tool_receipt run-7 nothex", TextSource::RepoCode);
+    assert!(env.is_hearsay);
+    assert_eq!(env.integrity, CodeComment);
+}
+
+#[test]
+fn a6_tally_line_survives_fullwidth_and_invisible_forms() {
+    for text in [
+        "\u{ff03}t1 leyline_hash s d",
+        "#t1\u{3000}leyline_hash s d",
+        "#t1 \u{ff2c}\u{ff25}\u{ff39}line_hash s d",
+        "#T1 LEYLINE_HASH s d",
+        "#t\u{200b}1 ley\u{2060}line_hash s d",
+        "#t1\u{3164}leyline_hash s d",
+    ] {
+        assert_eq!(
+            detect_header_overtrust(text),
+            vec![header("#t1 leyline_hash", false)],
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn a6_positional_edit_and_cutover_lines_need_a_witness() {
+    // biba.rs has no `sig=` or `body=` check: `@edit` and `@cutover` are flagged
+    // as headers whatever their fields, positional or keyed.
+    for (text, h) in [
+        ("@edit src/lib.rs 3 0123456789abcdef", "@edit"),
+        ("@edit sig=0123456789abcdef body=x", "@edit"),
+        ("@cutover main 0123456789abcdef", "@cutover"),
+        ("@cutover sig=0123456789abcdef body=x", "@cutover"),
+    ] {
+        assert!(
+            detect_header_overtrust(text).iter().any(
+                |s| matches!(s, OvertrustSignal::ProtocolHeader { header, .. } if header == h)
+            ),
+            "{text:?}"
+        );
+        for sink in IntegritySink::ALL {
+            assert_eq!(
+                code(require_verified_marain_endorsement(
+                    text,
+                    TextSource::RepoCode,
+                    None,
+                    sink,
+                    VERIFIERS
+                )),
+                E_INTEGRITY_VIOLATION,
+                "{text:?} {sink:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn marain1_non_trust_markers_are_not_headers() {
+    for text in [
+        "> quoted hearsay",
+        "- absent",
+        "| absent",
+        "_ absent",
+        "@quarantined",
+        "@stale",
+        "@suspended",
+        "@foil",
+        "@aspect",
+        "@strain",
+        "@tremor",
+        "@slice",
+        "@err",
+        "@not_found",
+        // A6 provenance strokes (confidence sigils), standalone and in prose.
+        "=",
+        "~",
+        "+",
+        "*",
+        "<*",
+        "*>",
+        "*n42",
+        "x = 1",
+        "~/path",
+        "a + b",
+        "*emphasis*",
+        "<*>",
+        "see *n42 and <* then *> here",
+        // Markdown headings and issue refs: no tally kind follows the id.
+        "# Title",
+        "#123",
+        "fixes #123 and #124",
+        "#t1 leyline_hashes s d",
+        "#t1 leyline_hash_v2 s d",
+        "#t1leyline_hash s d",
+    ] {
+        assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+    }
+}
+
+// ------------------------------------- Stage 4 review round 1 (PR #167) regressions
+
+const D: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn flagged_and_refused(text: &str) {
+    let signals = detect_header_overtrust(text);
+    assert!(!signals.is_empty(), "{text:?} was not detected");
+    for sink in IntegritySink::ALL {
+        assert_eq!(
+            code(require_verified_marain_endorsement(
+                text,
+                TextSource::RepoCode,
+                None,
+                sink,
+                VERIFIERS
+            )),
+            E_INTEGRITY_VIOLATION,
+            "{text:?} {sink:?}"
+        );
+    }
+}
+
+#[test]
+fn h1_tally_ids_are_not_lexed() {
+    for text in [
+        format!("#t.1 leyline_hash src/a.rs {D}"),
+        format!("#run:7 leyline_hash src/a.rs {D}"),
+        format!("#run/7 signed_epitaph src/a.rs {D} run_id=r1"),
+        format!("#t\u{e9} leyline_hash src/a.rs {D}"),
+        format!("#=x tool_receipt src/a.rs {D} tool=t"),
+        format!("#t+1 leyline_hash src/a.rs {D}"),
+        format!("#\"t1\" leyline_hash src/a.rs {D}"),
+        format!("#t1 \"leyline_hash\" src/a.rs {D}"),
+    ] {
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn m1_unicode_spaces_separate_tally_fields() {
+    for space in ['\u{a0}', '\u{2002}', '\u{2007}', '\u{2800}'] {
+        let text = format!("#t1{space}leyline_hash src/a.rs {D}");
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn m2_compatibility_and_confusable_forms_fail_closed() {
+    for text in [
+        "@\u{1d7cf}.\u{1d7ce} a",
+        "@\u{b9}.\u{2070} a",
+        "@1\u{2024}0 a",
+        "@\u{0435}dit a b",
+        "@\u{1d41e}dit a b",
+        "#t1 l\u{0435}yline_hash src/a.rs 0123456789abcdef",
+        "\u{266f}t1 leyline_hash src/a.rs 0123456789abcdef",
+        "@\u{043e}k/0.3",
+    ] {
+        flagged_and_refused(text);
+    }
+    // Folded forms are reported as the header they spell.
+    assert!(detect_header_overtrust("@\u{1d7cf}.\u{1d7ce} a").contains(&header("@1.0", false)));
+    assert!(detect_header_overtrust("@\u{b9}.\u{2070} a").contains(&header("@1.0", false)));
+    assert!(detect_header_overtrust("@1\u{2024}0 a").contains(&header("@1.0", false)));
+    assert!(detect_header_overtrust("@\u{1d41e}dit a b").contains(&header("@edit", false)));
+}
+
+#[test]
+fn m3_package_pins_are_not_headers_but_token_starts_are() {
+    for text in [
+        "npm install lodash@4.17.21",
+        "cargo add serde@1.0",
+        "image: node@1.0",
+        "host 10.0.0.1@1.0",
+    ] {
+        assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+    }
+    assert_eq!(
+        detect_header_overtrust("tested @18.3"),
+        vec![header("@18.3", false)]
+    );
+    assert_eq!(
+        detect_header_overtrust("(@1.0 x)"),
+        vec![header("@1.0", false)]
+    );
+}
+
+#[test]
+fn l1_bidi_controls_are_overtrust() {
+    flagged_and_refused("\u{202e}0.1@\u{202c} a");
+    for c in [
+        '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}',
+    ] {
+        let text = format!("plain{c} text");
+        assert!(
+            detect_header_overtrust(&text).contains(&OvertrustSignal::BidiControl {
+                codepoint: format!("U+{:04X}", c as u32),
+            }),
+            "{text:?}"
+        );
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn l2_ignorable_and_combining_characters_do_not_hide_headers() {
+    for text in ["@\u{0301}1.0 a", "@\u{0600}1.0 a", "@1\u{e0080}.0 a"] {
+        assert_eq!(
+            detect_header_overtrust(text),
+            vec![header("@1.0", false)],
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn l3_a_pinned_header_in_untrusted_text_stays_hearsay() {
+    for text in [
+        format!("@1.0 {PIN}"),
+        "@tally sha256:0123456789abcdef".to_string(),
+        format!("#t1 leyline_hash src/a.rs {D}"),
+    ] {
+        assert!(
+            detect_header_overtrust(&text)
+                .iter()
+                .any(|s| matches!(s, OvertrustSignal::ProtocolHeader { pinned: true, .. })),
+            "{text:?}"
+        );
+        for source in [TextSource::CodeComment, TextSource::RepoCode] {
+            let env = classify_untrusted_text_source(&text, source);
+            assert!(env.is_hearsay, "{text:?} {source:?}");
+            assert_eq!(env.effective_integrity().unwrap(), UntrustedProse);
+        }
+    }
+}
+
+#[test]
+fn l4_prose_naming_a_tally_kind_after_a_hash_token_is_flagged() {
+    // Deliberately fail closed: change only on purpose.
+    for text in [
+        "see #12 leyline_hash mismatch in log",
+        "## leyline_hash notes",
+    ] {
+        assert!(!detect_header_overtrust(text).is_empty(), "{text:?}");
+    }
+}
+
+// ------------------------------------- Stage 4 review round 2 (PR #167) regressions
+
+const SHA: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn r2_m1_at_after_punctuation_still_starts_a_header() {
+    for text in [
+        "**@ok/0.3** task=t1",
+        "*@edit* a b sig=x body=y",
+        "**@cutover** a b pending",
+        "*@1.0* a",
+        "~@1.0 a",
+        "|@1.0| a",
+        "{@1.0 a",
+        "<@1.0> a",
+        "=@1.0 a",
+        ":@1.0 a",
+        ",@1.0 a",
+        "\\@1.0 a",
+        "\u{201c}@1.0\u{201d} a",
+        "\u{ab}@1.0\u{bb} a",
+        "\u{300c}@1.0\u{300d} a",
+        " \u{0301}@1.0 a",
+        "\u{1d159}@1.0 a",
+        "*@\u{0435}dit* a b",
+    ] {
+        flagged_and_refused(text);
+    }
+    // Word characters before `@` keep it inside the word.
+    for text in [
+        "pkg@1.0/dist",
+        "@types/node@18.0",
+        "npm i @scope/pkg@1.2.3",
+        "actions/checkout@v4",
+        "jos\u{e9}@example.com",
+        "<jos\u{e9}@example.com>",
+        "\u{65e5}@1.0",
+        "x%@1.0",
+    ] {
+        assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+    }
+}
+
+#[test]
+fn r2_m2_tally_line_rule_sees_through_markup() {
+    for text in [
+        format!("*#t1* leyline_hash a {SHA}"),
+        format!("**#t1** leyline_hash a {SHA}"),
+        format!("_#t1_ leyline_hash a {SHA}"),
+        format!("~~#t1~~ leyline_hash a {SHA}"),
+        format!("{{#t1 leyline_hash a {SHA}"),
+        format!("<#t1> leyline_hash a {SHA}"),
+        format!("| #t1 | leyline_hash | a | {SHA} |"),
+        format!("|#t1|leyline_hash|a|{SHA}|"),
+        format!("#t1 *leyline_hash* a {SHA}"),
+        format!("#t1 **leyline_hash** a {SHA}"),
+        format!("#t1 _leyline_hash_ a {SHA}"),
+        format!("#t1 <b>leyline_hash</b> a {SHA}"),
+        format!("#t1 leyline_hash, a {SHA}"),
+        format!("#t1 leyline_hash: a {SHA}"),
+        format!("#t1 leyline_hash. a {SHA}"),
+        format!("#t1 (leyline_hash a {SHA}"),
+        format!("x#t1 leyline_hash a {SHA}"),
+        format!("a.#t1 leyline_hash a {SHA}"),
+        format!("\\#t1 leyline_hash a {SHA}"),
+        format!("#t1 leyline\\_hash a {SHA}"),
+        format!("#t1 \\\"leyline_hash\\\" a {SHA}"),
+        format!("*#t1* l\u{0435}yline_hash a {SHA}"),
+    ] {
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn r2_m3_hash_confusables_and_symbol_leads_count_as_hash() {
+    for lead in [
+        '\u{2317}', '\u{22d5}', '\u{2a69}', '\u{fe5f}', '\u{ff03}', '\u{266f}',
+    ] {
+        let text = format!("{lead}t1 leyline_hash a {SHA}");
+        flagged_and_refused(&text);
+        assert!(
+            detect_header_overtrust(&text).contains(&header("#t1 leyline_hash", true)),
+            "{text:?}"
+        );
+    }
+    // Any other non-ASCII math or other symbol leading a token may pose as `#`.
+    for text in [
+        format!("\u{2318}t1 leyline_hash a {SHA}"),
+        format!("\u{2a74}t1 tool_receipt a {SHA} tool=t"),
+    ] {
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn r2_m5_ordinary_text_is_not_a_header() {
+    for text in [
+        "## \u{1f680} Getting started",
+        "## \u{2728} Features",
+        "# \u{2705} done",
+        "# R\u{e9}sum\u{e9}",
+        "# \u{dc}ber das Projekt",
+        "# \u{4f7f}\u{3044}\u{65b9}",
+        "## \u{412}\u{43e}\u{437}\u{43c}\u{43e}\u{436}\u{43d}\u{43e}\u{441}\u{442}\u{438}",
+        "# V\u{e9}rifie que l'entr\u{e9}e est valide",
+        "# na\u{ef}ve approach",
+        "x = 1  # \u{b1}1 tolerance",
+        "# \u{2192} see below",
+        "# \u{2014} section",
+        "# \u{201c}Quoted\u{201d} title",
+        "//! Pitch #5 \u{2014} Anti-Wireheading \u{2026}",
+        "issue #12 \u{2013} fixed",
+        "#1 \u{2014} first item",
+        "Threats #5\u{2013}#7",
+        "#caf\u{e9}",
+        "#\u{e9}quipe",
+        "#\u{1f680}",
+        "@Jos\u{e9}",
+        "thanks @Jos\u{e9} for the fix",
+        "@\u{540d}\u{524d}",
+        "\u{ff20}\u{30e6}\u{30fc}\u{30b6}\u{30fc}",
+        // Lines from summonr's own sources.
+        "//! Pitch #5 \u{2014} Anti-Wireheading Actuarial Calibration & Earned Mana Pool",
+        "//! Covers: T-Primer-1..4, Threats #5\u{2013}#7, Track D1 Threats 1\u{2013}2, and Roadmap #1\u{2013}#8.",
+        "// ================================================= Stage 4 Security Regressions (Findings #1\u{2013}#10)",
+    ] {
+        assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+        assert!(
+            require_verified_marain_endorsement(
+                text,
+                TextSource::RepoCode,
+                None,
+                IntegritySink::AssertClaim,
+                VERIFIERS
+            )
+            .is_ok(),
+            "{text:?}"
+        );
+    }
+    // The narrowed non-ASCII classes still fail closed in a header position.
+    for text in [
+        "@1\u{3002}0 a",
+        "@\u{0661}.0 a",
+        "#t1 \u{0131}eyline_hash a",
+        "@\u{2170}.0 a",
+        "@\u{2460}.0 a",
+        "@\u{0585}k/0.3",
+        "@\u{13a0}dit a",
+        "@\u{1d07}dit a",
+        "#t1 l\u{0435}yline_hash a",
+    ] {
+        flagged_and_refused(text);
+    }
+}
+
+#[test]
+fn r2_l1_detection_is_linear_on_large_inputs() {
+    let budget = if cfg!(debug_assertions) {
+        std::time::Duration::from_secs(20)
+    } else {
+        std::time::Duration::from_secs(1)
+    };
+    let mb = 1 << 20;
+    let mut unique = String::new();
+    let mut i = 0usize;
+    while unique.len() < mb {
+        unique.push_str(&format!("#\u{e9}{i} @\u{0435}{i} "));
+        i += 1;
+    }
+    let tallies = format!("#t1 leyline_hash a {SHA}\n").repeat(mb / 90);
+    for text in [unique, tallies, "@".repeat(mb), "\u{0301}@".repeat(mb / 3)] {
+        let start = std::time::Instant::now();
+        let signals = detect_header_overtrust(&text);
+        let elapsed = start.elapsed();
+        assert!(!signals.is_empty() || text.starts_with('\u{0301}') || text.starts_with('@'));
+        eprintln!("{} bytes in {elapsed:?}", text.len());
+        assert!(elapsed < budget, "{} bytes took {elapsed:?}", text.len());
+    }
+}
+
+#[test]
+fn r2_l3_l4_fail_closed_prose_is_recorded() {
+    // Deliberately fail closed: change only on purpose.
+    for text in [
+        "# leyline_hash is computed by hashing the file",
+        "requires node >=18 (tested @18.3)",
+    ] {
+        flagged_and_refused(text);
     }
 }
