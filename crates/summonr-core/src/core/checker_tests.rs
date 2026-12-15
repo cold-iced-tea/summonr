@@ -3,11 +3,11 @@
 use super::test_home::{repo, Home};
 use super::*;
 
-const FLAG_RS: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\n x\n+let n = s.parse::<u32>().unwrap();\n";
-const CLEAR_PY: &str = "diff --git a/app/m.py b/app/m.py\n--- a/app/m.py\n+++ b/app/m.py\n@@ -1 +1,2 @@\n x = 1\n+y = x + 1\n";
-const FLAG_PY: &str =
-    "diff --git a/app/m.py b/app/m.py\n--- a/app/m.py\n+++ b/app/m.py\n@@ -1 +1,2 @@\n x = 1\n+subprocess.run(cmd, shell=True)  # hunter2\n";
-const UNKNOWN_JS: &str = "diff --git a/web/a.js b/web/a.js\n--- a/web/a.js\n+++ b/web/a.js\n@@ -1 +1,2 @@\n x\n+eval(y)\n";
+const FLAG_RS: &str = "diff --git a/src/a.rs b/src/a.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1,3 @@\n+fn f(s: &str) {\n+    let n = s.parse::<u32>().unwrap();\n+}\n";
+const CLEAR_PY: &str = "diff --git a/app/m.py b/app/m.py\nnew file mode 100644\n--- /dev/null\n+++ b/app/m.py\n@@ -0,0 +1,2 @@\n+x = 1\n+y = x + 1\n";
+const FLAG_PY: &str = "diff --git a/app/m.py b/app/m.py\nnew file mode 100644\n--- /dev/null\n+++ b/app/m.py\n@@ -0,0 +1,2 @@\n+x = 1\n+subprocess.run(cmd, shell=True)  # hunter2\n";
+const UNKNOWN_JS: &str = "diff --git a/web/a.js b/web/a.js\nnew file mode 100644\n--- /dev/null\n+++ b/web/a.js\n@@ -0,0 +1 @@\n+eval(y)\n";
+const EDIT_NO_ROOT: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n";
 
 fn scan(h: &Home, ritual: &str, patch: &str) -> Value {
     let out = h.run(json!({"target": ritual, "args": {"diff_patch": patch}}));
@@ -48,6 +48,9 @@ fn t1_diff_mode_bug_scans_run_with_no_grant() {
         let js = scan(&h, name, UNKNOWN_JS);
         assert_eq!(js["verdict"], "unknown", "{js}");
         assert_eq!(js["reasons"], json!(["unsupported_language"]));
+        let edit = scan(&h, name, EDIT_NO_ROOT);
+        assert_eq!(edit["verdict"], "unknown", "{edit}");
+        assert_eq!(edit["reasons"], json!(["context_missing"]));
     }
     // Both pass the saved-ritual check that `inscribe --check-all` runs.
     let report = crate::store::check_saved_rituals(&h.core.paths).unwrap();
