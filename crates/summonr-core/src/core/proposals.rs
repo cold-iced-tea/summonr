@@ -2663,4 +2663,58 @@ steps:
             .expect_err("accept without --confirm must be refused");
         assert_eq!(err.code, "state_conflict", "{err:?}");
     }
+
+    /// N5 regression (end-to-end): changing a data step that feeds an `if:` guard
+    /// on an unheld decoy beside a held copy must require `--confirm`.
+    #[test]
+    fn r3_n5_proposal_data_guard_flip_requires_confirm() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir.to_string_lossy().to_string();
+        let def = |go_json: &str| {
+            format!(
+                r#"
+ritual: decoy-data-guard
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+mana: {{requests: 0, tool_calls: 4}}
+steps:
+  - id: g
+    operation: data.parse_json
+    arguments:
+      text: '{go_json}'
+      schema:
+        type: object
+        required: [go]
+        properties:
+          go: {{type: boolean}}
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: billing.rs, text: prod}}
+  - id: gate
+    if: "steps.g.output.go"
+    then:
+      - id: decoy
+        operation: file.write_text
+        arguments: {{root: "{root}", path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (_, v1_hash) = home.inscribe_yaml_version("dg-v1.yaml", &def(r#"{"go":false}"#), false);
+        let prop = home
+            .call("propose_ritual", json!({"definition": def(r#"{"go":true}"#), "revises_hash": v1_hash}))
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        let diff = &shown["review"]["revision_diff"];
+        assert_eq!(diff["requires_confirm"], true, "data-step guard flip must require confirm: {diff}");
+        let err = home
+            .call("proposal_accept", json!({"id": pid}))
+            .expect_err("accept without --confirm must be refused");
+        assert_eq!(err.code, "state_conflict", "{err:?}");
+    }
 }

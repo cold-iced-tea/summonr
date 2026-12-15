@@ -511,6 +511,111 @@ fn step_hold_relaxed(base: &OpSite, cand: &OpSite) -> bool {
     hold_is_relaxed(&base.hold, &cand.hold) || (base.held() && !base.unbound && cand.unbound)
 }
 
+/// Extract every `steps.<id>` reference from an expression or canonical JSON text.
+fn extract_step_refs(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let bytes = text.as_bytes();
+    let needle = b"steps.";
+    let mut i = 0;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let start = i + needle.len();
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            if end > start {
+                out.insert(text[start..end].to_string());
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Map every named step in `def` to `(canonical_repr, referenced_step_ids)`.
+fn collect_step_defs(def: &Ritual) -> BTreeMap<String, (String, Vec<String>)> {
+    fn visit(steps: &[Step], out: &mut BTreeMap<String, (String, Vec<String>)>) {
+        for step in steps {
+            if let Some(id) = &step.id {
+                let repr = summonr_proto::util::canonical_json(&json!({
+                    "operation": step.operation,
+                    "arguments": step.arguments,
+                    "model": step.model,
+                    "ritual": step.ritual,
+                    "version": step.version,
+                    "hash": step.hash,
+                    "each": step.each,
+                    "if": step.cond,
+                    "match": step.match_expr,
+                    "assert": step.assert,
+                    "fail": step.fail,
+                }));
+                let refs: Vec<String> = extract_step_refs(&repr).into_iter().collect();
+                out.insert(id.clone(), (repr, refs));
+            }
+            if let Some(b) = step.steps.as_deref() {
+                visit(b, out);
+            }
+            if let Some(b) = step.then.as_deref() {
+                visit(b, out);
+            }
+            if let Some(cases) = &step.cases {
+                for b in cases.values() {
+                    visit(b, out);
+                }
+            }
+            if let Some(b) = step.otherwise.as_deref() {
+                visit(b, out);
+            }
+            if let Some(b) = step.unknown.as_deref() {
+                visit(b, out);
+            }
+            if let Some(b) = step.fallback.as_deref() {
+                visit(b, out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    visit(&def.steps, &mut out);
+    visit(&def.finally, &mut out);
+    out
+}
+
+/// Hash every step referenced by `expr` (transitively through `steps.X`), using
+/// each step's op and canonical arguments, so any change in a guard's data
+/// dependency changes the guarded step's effect-identity site.
+fn guard_deps_hash(expr: &str, step_defs: &BTreeMap<String, (String, Vec<String>)>) -> String {
+    let mut queue: Vec<String> = extract_step_refs(expr).into_iter().collect();
+    let mut visited = BTreeSet::new();
+    let mut resolved: BTreeMap<String, String> = BTreeMap::new();
+    while let Some(id) = queue.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        if let Some((repr, deps)) = step_defs.get(&id) {
+            resolved.insert(id, repr.clone());
+            for d in deps {
+                if !visited.contains(d) {
+                    queue.push(d.clone());
+                }
+            }
+        }
+    }
+    if resolved.is_empty() {
+        String::new()
+    } else {
+        let canonical = summonr_proto::util::canonical_json(&json!(resolved));
+        format!("#deps={}", summonr_proto::util::sha256_hex(canonical.as_bytes()))
+    }
+}
+
 /// Every operation step of `def` (steps, then `finally`) with its site.
 fn held_sites(def: &Ritual, report: &ValidationReport, catalog: &dyn ToolCatalog) -> Vec<OpSite> {
     let reported: BTreeMap<&str, &str> = report
@@ -519,12 +624,14 @@ fn held_sites(def: &Ritual, report: &ValidationReport, catalog: &dyn ToolCatalog
         .filter(|e| e.kind == "operation")
         .map(|e| (e.what.as_str(), e.effect.as_str()))
         .collect();
+    let step_defs = collect_step_defs(def);
     fn walk(
         steps: &[Step],
         path: &str,
         idx: &mut usize,
         catalog: &dyn ToolCatalog,
         reported: &BTreeMap<&str, &str>,
+        step_defs: &BTreeMap<String, (String, Vec<String>)>,
         out: &mut Vec<OpSite>,
     ) {
         let mut cur_path = path.to_string();
@@ -568,67 +675,97 @@ fn held_sites(def: &Ritual, report: &ValidationReport, catalog: &dyn ToolCatalog
             }
             let me = step_label(step, i);
             let q = |s: &Option<String>| summonr_proto::util::canonical_json(&json!(s));
+            let deps = |s: &Option<String>| {
+                s.as_deref()
+                    .map(|e| guard_deps_hash(e, step_defs))
+                    .unwrap_or_default()
+            };
             if let Some(body) = step.steps.as_deref() {
-                walk(body, &format!("{cur_path}/each{}", q(&step.each)), idx, catalog, reported, out);
+                walk(
+                    body,
+                    &format!("{cur_path}/each{}{}", q(&step.each), deps(&step.each)),
+                    idx,
+                    catalog,
+                    reported,
+                    step_defs,
+                    out,
+                );
             }
             if let Some(b) = step.then.as_deref() {
-                walk(b, &format!("{cur_path}/if{}.then", q(&step.cond)), idx, catalog, reported, out);
+                walk(
+                    b,
+                    &format!("{cur_path}/if{}{}.then", q(&step.cond), deps(&step.cond)),
+                    idx,
+                    catalog,
+                    reported,
+                    step_defs,
+                    out,
+                );
             }
             if let Some(cases) = &step.cases {
+                let md = deps(&step.match_expr);
                 for (k, b) in cases {
                     let k = summonr_proto::util::canonical_json(&json!(k));
                     walk(
                         b,
-                        &format!("{cur_path}/match{}.case{k}", q(&step.match_expr)),
+                        &format!("{cur_path}/match{}{md}.case{k}", q(&step.match_expr)),
                         idx,
                         catalog,
                         reported,
+                        step_defs,
                         out,
                     );
                 }
             }
             if let Some(b) = step.otherwise.as_deref() {
                 let head = if step.match_expr.is_some() {
-                    format!("match{}", q(&step.match_expr))
+                    format!("match{}{}", q(&step.match_expr), deps(&step.match_expr))
                 } else {
-                    format!("if{}", q(&step.cond))
+                    format!("if{}{}", q(&step.cond), deps(&step.cond))
                 };
-                walk(b, &format!("{cur_path}/{head}.else"), idx, catalog, reported, out);
+                walk(b, &format!("{cur_path}/{head}.else"), idx, catalog, reported, step_defs, out);
             }
             if let Some(b) = step.unknown.as_deref() {
-                walk(b, &format!("{cur_path}/if{}.unknown", q(&step.cond)), idx, catalog, reported, out);
+                walk(
+                    b,
+                    &format!("{cur_path}/if{}{}.unknown", q(&step.cond), deps(&step.cond)),
+                    idx,
+                    catalog,
+                    reported,
+                    step_defs,
+                    out,
+                );
             }
             if let Some(b) = step.fallback.as_deref() {
                 let me = summonr_proto::util::canonical_json(&json!(me));
-                walk(b, &format!("{cur_path}/fallback{me}"), idx, catalog, reported, out);
+                walk(b, &format!("{cur_path}/fallback{me}"), idx, catalog, reported, step_defs, out);
             }
             // Sequential reachability guards (`assert:`, `fail:`, desugared
             // `if: not(cond) then [data.assert]`, or direct `data.assert`)
             // govern every step that follows in this block.
             if step.assert.is_some() {
-                cur_path.push_str(&format!("/assert{}", q(&step.assert)));
+                cur_path.push_str(&format!("/assert{}{}", q(&step.assert), deps(&step.assert)));
             } else if step.fail.is_some() {
                 cur_path.push_str("/fail");
             } else if step.operation.as_deref() == Some("data.assert") {
                 let cond = step.arguments.as_ref().and_then(|a| a.get("condition"));
-                cur_path.push_str(&format!(
-                    "/data_assert{}",
-                    summonr_proto::util::canonical_json(&json!(cond))
-                ));
+                let cond_json = summonr_proto::util::canonical_json(&json!(cond));
+                let cd = guard_deps_hash(&cond_json, step_defs);
+                cur_path.push_str(&format!("/data_assert{cond_json}{cd}"));
             } else if step.cond.is_some()
                 && step
                     .then
                     .as_deref()
                     .is_some_and(|t| t.iter().any(|x| x.operation.as_deref() == Some("data.assert")))
             {
-                cur_path.push_str(&format!("/assert_if{}", q(&step.cond)));
+                cur_path.push_str(&format!("/assert_if{}{}", q(&step.cond), deps(&step.cond)));
             }
         }
     }
     let mut out = Vec::new();
     let mut idx = 0;
-    walk(&def.steps, "steps", &mut idx, catalog, &reported, &mut out);
-    walk(&def.finally, "finally", &mut idx, catalog, &reported, &mut out);
+    walk(&def.steps, "steps", &mut idx, catalog, &reported, &step_defs, &mut out);
+    walk(&def.finally, "finally", &mut idx, catalog, &reported, &step_defs, &mut out);
     out
 }
 
@@ -1978,5 +2115,89 @@ steps:
             "unconditional hold:true should not trigger rule 5: {:?}",
             diff_a.effects.added_write_effects
         );
+    }
+
+    #[test]
+    fn r3_n5_data_step_guard_dependency_change_requires_confirm() {
+        // N5 regression: effect identity hashes every step a guard references,
+        // transitively through `steps.X`. Changing an upstream data step feeding
+        // `if: steps.g.output == "yes"` (or `match: steps.g.output`) must flag
+        // both `relaxed_holds` and `added_write_effects` and require `--confirm`.
+        let catalog = TestCatalog;
+        let mk_if = |go_val: &str, unrelated: &str| {
+            format!(
+                r#"
+ritual: decoy-data-guard
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: /srv/test}}}}
+steps:
+  - id: other
+    operation: data.trim
+    arguments: {{text: "{unrelated}"}}
+  - id: raw
+    operation: data.trim
+    arguments: {{text: "{go_val}"}}
+  - id: g
+    operation: data.trim
+    arguments: {{text: "${{steps.raw.output}}"}}
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: /srv/test, path: billing.rs, text: prod}}
+  - id: gate
+    if: "steps.g.output == \"yes\""
+    then:
+      - id: decoy
+        operation: file.write_text
+        arguments: {{root: /srv/test, path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (base, rep_base) = parse_and_validate(&mk_if("no", "a"));
+        let (cand, rep_cand) = parse_and_validate(&mk_if("yes", "a"));
+        let diff = diff_revisions_with_catalog(&base, &rep_base, &cand, &rep_cand, &|_, _| None, &catalog);
+        assert!(diff.requires_confirm, "transitive guard dependency change must require confirm: {diff:?}");
+        assert!(!diff.effects.relaxed_holds.is_empty(), "{:?}", diff.effects);
+        assert!(!diff.effects.added_write_effects.is_empty(), "{:?}", diff.effects);
+
+        // Control: changing an unrelated step (`other`) does NOT trigger confirm.
+        let (ctrl, rep_ctrl) = parse_and_validate(&mk_if("no", "b"));
+        let diff_ctrl = diff_revisions_with_catalog(&base, &rep_base, &ctrl, &rep_ctrl, &|_, _| None, &catalog);
+        assert!(!diff_ctrl.requires_confirm, "unrelated step edit must not require confirm: {diff_ctrl:?}");
+
+        // `match:` variant with data-step guard dependency.
+        let mk_match = |go_val: &str| {
+            format!(
+                r#"
+ritual: decoy-match-guard
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: /srv/test}}}}
+steps:
+  - id: g
+    operation: data.trim
+    arguments: {{text: "{go_val}"}}
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {{root: /srv/test, path: billing.rs, text: prod}}
+  - id: gate
+    match: "steps.g.output"
+    cases:
+      yes:
+        - id: decoy
+          operation: file.write_text
+          arguments: {{root: /srv/test, path: billing.rs, text: decoy}}
+"#
+            )
+        };
+        let (bm, rep_bm) = parse_and_validate(&mk_match("no"));
+        let (cm, rep_cm) = parse_and_validate(&mk_match("yes"));
+        let diff_m = diff_revisions_with_catalog(&bm, &rep_bm, &cm, &rep_cm, &|_, _| None, &catalog);
+        assert!(diff_m.requires_confirm, "match guard dependency change must require confirm: {diff_m:?}");
+        assert!(!diff_m.effects.relaxed_holds.is_empty(), "{:?}", diff_m.effects);
     }
 }
