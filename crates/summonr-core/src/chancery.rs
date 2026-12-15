@@ -463,11 +463,44 @@ impl Writ {
     }
 }
 
-/// Returns `true` if `s` contains any Unicode control character (`\0`, `\n`,
-/// `\t`, C0/DEL/C1). Aspect digests containing control characters are refused
-/// at record and query time rather than silently stripped (Finding M1).
-pub fn has_control_char(s: &str) -> bool {
-    s.chars().any(char::is_control)
+/// Returns `true` for Unicode invisible, zero-width, BiDi override,
+/// line/paragraph separator (`U+2028`/`U+2029`), soft-hyphen, filler,
+/// variation selector, and tag format characters. Mirrored character for
+/// character from scry's `validate_safe_label` (`scry-core/src/lib.rs`).
+pub fn is_invisible_or_bidi_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x115F..=0x1160
+            | 0x180B..=0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x206F
+            | 0x2800
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xFFF9..=0xFFFB
+            | 0xE0000..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// Returns `true` if `c` is a Unicode control character (`Cc`) or a disallowed
+/// invisible/BiDi/separator format character (mirroring scry's
+/// `validate_safe_label`).
+pub fn is_disallowed_aspect_char(c: char) -> bool {
+    c.is_control() || is_invisible_or_bidi_char(c)
+}
+
+/// Returns `true` if `s` contains any disallowed control, line/paragraph
+/// separator, BOM, zero-width, BiDi, or invisible character. Checked before
+/// any trimming at record and query time (Findings M1 / M1-r2).
+pub fn has_disallowed_aspect_char(s: &str) -> bool {
+    s.chars().any(is_disallowed_aspect_char)
 }
 
 /// Returns `true` if S7 redaction modifies `s` or if `s` already contains the
@@ -479,9 +512,9 @@ pub fn is_aspect_digest_s7_tainted(s: &str) -> bool {
 
 pub fn save_writ(state_dir: &Path, writ: &Writ) -> Result<PathBuf, RpcErr> {
     validate_record_id(&writ.writ_id, "writ")?;
-    if has_control_char(&writ.aspect_digest) {
+    if has_disallowed_aspect_char(&writ.aspect_digest) {
         return Err(RpcErr::invalid(
-            "aspect_digest must not contain control characters",
+            "aspect_digest must not contain control or invisible/BiDi characters",
         ));
     }
     let clean = writ.clone().sanitized_for_storage();
@@ -531,9 +564,9 @@ pub fn match_writs(
     limit: usize,
 ) -> Result<Vec<Writ>, RpcErr> {
     if let Some(raw_q) = aspect_digest {
-        if has_control_char(raw_q) {
+        if has_disallowed_aspect_char(raw_q) {
             return Err(RpcErr::invalid(
-                "aspect_digest must not contain control characters",
+                "aspect_digest must not contain control or invisible/BiDi characters",
             ));
         }
     }
@@ -551,7 +584,7 @@ pub fn match_writs(
     for w in raw_all {
         let mut score = 0u8;
         if let Some(ref aq) = aspect_q {
-            if !has_control_char(&w.aspect_digest)
+            if !has_disallowed_aspect_char(&w.aspect_digest)
                 && !is_aspect_digest_s7_tainted(&w.aspect_digest)
                 && &aspect_key(&w.aspect_digest) == aq
             {
@@ -1756,6 +1789,141 @@ mod tests {
                 .expect("query clean A")
                 .is_empty()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    /// M1-r2 parity test: verifies `is_disallowed_aspect_char` matches scry's
+    /// `validate_safe_label` character-for-character across all 1,112,064
+    /// Unicode scalar values, and pins the exact set size so any divergence on
+    /// either side fails this test immediately.
+    #[test]
+    fn m1_r2_disallowed_aspect_char_matches_scry_validate_safe_label_parity() {
+        // Mirror of scry-core/src/lib.rs (`is_invisible_or_bidi_char` +
+        // `validate_safe_label`, rev b26b32a).
+        const SCRY_RANGES: &[(u32, u32)] = &[
+            (0x0000, 0x001F),   // C0 controls
+            (0x007F, 0x009F),   // DEL + C1 controls
+            (0x00AD, 0x00AD),   // soft hyphen
+            (0x034F, 0x034F),   // combining grapheme joiner
+            (0x061C, 0x061C),   // Arabic letter mark
+            (0x115F, 0x1160),   // Hangul fillers
+            (0x180B, 0x180E),   // Mongolian free variation selectors + vowel sep
+            (0x200B, 0x200F),   // zero-width space/joiners + LRM/RLM
+            (0x2028, 0x202E),   // line/paragraph separators + BiDi overrides
+            (0x2060, 0x206F),   // word joiner + invisible ops + BiDi isolates
+            (0x2800, 0x2800),   // Braille pattern blank
+            (0x3164, 0x3164),   // Hangul filler
+            (0xFE00, 0xFE0F),   // variation selectors 1..16
+            (0xFEFF, 0xFEFF),   // BOM / ZWNBSP
+            (0xFFA0, 0xFFA0),   // halfwidth Hangul filler
+            (0xFFF9, 0xFFFB),   // interlinear annotation controls
+            (0xE0000, 0xE007F), // Unicode tag characters
+            (0xE0100, 0xE01EF), // variation selectors supplement
+        ];
+        let scry_refuses = |c: char| -> bool {
+            let cp = c as u32;
+            SCRY_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
+        };
+
+        let expected_count: usize = SCRY_RANGES
+            .iter()
+            .map(|&(lo, hi)| (hi - lo + 1) as usize)
+            .sum();
+        let mut actual_count = 0usize;
+
+        for cp in 0x0000u32..=0x10FFFFu32 {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let ours = is_disallowed_aspect_char(ch);
+            let scrys = scry_refuses(ch);
+            assert_eq!(
+                ours, scrys,
+                "parity mismatch at U+{cp:04X}: summonr={ours}, scry={scrys}"
+            );
+            if ours {
+                actual_count += 1;
+            }
+        }
+        assert_eq!(
+            actual_count, expected_count,
+            "total disallowed scalar count drifted from scry validate_safe_label"
+        );
+    }
+
+    /// M1-r2 regression test: `"@aspect [a] [] [] "` followed by U+2028 (and
+    /// leading/trailing U+2028/U+2029, BOM, zero-width, BiDi, soft hyphen)
+    /// must be refused with `invalid_input` before any trimming. On 5117460,
+    /// `trim()` stripped U+2028/U+2029 and returned a false decoded match.
+    #[test]
+    fn m1_r2_trailing_u2028_and_invisible_bidi_refused_before_trim() {
+        let dir = temp_state_dir("m1-r2");
+        let a = "@aspect sig=[a] taint=[] motif=[]";
+        let b = "@aspect [a] [] []";
+
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-m1r2-a".into(),
+                WritRuling::Permit,
+                a.into(),
+                "r:m1r2".into(),
+                "clean".into(),
+                "pet-m1r2-a".into(),
+            ),
+        )
+        .expect("save clean A");
+
+        let disallowed_samples = [
+            "@aspect [a] [] [] \u{2028}", // exact round 2 regression vector
+            "@aspect [a] [] []\u{2028}",
+            "\u{2029}@aspect [a] [] []",
+            "\u{FEFF}@aspect [a] [] []",
+            "@aspect [a] [] []\u{200B}",
+            "@aspect [a] [] []\u{202E}",
+            "@aspect [a] [] []\u{2066}",
+            "@aspect [a] [] []\u{061C}",
+            "@aspect [a] [] []\u{00AD}",
+            "@aspect [a] [] []\u{FE0F}",
+            "@aspect [a] [] []\u{E0001}",
+        ];
+
+        for bad in disallowed_samples {
+            let q_err = match_writs(&dir, Some(bad), None, 10)
+                .expect_err("match_writs must refuse U+2028/invisible/BiDi before trim");
+            assert_eq!(q_err.code, "invalid_input", "query `{bad:?}`");
+
+            let w = Writ {
+                writ_id: "writ-m1r2-bad".into(),
+                ruling: WritRuling::Permit,
+                aspect_digest: bad.into(),
+                threshold: "r:m1r2".into(),
+                rationale_summary: "bad".into(),
+                petition_id: "pet-m1r2".into(),
+                decided_at: now_ms(),
+            };
+            let s_err = save_writ(&dir, &w)
+                .expect_err("save_writ must refuse U+2028/invisible/BiDi before trim");
+            assert_eq!(s_err.code, "invalid_input", "record `{bad:?}`");
+        }
+
+        // Raw JSON file on disk with trailing U+2028 must not match clean A/B.
+        let disk_dir = temp_state_dir("m1-r2-disk");
+        let raw_writ = Writ {
+            writ_id: "writ-m1r2-disk".into(),
+            ruling: WritRuling::Permit,
+            aspect_digest: "@aspect [a] [] [] \u{2028}".into(),
+            threshold: "r:m1r2".into(),
+            rationale_summary: "disk".into(),
+            petition_id: "pet-m1r2-disk".into(),
+            decided_at: now_ms(),
+        };
+        write_atomic_json(&disk_dir, "writs", &raw_writ.writ_id, &raw_writ)
+            .expect("write raw json");
+        assert!(match_writs(&disk_dir, Some(b), None, 10).unwrap().is_empty());
+        assert!(match_writs(&disk_dir, Some(a), None, 10).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&disk_dir);

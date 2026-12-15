@@ -13,7 +13,7 @@
 use super::*;
 use crate::chancery::{
     build_writ, collect_tally_ids_from_value, encode_receipt_binding, enforce_forbid_hearsay,
-    has_control_char, list_writs, match_writs, petition_aspect_digest, receipt_key,
+    has_disallowed_aspect_char, list_writs, match_writs, petition_aspect_digest, receipt_key,
     run_inquest_tribunal, save_writ,
     InquestCheckSpec, InquestRunner, PetitionBriefInquest, PetitionBriefLayer0, RealInquestRunner,
     TallyKind, TribunalClaim, Writ, WritRuling, DEFAULT_INQUEST_BUDGET, DEFAULT_INQUEST_TIMEOUT_MS,
@@ -40,8 +40,10 @@ impl requests::Validate for WritRecordReq {
         if let Some(id) = &self.writ_id {
             validate_record_id(id, "writ").map_err(|e| e.message)?;
         }
-        if has_control_char(&self.aspect_digest) {
-            return Err("aspect_digest must not contain control characters".into());
+        if has_disallowed_aspect_char(&self.aspect_digest) {
+            return Err(
+                "aspect_digest must not contain control or invisible/BiDi characters".into(),
+            );
         }
         if self.aspect_digest.trim().is_empty()
             || self.aspect_digest.len() > MAX_ASPECT_DECODE_BYTES
@@ -70,8 +72,14 @@ struct WritMatchReq {
 
 impl requests::Validate for WritMatchReq {
     fn validate(&self) -> Result<(), String> {
-        if self.aspect_digest.as_deref().is_some_and(has_control_char) {
-            return Err("aspect_digest must not contain control characters".into());
+        if self
+            .aspect_digest
+            .as_deref()
+            .is_some_and(has_disallowed_aspect_char)
+        {
+            return Err(
+                "aspect_digest must not contain control or invisible/BiDi characters".into(),
+            );
         }
         if self.aspect_digest.as_deref().unwrap_or("").trim().is_empty()
             && self.threshold.as_deref().unwrap_or("").trim().is_empty()
@@ -530,6 +538,12 @@ mod tests {
             "@aspect [a] [] []\n",
             "\t@aspect [a] [] []",
             "@aspect [a] [] []\u{0085}",
+            "@aspect [a] [] [] \u{2028}",
+            "\u{2029}@aspect [a] [] []",
+            "\u{FEFF}@aspect [a] [] []",
+            "@aspect [a] [] []\u{200B}",
+            "@aspect [a] [] []\u{202E}",
+            "@aspect [a] [] []\u{00AD}",
         ] {
             let rec = WritRecordReq {
                 writ_id: None,
