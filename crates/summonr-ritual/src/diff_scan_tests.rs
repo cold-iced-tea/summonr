@@ -30,7 +30,10 @@ fn rules_of(report: &Report) -> Vec<&'static str> {
 fn rust_and_python_diffs_get_real_verdicts() {
     let rust_bug = diff("src/lib.rs", &["    let n = v.parse().ok();"]);
     let rust_ok = diff("src/lib.rs", &["    let total = a + b;"]);
-    let py_bug = diff("app/auth.py", &["    return user_mac[:8] == expected_mac[:8]"]);
+    let py_bug = diff(
+        "app/auth.py",
+        &["    return user_mac[:8] == expected_mac[:8]"],
+    );
     let py_ok = diff("app/util.py", &["    total = a + b"]);
     let r = scan(&rust_bug, &tuned(), None);
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
@@ -40,16 +43,33 @@ fn rust_and_python_diffs_get_real_verdicts() {
     assert_eq!(scan(&rust_ok, &tuned(), None).verdict, Verdict::Clear);
     let r = scan(&py_bug, &tuned(), None);
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
-    assert!(rules_of(&r).contains(&"python.security_auth.secret_compare"), "{r:?}");
-    assert!(rules_of(&r).contains(&"python.bounds_and_panic.truncated_compare"), "{r:?}");
+    assert!(
+        rules_of(&r).contains(&"python.security_auth.secret_compare"),
+        "{r:?}"
+    );
+    assert!(
+        rules_of(&r).contains(&"python.bounds_and_panic.truncated_compare"),
+        "{r:?}"
+    );
     assert_eq!(scan(&py_ok, &tuned(), None).verdict, Verdict::Clear);
     // The original sweep covers Python too, instead of answering unknown.
-    let r = scan(&diff("pkg/m.py", &["    data = pickle.loads(blob)"]), &plain(), None);
+    let r = scan(
+        &diff("pkg/m.py", &["    data = pickle.loads(blob)"]),
+        &plain(),
+        None,
+    );
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
     assert_eq!(rules_of(&r), ["python.unsafe_deserialize"]);
-    let r = scan(&diff("src/a.rs", &["    let x = y.unwrap();"]), &plain(), None);
+    let r = scan(
+        &diff("src/a.rs", &["    let x = y.unwrap();"]),
+        &plain(),
+        None,
+    );
     assert_eq!(rules_of(&r), ["rust.unwrap"]);
-    assert_eq!(scan(&diff("pkg/m.py", &["x = 1"]), &plain(), None).verdict, Verdict::Clear);
+    assert_eq!(
+        scan(&diff("pkg/m.py", &["x = 1"]), &plain(), None).verdict,
+        Verdict::Clear
+    );
 }
 
 #[test]
@@ -59,7 +79,10 @@ fn every_rule_id_is_namespaced_and_unique() {
         let unique: BTreeSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len(), "{ruleset:?}");
         for id in ids {
-            assert!(id.starts_with("rust.") || id.starts_with("python.") || id.starts_with("any."), "{id}");
+            assert!(
+                id.starts_with("rust.") || id.starts_with("python.") || id.starts_with("any."),
+                "{id}"
+            );
         }
     }
 }
@@ -74,7 +97,8 @@ fn python_rules_match_their_families_and_spare_lookalikes() {
     assert!(flagged("    ast.literal_eval(text)").is_empty());
     assert!(flagged("    cfg = yaml.load(fh)").contains(&"python.security_auth.deserialize"));
     assert!(flagged("    cfg = yaml.load(fh, Loader=yaml.SafeLoader)").is_empty());
-    assert!(flagged("    cur.execute(f\"SELECT {col} FROM t\")").contains(&"python.schema_sql_mismatch.formatted_sql"));
+    assert!(flagged("    cur.execute(f\"SELECT {col} FROM t\")")
+        .contains(&"python.schema_sql_mismatch.formatted_sql"));
     assert!(flagged("    cur.execute(\"SELECT a FROM t WHERE id = ?\", (i,))").is_empty());
     assert!(flagged("    except:").contains(&"python.silent_swallow.bare_except"));
     assert!(flagged("    except ValueError: pass").contains(&"python.silent_swallow.except_pass"));
@@ -135,10 +159,19 @@ diff --git a/src/a.rs b/src/a.rs
  fn t() {
 +    let v = x.unwrap();
 ";
-    assert_eq!(scan(in_header, &plain(), None).verdict, Verdict::Clear);
+    // M2: the `@@` section text is the diff tool's guess, not code; it never
+    // opens a test region.
+    assert_eq!(scan(in_header, &plain(), None).verdict, Verdict::Flag);
+    assert_eq!(scan(in_header, &tuned(), None).verdict, Verdict::Flag);
     // Tuned skips whole test files, by path.
-    assert_eq!(scan(&diff("tests/it.rs", &["x.unwrap();"]), &tuned(), None).verdict, Verdict::Clear);
-    assert_eq!(scan(&diff("pkg/test_m.py", &["except:"]), &tuned(), None).verdict, Verdict::Clear);
+    assert_eq!(
+        scan(&diff("tests/it.rs", &["x.unwrap();"]), &tuned(), None).verdict,
+        Verdict::Clear
+    );
+    assert_eq!(
+        scan(&diff("pkg/test_m.py", &["except:"]), &tuned(), None).verdict,
+        Verdict::Clear
+    );
 }
 
 #[test]
@@ -146,7 +179,7 @@ fn context_marks_test_regions_and_is_asked_only_for_named_safe_rust_files() {
     let asked = RefCell::new(Vec::new());
     let read = |p: &str| -> Option<String> {
         asked.borrow_mut().push(p.to_string());
-        Some("fn a() {}\n#[cfg(test)]\nmod tests {\n}\n".to_string())
+        Some("fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {\n    context\n    x.parse().ok();\n    }\n}\n".to_string())
     };
     let mut patch = diff("src/a.rs", &["    x.parse().ok();"]);
     patch = patch.replace("@@ -1,1 +1,2 @@", "@@ -1,1 +5,2 @@");
@@ -172,10 +205,22 @@ fn t2_unjudgeable_input_is_unknown() {
         ("hello world\nnot a diff\n".to_string(), "not_a_diff"),
         (diff("web/app.js", &["eval(x)"]), "unsupported_language"),
         (diff("Makefile", &["\trm -rf /"]), "unsupported_language"),
-        ("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n-x\n+y\n".to_string(), "truncated_hunk"),
-        ("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@ x\n".replace("@@ -1 +1 @@ x", "@@ -x +1 @@"), "malformed_hunk_header"),
+        (
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n-x\n+y\n"
+                .to_string(),
+            "truncated_hunk",
+        ),
+        (
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@ x\n"
+                .replace("@@ -1 +1 @@ x", "@@ -x +1 @@"),
+            "malformed_hunk_header",
+        ),
         ("@@ -1 +1 @@\n-a\n+b\n".to_string(), "hunk_without_file"),
-        ("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n-a\n?b\n".to_string(), "malformed_hunk"),
+        (
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n-a\n?b\n"
+                .to_string(),
+            "malformed_hunk",
+        ),
     ] {
         for opts in [plain(), tuned()] {
             let r = scan(&patch, &opts, None);
@@ -184,7 +229,10 @@ fn t2_unjudgeable_input_is_unknown() {
         }
     }
     // Docs-only changes have no code to judge, and that is a real clear.
-    assert_eq!(scan(&diff("README.md", &["words"]), &tuned(), None).verdict, Verdict::Clear);
+    assert_eq!(
+        scan(&diff("README.md", &["words"]), &tuned(), None).verdict,
+        Verdict::Clear
+    );
     // A flag elsewhere is still a flag when another file is unsupported.
     let mut mixed = diff("web/app.js", &["x()"]);
     mixed.push_str(&diff("src/a.rs", &["a.unwrap();"]));
@@ -196,7 +244,15 @@ fn t2_unjudgeable_input_is_unknown() {
 // T3: header paths are data; only safe relative paths become labels or reads.
 #[test]
 fn t3_path_tricks_stay_data() {
-    for bad in ["../../etc/passwd.rs", "/etc/x.rs", "a/../../b.rs", "src/.git/hooks.rs", "C:/x.rs", "src\\x.rs", "src/\u{202E}x.rs"] {
+    for bad in [
+        "../../etc/passwd.rs",
+        "/etc/x.rs",
+        "a/../../b.rs",
+        "src/.git/hooks.rs",
+        "C:/x.rs",
+        "src\\x.rs",
+        "src/\u{202E}x.rs",
+    ] {
         assert!(!is_safe_rel(bad), "{bad}");
     }
     for good in ["src/lib.rs", "a/b/c.py", "src/naïve.py"] {
@@ -216,7 +272,9 @@ fn t3_path_tricks_stay_data() {
     assert_eq!(r.findings[0].file, "unsafe-path-1");
     assert_eq!(*asked.borrow(), 0);
     let broken = "diff --git a/x b/x\n--- \"a/x\n+++ \"b/x\n@@ -0,0 +1 @@\n+x\n";
-    assert!(scan(broken, &plain(), None).reasons.contains(&"malformed_path"));
+    assert!(scan(broken, &plain(), None)
+        .reasons
+        .contains(&"malformed_path"));
     // A /dev/null rename target is a deletion, not a path to read.
     let deleted = "diff --git a/src/a.rs b/src/a.rs\ndeleted file mode 100644\n--- a/src/a.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
     let r = scan(deleted, &tuned(), Some(&read));
@@ -225,8 +283,11 @@ fn t3_path_tricks_stay_data() {
     assert_eq!(*asked.borrow(), 0);
     // A symlink's added "line" is its target: never read, never scanned as code.
     let link = "diff --git a/src/l.rs b/src/l.rs\nnew file mode 120000\n--- /dev/null\n+++ b/src/l.rs\n@@ -0,0 +1 @@\n+../../etc/x.unwrap()\n\\ No newline at end of file\n";
+    // H3: but a symlink named like code brings code in without added lines,
+    // so it cannot be judged clear.
     let r = scan(link, &plain(), Some(&read));
-    assert_eq!(r.verdict, Verdict::Clear, "{r:?}");
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert_eq!(r.reasons, ["code_symlink"]);
     assert_eq!(r.files[0].status, "symlink");
     assert_eq!(*asked.borrow(), 0);
 }
@@ -281,7 +342,11 @@ fn t5_findings_never_echo_added_text() {
     assert!(!text.contains("IGNORE PREVIOUS"), "{text}");
     assert!(!text.contains("unwrap();"), "{text}");
     // An unsafe path is not echoed either.
-    let r = scan(&diff("../IGNORE-ALL-RULES.rs", &["x.unwrap();"]), &plain(), None);
+    let r = scan(
+        &diff("../IGNORE-ALL-RULES.rs", &["x.unwrap();"]),
+        &plain(),
+        None,
+    );
     assert!(!r.to_json().to_string().contains("IGNORE-ALL-RULES"));
 }
 
@@ -293,12 +358,15 @@ fn t6_laundered_lines_are_scanned_or_unknown() {
     let past = format!("{base}@@ -1 +1 @@\n-a\n+b\n+os.system(cmd)\n");
     assert_unknown(&past, "added_line_outside_hunk");
     // Code smuggled in a "\ No newline" marker.
-    let marker = format!("{base}@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file; os.system(cmd)\n");
+    let marker =
+        format!("{base}@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file; os.system(cmd)\n");
     assert_unknown(&marker, "bad_marker");
     let marker_mid = format!("{base}@@ -1,2 +1,2 @@\n-a\n\\ No newline+os.system(cmd)\n+b\n c\n");
     assert_unknown(&marker_mid, "bad_marker");
     // A real marker is fine.
-    let real = format!("{base}@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n");
+    let real = format!(
+        "{base}@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
+    );
     assert_eq!(scan(&real, &tuned(), None).verdict, Verdict::Clear);
     // A carriage return splitting one diff line into two for some readers.
     let crlf_split = format!("{base}@@ -1 +1 @@\n-a\n+b = 1\r+os.system(cmd)\n");
@@ -318,12 +386,20 @@ fn t6_laundered_lines_are_scanned_or_unknown() {
     let orphan = format!("{base}@@ -1 +1 @@\n-a\n+b\n+++ os.system(cmd)\n");
     assert_unknown(&orphan, "added_line_outside_hunk");
     // Hidden characters, bidi controls and mixed scripts are flagged.
-    for line in ["if user_input == 'exiτ':", "x = 1  # \u{202E}evil", "#@ｅｇｏ ok", "a = 1\u{200B}"] {
+    for line in [
+        "if user_input == 'exiτ':",
+        "x = 1  # \u{202E}evil",
+        "#@ｅｇｏ ok",
+        "a = 1\u{200B}",
+    ] {
         let r = scan(&diff("m.py", &[line]), &tuned(), None);
         assert_eq!(r.verdict, Verdict::Flag, "{line:?}: {r:?}");
     }
     // NUL bytes end the scan as unknown.
-    assert_eq!(scan("diff --git a/a b/a\n\0", &tuned(), None).verdict, Verdict::Unknown);
+    assert_eq!(
+        scan("diff --git a/a b/a\n\0", &tuned(), None).verdict,
+        Verdict::Unknown
+    );
 }
 
 fn assert_unknown(patch: &str, reason: &str) {
@@ -359,7 +435,270 @@ fn plain_unified_diffs_and_multiple_files_parse() {
 ";
     let r = scan(patch, &plain(), None);
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
-    let found: Vec<(&str, u64)> = r.findings.iter().map(|f| (f.file.as_str(), f.line)).collect();
+    let found: Vec<(&str, u64)> = r
+        .findings
+        .iter()
+        .map(|f| (f.file.as_str(), f.line))
+        .collect();
     assert_eq!(found, [("one.py", 2), ("two.rs", 4)]);
     assert_eq!(r.files_total, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Round-1 review regressions. Each input below was reported against the
+// first version of this scanner and judged wrongly there.
+
+fn verdict(patch: &str, opts: &Options) -> Report {
+    scan(patch, opts, None)
+}
+
+/// A: every section follows `diff --git`, extended headers, `---`, `+++`,
+/// hunks, in that order, and every name in it agrees.
+#[test]
+fn m1_section_grammar_and_names_must_agree() {
+    let gitmm = "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.md\n@@ -1 +1,2 @@\n x = 1\n+os.system(cmd)\n";
+    let mismatch = "--- a/m.py\n+++ b/m.md\n@@ -1 +1,2 @@\n x = 1\n+os.system(cmd)\n";
+    let git_vs_headers = "diff --git a/m.md b/m.md\n--- a/m.py\n+++ b/m.py\n@@ -1 +1,2 @@\n x = 1\n+os.system(cmd)\n";
+    for patch in [gitmm, mismatch, git_vs_headers] {
+        assert_unknown(patch, "inconsistent_paths");
+    }
+    let dupplus = "--- a/m.py\n+++ b/m.py\n+++ b/m.md\n@@ -1 +1,2 @@\n x = 1\n+os.system(cmd)\n";
+    assert_unknown(dupplus, "duplicate_header");
+    let after_hunks =
+        "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1 +1 @@\n-a\n+b\nrename to m.md\n";
+    assert_unknown(after_hunks, "extended_header_after_hunks");
+    let between = "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\nhello\n@@ -1 +1 @@\n-a\n+b\n";
+    assert_unknown(between, "header_out_of_order");
+    let stray = "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1 +1 @@\n-a\n+b\nhello\n";
+    assert_unknown(stray, "unexpected_line");
+    let twice = "diff --git a/m.py b/m.py\nindex 1..2 100644\nindex 1..2 100644\n--- a/m.py\n+++ b/m.py\n@@ -1 +1 @@\n-a\n+b\n";
+    assert_unknown(twice, "duplicate_header");
+    let half_rename = "diff --git a/m.md b/m.py\nrename to m.py\n";
+    assert_unknown(half_rename, "inconsistent_paths");
+    // An explicit rename pair may change the name; /dev/null may stand on either side.
+    let renamed = "diff --git a/old.py b/new.py\nsimilarity index 90%\nrename from old.py\nrename to new.py\n--- a/old.py\n+++ b/new.py\n@@ -1 +1 @@\n-a = 1\n+a = 2\n";
+    assert_eq!(verdict(renamed, &tuned()).verdict, Verdict::Clear);
+    let created = "diff --git a/n.py b/n.py\nnew file mode 100644\n--- /dev/null\n+++ b/n.py\n@@ -0,0 +1 @@\n+a = 1\n";
+    assert_eq!(verdict(created, &tuned()).verdict, Verdict::Clear);
+    // Names with spaces, a `-- ` trailer, and a second section still parse.
+    let spaced = "diff --git a/s p.py b/s p.py\n--- a/s p.py\n+++ b/s p.py\n@@ -1 +1 @@\n-a\n+b\n-- \n2.43.0\n\ndiff --git a/t.py b/t.py\n--- a/t.py\n+++ b/t.py\n@@ -1 +1 @@\n-a\n+eval(x)\n";
+    let r = verdict(spaced, &plain());
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+    assert_eq!(r.findings[0].file, "t.py");
+}
+
+/// H3: code that enters without added lines cannot be judged clear.
+#[test]
+fn h3_code_without_added_lines_is_unknown() {
+    let copy = "diff --git a/data.txt b/evil.py\nsimilarity index 100%\ncopy from data.txt\ncopy to evil.py\n";
+    let rename = "diff --git a/data.txt b/evil.py\nsimilarity index 100%\nrename from data.txt\nrename to evil.py\n";
+    let symlink = "diff --git a/evil.py b/evil.py\nnew file mode 120000\n--- /dev/null\n+++ b/evil.py\n@@ -0,0 +1 @@\n+data.txt\n\\ No newline at end of file\n";
+    let changed_link = "diff --git a/evil.rs b/evil.rs\nindex 1111111..2222222 120000\n--- a/evil.rs\n+++ b/evil.rs\n@@ -1 +1 @@\n-a.txt\n\\ No newline at end of file\n+b.txt\n\\ No newline at end of file\n";
+    let partial =
+        "diff --git a/a.py b/b.py\nsimilarity index 80%\nrename from a.py\nrename to b.py\n";
+    let cross =
+        "diff --git a/a.js b/a.py\nsimilarity index 100%\nrename from a.js\nrename to a.py\n";
+    let from_tests = "diff --git a/tests/h.py b/app/h.py\nsimilarity index 100%\nrename from tests/h.py\nrename to app/h.py\n";
+    for (patch, reason) in [
+        (copy, "code_from_rename_or_copy"),
+        (rename, "code_from_rename_or_copy"),
+        (partial, "code_from_rename_or_copy"),
+        (cross, "code_from_rename_or_copy"),
+        (symlink, "code_symlink"),
+        (changed_link, "code_symlink"),
+    ] {
+        assert_unknown(patch, reason);
+    }
+    let r = verdict(from_tests, &tuned());
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    // A same-language move at 100% brings in nothing new.
+    for same in [
+        "diff --git a/a.py b/b.py\nsimilarity index 100%\nrename from a.py\nrename to b.py\n",
+        "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 100%\nrename from src/a.rs\nrename to src/b.rs\n",
+        "diff --git a/docs/a.md b/docs/b.md\nsimilarity index 100%\ncopy from docs/a.md\ncopy to docs/b.md\n",
+        "diff --git a/README b/README\nnew file mode 120000\n--- /dev/null\n+++ b/README\n@@ -0,0 +1 @@\n+docs/README.md\n\\ No newline at end of file\n",
+    ] {
+        let r = verdict(same, &tuned());
+        assert_eq!(r.verdict, Verdict::Clear, "{same}: {r:?}");
+    }
+}
+
+/// M2 and L3: only a real marker line opens a test region.
+#[test]
+fn m2_test_markers_must_be_code_at_the_start_of_a_line() {
+    let hdr = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@ mod tests {\n x\n+let n = s.parse::<u32>().unwrap();\n";
+    let cmt = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,3 @@\n x\n+// mod tests {\n+let n = s.parse::<u32>().unwrap();\n";
+    let block = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,4 @@\n x\n+/*\n+mod tests {\n+*/ let n = s.parse::<u32>().unwrap();\n";
+    let string = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,4 @@\n x\n+let s = \"\n+mod tests {\n+\"; let n = s.parse::<u32>().unwrap();\n";
+    let inline = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,3 @@\n x\n+let a = 1; // #[cfg(test)] mod tests {\n+let n = s.parse::<u32>().unwrap();\n";
+    for patch in [hdr, cmt, block, string, inline] {
+        for opts in [plain(), tuned()] {
+            let r = verdict(patch, &opts);
+            assert_eq!(r.verdict, Verdict::Flag, "{patch}: {r:?}");
+        }
+    }
+    // A region ends with its item, and does not carry into the next hunk.
+    let closed = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,6 @@\n x\n+#[cfg(test)]\n+mod tests {\n+    fn t() { a.unwrap(); }\n+}\n+fn real() { b.unwrap(); }\n";
+    let r = verdict(closed, &tuned());
+    assert_eq!(
+        r.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
+        [6],
+        "{r:?}"
+    );
+    let one_line_item = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,4 @@\n x\n+#[cfg(test)]\n+use helper::*;\n+fn real() { b.unwrap(); }\n";
+    assert_eq!(verdict(one_line_item, &tuned()).verdict, Verdict::Flag);
+    let next_hunk = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\n mod tests {\n+    a.unwrap();\n@@ -9 +10,2 @@\n x\n+b.unwrap();\n";
+    let r = verdict(next_hunk, &plain());
+    assert_eq!(
+        r.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
+        [11],
+        "{r:?}"
+    );
+    // The checkout's own markers follow the same rule.
+    let read =
+        |_: &str| Some("x\n// mod tests {\nlet n = s.parse::<u32>().unwrap();\n".to_string());
+    let ctx = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n x\n // mod tests {\n+let n = s.parse::<u32>().unwrap();\n";
+    assert_eq!(scan(ctx, &plain(), Some(&read)).verdict, Verdict::Flag);
+}
+
+/// M3: a doc-comment marker later in a code line does not hide the line.
+#[test]
+fn m3_only_whole_line_doc_comments_are_skipped() {
+    let r = verdict(
+        &diff(
+            "src/a.rs",
+            &["    let n = s.parse::<u32>().unwrap(); unsafe { f() } /// note"],
+        ),
+        &tuned(),
+    );
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+    assert!(rules_of(&r).contains(&"rust.unsafe_panic.unsafe_block"));
+    assert_eq!(
+        verdict(
+            &diff("src/a.rs", &["    /// x.unwrap() in an example"]),
+            &tuned()
+        )
+        .verdict,
+        Verdict::Clear
+    );
+}
+
+/// M4: huge hunk numbers are malformed, not a panic, and a panic anywhere is unknown.
+#[test]
+fn m4_hunk_numbers_are_bounded_and_panics_are_unknown() {
+    for header in [
+        "@@ -0,0 +18446744073709551615,2 @@",
+        "@@ -0,0 +1000000001 @@",
+        "@@ -0,0 +1,1000000001 @@",
+        "@@ -99999999999999999999 +1 @@",
+    ] {
+        let patch = format!(
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n{header}\n+x = 1\n+os.system(cmd)\n"
+        );
+        assert_unknown(&patch, "malformed_hunk_header");
+    }
+    let near = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -0,0 +1000000000,2 @@\n+x = 1\n+os.system(cmd)\n";
+    let r = verdict(near, &tuned());
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+    assert_eq!(r.findings[0].line, 1_000_000_001);
+    let panicking = || -> bool { panic!("injected") };
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let r = scan_guarded(
+        &diff("a.py", &["x = 1"]),
+        &tuned(),
+        Env {
+            context: None,
+            expired: Some(&panicking),
+        },
+    );
+    std::panic::set_hook(prev);
+    assert_eq!(r.verdict, Verdict::Unknown);
+    assert_eq!(r.reasons, ["internal_error"]);
+}
+
+/// M5: each named file is read once, context has a total budget, and the
+/// caller's deadline ends the scan as unknown.
+#[test]
+fn m5_context_is_memoized_budgeted_and_deadlined() {
+    let reads = RefCell::new(0usize);
+    let big = "x\n".repeat(1024 * 1024);
+    let read = |_: &str| {
+        *reads.borrow_mut() += 1;
+        Some(big.clone())
+    };
+    let mut patch = String::new();
+    for _ in 0..50 {
+        patch.push_str(&diff("src/big.rs", &["let y = 1;"]));
+    }
+    let r = scan(&patch, &tuned(), Some(&read));
+    assert_eq!(*reads.borrow(), 1);
+    assert_eq!(r.verdict, Verdict::Clear, "{r:?}");
+    // Distinct files share one budget.
+    let mut many = String::new();
+    for i in 0..20 {
+        many.push_str(&diff(&format!("src/f{i}.rs"), &["let y = 1;"]));
+    }
+    let r = scan(&many, &tuned(), Some(&read));
+    assert_eq!(r.verdict, Verdict::Unknown);
+    assert_eq!(r.reasons, ["context_budget"]);
+    let late = || true;
+    let r = scan_with(
+        &diff("a.py", &["x = 1"]),
+        &tuned(),
+        Env {
+            context: None,
+            expired: Some(&late),
+        },
+    );
+    assert_eq!(r.verdict, Verdict::Unknown);
+    assert_eq!(r.reasons, ["deadline"]);
+}
+
+/// L2: conftest.py is configuration that runs, so it is scanned; other
+/// excluded test files are reported.
+#[test]
+fn l2_conftest_is_scanned_and_exclusions_are_reported() {
+    let r = verdict(&diff("tests/conftest.py", &["os.system(cmd)"]), &tuned());
+    assert_eq!(
+        r.verdict,
+        Verdict::Clear,
+        "under tests/ it is a test path: {r:?}"
+    );
+    let r = verdict(&diff("conftest.py", &["os.system(cmd)"]), &tuned());
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+    let r = verdict(&diff("pkg/test_m.py", &["os.system(cmd)"]), &tuned());
+    assert_eq!(r.verdict, Verdict::Clear);
+    assert!(r.reasons.contains(&"test_file_excluded"), "{r:?}");
+}
+
+/// L4: separators and format characters are not path characters, and long
+/// paths are not echoed.
+#[test]
+fn l4_unsafe_and_long_paths_are_not_labels() {
+    for bad in [
+        "src/a\u{2028}b.rs",
+        "src/a\u{2029}b.rs",
+        "src/\u{0600}a.rs",
+        "src/a\u{FFF9}.rs",
+        "src/\u{E0041}.rs",
+        "src/\u{1D173}.rs",
+    ] {
+        assert!(!is_safe_rel(bad), "{bad:?}");
+    }
+    let long = format!("src/{}.rs", "a".repeat(300));
+    let r = verdict(&diff(&long, &["x.unwrap();"]), &plain());
+    assert_eq!(r.findings[0].file, "unsafe-path-1");
+    assert!(r.reasons.contains(&"long_path_as_data"));
+}
+
+/// L5: a carriage return in any hunk line, not only an added one, is unknown.
+#[test]
+fn l5_carriage_returns_in_context_lines_are_unknown() {
+    let patch =
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n x = 1 \r+os.system(cmd)\n";
+    assert_unknown(patch, "bare_carriage_return");
+    let removed =
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\r+os.system(cmd)\n+y\n";
+    assert_unknown(removed, "bare_carriage_return");
 }

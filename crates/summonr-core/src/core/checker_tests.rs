@@ -25,7 +25,11 @@ fn t1_diff_mode_bug_scans_run_with_no_grant() {
         assert!(def.requires.is_empty(), "{name} must not require any grant");
         assert_eq!(def.mana.requests, Some(0), "{name} must not call a model");
         let reagents: Vec<&String> = def.reagents.keys().collect();
-        assert_eq!(reagents, ["data"], "{name} must use only pure data operations");
+        assert_eq!(
+            reagents,
+            ["data"],
+            "{name} must use only pure data operations"
+        );
         h.inscribe(&path, false);
     }
     for name in ["bug-scan", "bug-scan-tuned"] {
@@ -37,7 +41,10 @@ fn t1_diff_mode_bug_scans_run_with_no_grant() {
         assert_eq!(scan(&h, name, CLEAR_PY)["verdict"], "clear");
         let py = scan(&h, name, FLAG_PY);
         assert_eq!(py["verdict"], "flag", "{py}");
-        assert!(!py.to_string().contains("hunter2"), "findings must not echo added text: {py}");
+        assert!(
+            !py.to_string().contains("hunter2"),
+            "findings must not echo added text: {py}"
+        );
         let js = scan(&h, name, UNKNOWN_JS);
         assert_eq!(js["verdict"], "unknown", "{js}");
         assert_eq!(js["reasons"], json!(["unsupported_language"]));
@@ -89,4 +96,109 @@ fn bug_scan_tree_partial_failure_is_unknown_never_clear() {
     let r = sweep(json!(["src", "missing"]));
     assert_eq!(r["dirs_failed"], 1, "{r}");
     assert_eq!(r["verdict"], "unknown", "{r}");
+}
+
+// Round-1 review regressions (H1, H2, M2, M6): the sweep is clear only when
+// every code file in scope was read and judged, a marker counts only at the
+// start of a line, and hits never carry the source text.
+#[cfg(unix)]
+#[test]
+fn bug_scan_tree_is_clear_only_with_full_coverage() {
+    let h = Home::new("{}");
+    let root_dir = h.root.join("checkout");
+    std::fs::create_dir_all(root_dir.join("src")).unwrap();
+    std::fs::write(root_dir.join("src/ok.rs"), "fn ok() { let x = 1; }\n").unwrap();
+    let root = root_dir.to_string_lossy().into_owned();
+    h.inscribe(&repo("rituals/repo/bug-scan-tree.yaml"), false);
+    h.call(
+        "grant",
+        json!({"ritual": "bug-scan-tree", "scopes": [{"reagent": "file", "select": ["walk", "read_text"]}], "on": {"root": &root}}),
+    )
+    .unwrap();
+    let sweep = |extra: Value| {
+        let mut args = json!({"root": &root});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        h.run(json!({"target": "bug-scan-tree", "args": args}))
+    };
+    let verdict = |extra: Value| {
+        let out = sweep(extra);
+        assert_eq!(out["outcome"], "returned", "{out}");
+        out["result"].clone()
+    };
+    assert_eq!(verdict(json!({}))["verdict"], "clear");
+
+    // H1: nothing scanned is not clear.
+    for (input, empty) in [
+        ("dirs", json!([])),
+        ("patterns", json!([])),
+        ("patterns", json!([""])),
+    ] {
+        let err = h
+            .call(
+                "invoke",
+                json!({"target": "bug-scan-tree", "args": {"root": &root, input: empty}}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_input", "{input}");
+    }
+    let r = verdict(json!({"ext": ".nomatch"}));
+    assert_eq!(
+        (r["verdict"].as_str(), r["files_scanned"].as_i64()),
+        (Some("unknown"), Some(0)),
+        "{r}"
+    );
+    std::fs::create_dir_all(root_dir.join("py")).unwrap();
+    std::fs::write(root_dir.join("py/m.py"), "import os\n").unwrap();
+    assert_eq!(verdict(json!({"dirs": ["py"]}))["verdict"], "unknown");
+
+    // H2: a skipped symlink, a depth limit, or more files than max_files.
+    std::fs::write(root_dir.join("target.rs"), "fn f() { x.unwrap(); }\n").unwrap();
+    std::os::unix::fs::symlink(root_dir.join("target.rs"), root_dir.join("src/link.rs")).unwrap();
+    let r = verdict(json!({}));
+    assert_eq!(
+        (r["verdict"].as_str(), r["incomplete"].as_bool()),
+        (Some("unknown"), Some(true)),
+        "{r}"
+    );
+    std::fs::remove_file(root_dir.join("src/link.rs")).unwrap();
+    let deep = root_dir.join("src/a/b/c/d/e/f/g/h/i");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("deep.rs"), "fn f() { x.unwrap(); }\n").unwrap();
+    assert_eq!(verdict(json!({"max_depth": 4}))["verdict"], "unknown");
+    assert_eq!(
+        verdict(json!({}))["verdict"],
+        "flag",
+        "the default depth reaches 9 levels"
+    );
+    std::fs::remove_dir_all(root_dir.join("src/a")).unwrap();
+    std::fs::write(root_dir.join("src/two.rs"), "fn two() {}\n").unwrap();
+    assert_eq!(verdict(json!({"max_files": 1}))["verdict"], "unknown");
+    assert_eq!(verdict(json!({}))["verdict"], "clear");
+    // A file longer than one read of lines covers is not judged whole.
+    std::fs::write(root_dir.join("src/long.rs"), "fn x() {}\n".repeat(10_050)).unwrap();
+    assert_eq!(verdict(json!({}))["verdict"], "unknown");
+    std::fs::remove_file(root_dir.join("src/long.rs")).unwrap();
+
+    // M2: a marker in a comment does not end the scan.
+    std::fs::write(
+        root_dir.join("src/s.rs"),
+        "// mod tests {\nfn f() { x.unwrap(); }\n",
+    )
+    .unwrap();
+    let r = verdict(json!({}));
+    assert_eq!(r["verdict"], "flag", "{r}");
+    // M6: a hit is file, line number and pattern, never the line's text.
+    assert_eq!(
+        r["hits"],
+        json!([{"file": "src/s.rs", "line_no": 2, "pattern": ".unwrap("}]),
+        "{r}"
+    );
+    std::fs::write(
+        root_dir.join("src/s.rs"),
+        "fn g() {}\n    mod tests {\nfn f() { x.unwrap(); }\n",
+    )
+    .unwrap();
+    assert_eq!(verdict(json!({}))["verdict"], "clear");
 }

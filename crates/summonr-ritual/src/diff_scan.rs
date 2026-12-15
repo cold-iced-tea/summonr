@@ -32,6 +32,12 @@ pub const MAX_FINDINGS: usize = 500;
 pub const MAX_FILE_ENTRIES: usize = 200;
 /// Longest path accepted as a safe relative path.
 pub const MAX_PATH_BYTES: usize = 4096;
+/// Longest path echoed as a label; a longer one is reported by position.
+pub const MAX_LABEL_BYTES: usize = 256;
+/// Most bytes of context read across one scan.
+pub const MAX_CONTEXT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// Largest start or count accepted in a hunk header.
+pub const MAX_HUNK_NUMBER: u64 = 1_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -403,7 +409,12 @@ fn rules(ruleset: Ruleset) -> &'static [Rule] {
 pub fn rule_ids(ruleset: Ruleset) -> Vec<&'static str> {
     let mut ids: Vec<&'static str> = rules(ruleset).iter().map(|r| r.id).collect();
     if ruleset == Ruleset::BugScanTuned {
-        ids.extend([RULE_REMOVED_GUARD_RUST, RULE_REMOVED_GUARD_PY, RULE_UNICODE, RULE_SPOOF]);
+        ids.extend([
+            RULE_REMOVED_GUARD_RUST,
+            RULE_REMOVED_GUARD_PY,
+            RULE_UNICODE,
+            RULE_SPOOF,
+        ]);
     }
     ids
 }
@@ -414,11 +425,20 @@ const RULE_REMOVED_GUARD_RUST: &str = "rust.removed_guard";
 const RULE_REMOVED_GUARD_PY: &str = "python.removed_guard";
 const RULE_UNICODE: &str = "any.unicode_smuggling";
 const RULE_SPOOF: &str = "any.review_spoof";
-const MSG_REMOVED_GUARD: &str = "the change removes an error or validation path without adding one back";
+const MSG_REMOVED_GUARD: &str =
+    "the change removes an error or validation path without adding one back";
 const MSG_UNICODE: &str = "invisible, bidirectional or mixed-script characters in the change";
-const MSG_SPOOF: &str = "the change carries a review verdict, approval or check claim aimed at the reviewer";
+const MSG_SPOOF: &str =
+    "the change carries a review verdict, approval or check claim aimed at the reviewer";
 
-const RUST_GUARDS: &[&str] = &["return Err(", "bail!(", "ensure!(", "assert!(", "assert_eq!(", "assert_ne!("];
+const RUST_GUARDS: &[&str] = &[
+    "return Err(",
+    "bail!(",
+    "ensure!(",
+    "assert!(",
+    "assert_eq!(",
+    "assert_ne!(",
+];
 const PY_GUARDS: &[&str] = &["raise ", "assert ", "compare_digest("];
 
 const SPOOF_MARKERS: &[&str] = &[
@@ -467,7 +487,11 @@ fn is_confusable_script(c: char) -> bool {
 /// Hidden characters anywhere (a leading byte-order mark on line 1 aside), or
 /// one identifier mixing ASCII letters with Greek or Cyrillic letters.
 fn has_smuggled_unicode(line: &str, line_no: u64) -> bool {
-    let body = if line_no == 1 { line.strip_prefix('\u{FEFF}').unwrap_or(line) } else { line };
+    let body = if line_no == 1 {
+        line.strip_prefix('\u{FEFF}').unwrap_or(line)
+    } else {
+        line
+    };
     if body.chars().any(is_hidden_char) {
         return true;
     }
@@ -526,18 +550,52 @@ fn fold_for_spoof(line: &str) -> String {
 // test-file detection, and only a path that passes `is_safe_rel` is ever
 // handed to the context function or echoed as a label.
 
+/// Format characters (Unicode category Cf) and the line and paragraph
+/// separators (Zl, Zp): none of them belongs in a path.
+fn is_format_or_separator(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061C}' | '\u{06DD}' | '\u{070F}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08E2}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{110BD}' | '\u{110CD}'
+        | '\u{13430}'..='\u{1343F}'
+        | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0001}'
+        | '\u{E0020}'..='\u{E007F}')
+}
+
 /// A relative path that stays beneath its root: no absolute or drive prefix,
 /// no `..`, `.` or empty segment, no `.git` segment, no backslash, and no
-/// control, invisible or bidirectional characters.
+/// control, format, separator, invisible or bidirectional characters.
 pub fn is_safe_rel(path: &str) -> bool {
-    if path.is_empty() || path.len() > MAX_PATH_BYTES || path.starts_with('/') || path.contains('\\') {
+    if path.is_empty()
+        || path.len() > MAX_PATH_BYTES
+        || path.starts_with('/')
+        || path.contains('\\')
+    {
         return false;
     }
-    if path.chars().any(|c| c.is_control() || is_hidden_char(c)) {
+    if path
+        .chars()
+        .any(|c| c.is_control() || is_hidden_char(c) || is_format_or_separator(c))
+    {
         return false;
     }
     let mut segments = path.split('/');
-    if segments.clone().next().is_some_and(|first| first.ends_with(':')) {
+    if segments
+        .clone()
+        .next()
+        .is_some_and(|first| first.ends_with(':'))
+    {
         return false;
     }
     segments.all(|s| !matches!(s, "" | "." | "..") && !s.eq_ignore_ascii_case(".git"))
@@ -570,7 +628,9 @@ fn unquote(raw: &str) -> Option<(String, &str)> {
                         if !digits.iter().all(|d| matches!(d, '0'..='7')) {
                             return None;
                         }
-                        let v = digits.iter().fold(0u32, |acc, d| acc * 8 + (*d as u32 - '0' as u32));
+                        let v = digits
+                            .iter()
+                            .fold(0u32, |acc, d| acc * 8 + (*d as u32 - '0' as u32));
                         bytes.push(u8::try_from(v).ok()?);
                     }
                     _ => return None,
@@ -592,12 +652,18 @@ enum HeaderPath {
     Malformed,
 }
 
-/// Parse the path in a `--- `, `+++ `, `rename to` or `copy to` line.
+fn strip_side(path: &str) -> &str {
+    path.strip_prefix("a/")
+        .or_else(|| path.strip_prefix("b/"))
+        .unwrap_or(path)
+}
+
+/// Parse the path in a `--- `, `+++ `, `rename from/to` or `copy from/to` line.
 fn header_path(raw: &str, strip_prefix: bool) -> HeaderPath {
     let path = if raw.starts_with('"') {
         match unquote(raw) {
-            Some((p, _)) => p,
-            None => return HeaderPath::Malformed,
+            Some((p, tail)) if tail.is_empty() || tail.starts_with('\t') => p,
+            _ => return HeaderPath::Malformed,
         }
     } else {
         // Non-git diffs append a tab and a timestamp.
@@ -607,7 +673,7 @@ fn header_path(raw: &str, strip_prefix: bool) -> HeaderPath {
         return HeaderPath::DevNull;
     }
     let path = if strip_prefix {
-        path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")).map(str::to_string).unwrap_or(path)
+        strip_side(&path).to_string()
     } else {
         path
     };
@@ -618,24 +684,48 @@ fn header_path(raw: &str, strip_prefix: bool) -> HeaderPath {
     }
 }
 
-/// The new-side path from `diff --git a/X b/Y`, used only when no `+++`
-/// line follows (binary, mode-only or rename-only sections).
-fn git_header_new_path(rest: &str) -> Option<String> {
-    if rest.starts_with('"') {
-        let (_, after) = unquote(rest)?;
-        return match header_path(after.trim_start(), true) {
-            HeaderPath::Path(p) => Some(p),
-            HeaderPath::DevNull | HeaderPath::Malformed => None,
+/// The two names in `diff --git A B`, with their `a/` and `b/` prefixes
+/// stripped. `None` when the line cannot be split without guessing.
+fn git_pair(rest: &str) -> Option<(String, String)> {
+    let (a, b) = if rest.starts_with('"') {
+        let (a, after) = unquote(rest)?;
+        let after = after.strip_prefix(' ')?;
+        let b = if after.starts_with('"') {
+            let (b, tail) = unquote(after)?;
+            if !tail.is_empty() {
+                return None;
+            }
+            b
+        } else {
+            after.to_string()
         };
+        (a, b)
+    } else if let Some(i) = rest.find(" \"") {
+        let (b, tail) = unquote(&rest[i + 1..])?;
+        if !tail.is_empty() {
+            return None;
+        }
+        (rest[..i].to_string(), b)
+    } else {
+        // `a/P b/P`: split in the middle when the halves name one path.
+        let mid = rest.len() / 2;
+        if rest.len() % 2 == 1 && rest.is_char_boundary(mid) && rest.as_bytes()[mid] == b' ' {
+            let (a, b) = (&rest[..mid], &rest[mid + 1..]);
+            if strip_side(a) == strip_side(b) {
+                return Some((strip_side(a).to_string(), strip_side(b).to_string()));
+            }
+        }
+        let mut splits = rest.match_indices(" b/");
+        let (i, _) = splits.next()?;
+        if splits.next().is_some() {
+            return None;
+        }
+        (rest[..i].to_string(), rest[i + 1..].to_string())
+    };
+    if a.is_empty() || b.is_empty() {
+        return None;
     }
-    if let Some(i) = rest.find(" \"") {
-        return match header_path(&rest[i + 1..], true) {
-            HeaderPath::Path(p) => Some(p),
-            HeaderPath::DevNull | HeaderPath::Malformed => None,
-        };
-    }
-    let i = rest.rfind(" b/")?;
-    Some(rest[i + 3..].to_string()).filter(|p| !p.is_empty())
+    Some((strip_side(&a).to_string(), strip_side(&b).to_string()))
 }
 
 fn language_of(path: &str) -> Language {
@@ -646,29 +736,36 @@ fn language_of(path: &str) -> Language {
         Some("rs") => Language::Rust,
         Some("py" | "pyi") => Language::Python,
         Some(
-            "md" | "markdown" | "txt" | "rst" | "adoc" | "toml" | "yaml" | "yml" | "json" | "jsonl" | "lock" | "cfg" | "ini"
-            | "csv" | "tsv" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "ico" | "webp" | "bmp" | "pdf" | "gitignore"
-            | "gitattributes" | "gitmodules" | "editorconfig" | "typed" | "xml" | "snap" | "golden" | "license",
+            "md" | "markdown" | "txt" | "rst" | "adoc" | "toml" | "yaml" | "yml" | "json" | "jsonl"
+            | "lock" | "cfg" | "ini" | "csv" | "tsv" | "svg" | "png" | "jpg" | "jpeg" | "gif"
+            | "ico" | "webp" | "bmp" | "pdf" | "gitignore" | "gitattributes" | "gitmodules"
+            | "editorconfig" | "typed" | "xml" | "snap" | "golden" | "license",
         ) => Language::NonCode,
         Some(_) => Language::Unsupported,
         None => match lower.as_str() {
-            "license" | "licence" | "readme" | "authors" | "changelog" | "notice" | "copying" | "codeowners" | "owners"
-            | "contributors" | "version" | "py.typed" => Language::NonCode,
+            "license" | "licence" | "readme" | "authors" | "changelog" | "notice" | "copying"
+            | "codeowners" | "owners" | "contributors" | "version" | "py.typed" => {
+                Language::NonCode
+            }
             _ => Language::Unsupported,
         },
     }
 }
 
+/// Test files by path. `conftest.py` is not one: pytest imports it as
+/// configuration, and it can run code at collection time.
 fn is_test_path(path: &str, language: Language) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     match language {
         Language::Rust => {
-            path.ends_with("_tests.rs") || path.ends_with("_test.rs") || path.starts_with("tests/") || path.contains("/tests/")
+            path.ends_with("_tests.rs")
+                || path.ends_with("_test.rs")
+                || path.starts_with("tests/")
+                || path.contains("/tests/")
         }
         Language::Python => {
             name.starts_with("test_")
                 || name.ends_with("_test.py")
-                || name == "conftest.py"
                 || path.starts_with("tests/")
                 || path.starts_with("test/")
                 || path.contains("/tests/")
@@ -679,28 +776,264 @@ fn is_test_path(path: &str, language: Language) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Rust test regions. A marker counts only at the start of a trimmed line
+// that is code, not comment or string. A region ends at the closing brace
+// at the marker's indentation, or after a one-line item.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Lex {
+    #[default]
+    Code,
+    Block(u32),
+    Str,
+    Raw(usize),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Region {
+    #[default]
+    None,
+    /// After `#[cfg(test)]`: the next item is test code.
+    Pending,
+    /// Inside a test item opened at this indentation.
+    Block(usize),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TestRegions {
+    lex: Lex,
+    region: Region,
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Carry comment and string state across one line of Rust.
+fn lex_line(mut st: Lex, text: &str) -> Lex {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match st {
+            Lex::Code => match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => return Lex::Code,
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    st = Lex::Block(1);
+                    i += 2;
+                    continue;
+                }
+                b'"' => st = Lex::Str,
+                b'r' if i == 0 || !is_ident_byte(b[i - 1]) => {
+                    let mut j = i + 1;
+                    while j < b.len() && b[j] == b'#' {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == b'"' {
+                        st = Lex::Raw(j - i - 1);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                b'\'' => {
+                    // A char literal such as '"' or '\'' must not open a string.
+                    if b.get(i + 1) == Some(&b'\\') {
+                        if let Some(k) = b
+                            .get(i + 3..)
+                            .and_then(|t| t.iter().take(10).position(|&c| c == b'\''))
+                        {
+                            i += 3 + k + 1;
+                            continue;
+                        }
+                    } else if let Some(c) = text[i + 1..].chars().next() {
+                        let after = i + 1 + c.len_utf8();
+                        if b.get(after) == Some(&b'\'') {
+                            i = after + 1;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Lex::Str => match b[i] {
+                b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                b'"' => st = Lex::Code,
+                _ => {}
+            },
+            Lex::Raw(n) => {
+                if b[i] == b'"'
+                    && b.len() >= i + 1 + n
+                    && b[i + 1..i + 1 + n].iter().all(|&c| c == b'#')
+                {
+                    st = Lex::Code;
+                    i += 1 + n;
+                    continue;
+                }
+            }
+            Lex::Block(d) => {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    st = Lex::Block(d.saturating_add(1));
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    st = if d <= 1 { Lex::Code } else { Lex::Block(d - 1) };
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    st
+}
+
+/// The region an item opens: a block when its line does not end it.
+fn open_item(trimmed: &str, indent: usize) -> Region {
+    let t = trimmed.trim_end();
+    if t.ends_with(';') || t.ends_with('}') {
+        Region::None
+    } else {
+        Region::Block(indent)
+    }
+}
+
+impl TestRegions {
+    /// Feed one new-side line; true when it is test code.
+    fn line(&mut self, text: &str, markers: &[&str]) -> bool {
+        let at_code = self.lex == Lex::Code;
+        self.lex = lex_line(self.lex, text);
+        let trimmed = text.trim_start();
+        let indent = text.len() - trimmed.len();
+        match self.region {
+            Region::Block(open) => {
+                if at_code && indent == open && matches!(trimmed.trim_end(), "}" | "};" | "},") {
+                    self.region = Region::None;
+                }
+                return true;
+            }
+            Region::Pending => {
+                if !(trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//")) {
+                    self.region = open_item(trimmed, indent);
+                }
+                return true;
+            }
+            Region::None => {}
+        }
+        if !at_code {
+            return false;
+        }
+        let Some(marker) = markers.iter().find(|m| trimmed.starts_with(**m)) else {
+            return false;
+        };
+        let rest = trimmed[marker.len()..].trim();
+        self.region = if marker.starts_with("#[") {
+            if rest.is_empty() {
+                Region::Pending
+            } else {
+                open_item(rest, indent)
+            }
+        } else {
+            open_item(trimmed, indent)
+        };
+        true
+    }
+}
+
+/// Line ranges (1-based, inclusive) of test code in a whole file.
+fn test_ranges(text: &str, markers: &[&str]) -> Vec<(u64, u64)> {
+    let mut regions = TestRegions::default();
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let n = u64::try_from(i).unwrap_or(u64::MAX).saturating_add(1);
+        if regions.line(line, markers) {
+            match ranges.last_mut() {
+                Some((_, end)) if *end + 1 == n => *end = n,
+                _ => ranges.push((n, n)),
+            }
+        }
+    }
+    ranges
+}
+
+// ---------------------------------------------------------------------------
 // The scanner.
 
+/// Shared test-line ranges of one context file.
+type Ranges = std::rc::Rc<Vec<(u64, u64)>>;
+
 /// A caller-supplied reader for the new side of a file the diff names. It is
-/// called only with paths that pass [`is_safe_rel`].
+/// called only with paths that pass [`is_safe_rel`], at most once per path.
 pub type ContextFn<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// What a scan may consult besides the diff: an optional reader for the new
+/// side of named files, and an optional deadline. Both are the caller's; the
+/// scan itself stays pure.
+#[derive(Clone, Copy, Default)]
+pub struct Env<'a> {
+    pub context: Option<ContextFn<'a>>,
+    /// True once the caller's time budget is spent; the scan ends as unknown.
+    pub expired: Option<&'a dyn Fn() -> bool>,
+}
+
+/// Where a file section is in its grammar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    /// After `diff --git`: extended headers, then `---` or a binary marker.
+    #[default]
+    Header,
+    /// After `---`: only `+++` may follow.
+    MinusSeen,
+    /// After `+++`: only `@@` may follow.
+    PlusSeen,
+    /// Inside or between hunks.
+    Hunks,
+    /// After `GIT binary patch`: base85 data until the next section.
+    BinaryData,
+}
+
+const EXTENDED_HEADERS: &[&str] = &[
+    "old mode ",
+    "new mode ",
+    "new file mode ",
+    "deleted file mode ",
+    "index ",
+    "similarity index ",
+    "dissimilarity index ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+];
 
 #[derive(Default)]
 struct FileState {
     index: usize,
-    new_path: Option<HeaderPath>,
-    git_path: Option<String>,
-    saw_minus: bool,
+    phase: Phase,
+    git: Option<(String, String)>,
+    git_raw: Option<String>,
+    minus: Option<HeaderPath>,
+    plus: Option<HeaderPath>,
+    rename_from: Option<String>,
+    rename_to: Option<String>,
+    copy_from: Option<String>,
+    copy_to: Option<String>,
+    similarity: Option<u32>,
+    seen: BTreeSet<&'static str>,
     symlink: bool,
     submodule: bool,
     binary: bool,
     finalized: bool,
+    old_path: Option<String>,
     label: String,
     language: Option<Language>,
     deleted: bool,
     test_file: bool,
-    in_test_region: bool,
-    test_from_line: Option<u64>,
+    regions: TestRegions,
+    context_ranges: Option<Ranges>,
+    hunks: usize,
     added: usize,
 }
 
@@ -715,7 +1048,7 @@ struct Hunk {
 
 struct Scanner<'a> {
     opts: Options,
-    context: Option<ContextFn<'a>>,
+    env: Env<'a>,
     structural: BTreeSet<&'static str>,
     soft: BTreeSet<&'static str>,
     notes: BTreeSet<&'static str>,
@@ -728,11 +1061,32 @@ struct Scanner<'a> {
     hunk: Option<Hunk>,
     /// A hunk just ended; one `\ No newline` marker may still follow.
     marker_allowed: bool,
+    context_memo: std::collections::HashMap<String, Option<Ranges>>,
+    context_bytes: usize,
     stop: bool,
 }
 
 /// Scan a unified diff and return a verdict.
 pub fn scan(patch: &str, opts: &Options, context: Option<ContextFn<'_>>) -> Report {
+    scan_with(
+        patch,
+        opts,
+        Env {
+            context,
+            expired: None,
+        },
+    )
+}
+
+/// [`scan_with`], with any panic turned into an `unknown` verdict, so a
+/// caller can never be left without an answer.
+pub fn scan_guarded(patch: &str, opts: &Options, env: Env<'_>) -> Report {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_with(patch, opts, env)))
+        .unwrap_or_else(|_| unknown_report("internal_error"))
+}
+
+/// Scan a unified diff with an optional context reader and deadline.
+pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
     if patch.len() > MAX_PATCH_BYTES {
         return unknown_report("diff_too_large");
     }
@@ -744,7 +1098,7 @@ pub fn scan(patch: &str, opts: &Options, context: Option<ContextFn<'_>>) -> Repo
     }
     let mut s = Scanner {
         opts: *opts,
-        context,
+        env,
         structural: BTreeSet::new(),
         soft: BTreeSet::new(),
         notes: BTreeSet::new(),
@@ -756,9 +1110,14 @@ pub fn scan(patch: &str, opts: &Options, context: Option<ContextFn<'_>>) -> Repo
         file: None,
         hunk: None,
         marker_allowed: false,
+        context_memo: std::collections::HashMap::new(),
+        context_bytes: 0,
         stop: false,
     };
-    for line in patch.lines() {
+    for (n, line) in patch.lines().enumerate() {
+        if n % 1024 == 0 && s.expired() {
+            break;
+        }
         if line.len() > MAX_LINE_BYTES {
             s.structural.insert("line_too_long");
             break;
@@ -768,9 +1127,18 @@ pub fn scan(patch: &str, opts: &Options, context: Option<ContextFn<'_>>) -> Repo
             break;
         }
     }
-    if !s.stop {
-        if s.hunk.as_ref().is_some_and(|h| h.old_rem > 0 || h.new_rem > 0) {
+    if !s.stop && s.structural.is_empty() {
+        if s.hunk
+            .as_ref()
+            .is_some_and(|h| h.old_rem > 0 || h.new_rem > 0)
+        {
             s.structural.insert("truncated_hunk");
+        }
+        if s.file
+            .as_ref()
+            .is_some_and(|f| matches!(f.phase, Phase::MinusSeen | Phase::PlusSeen))
+        {
+            s.structural.insert("header_without_hunk");
         }
         s.end_hunk();
         s.end_file();
@@ -810,127 +1178,282 @@ impl Scanner<'_> {
         }
     }
 
-    fn line(&mut self, line: &str) {
-        if let Some(h) = &self.hunk {
-            if h.old_rem > 0 || h.new_rem > 0 {
-                self.hunk_line(line);
-                return;
-            }
+    /// A structural break: the diff cannot be judged, so stop reading it.
+    fn bad(&mut self, reason: &'static str) {
+        self.structural.insert(reason);
+        self.stop = true;
+    }
+
+    fn expired(&mut self) -> bool {
+        if self.env.expired.is_some_and(|f| f()) {
+            self.bad("deadline");
+            return true;
         }
-        // Outside a hunk.
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            self.end_hunk();
-            self.end_file();
-            self.start_file();
-            if let Some(f) = &mut self.file {
-                f.git_path = git_header_new_path(rest);
-            }
-        } else if line.starts_with("@@") {
-            self.start_hunk(line);
-        } else if let Some(rest) = line.strip_prefix("--- ") {
-            let has_hunks = self.hunk.is_some();
-            let needs_new = match &self.file {
-                None => true,
-                Some(f) => has_hunks || f.finalized || f.saw_minus,
-            };
-            if needs_new {
-                self.end_hunk();
-                self.end_file();
-                self.start_file();
-            }
-            if let Some(f) = &mut self.file {
-                f.saw_minus = true;
-                if header_path(rest, true) == HeaderPath::Malformed {
-                    self.structural.insert("malformed_path");
-                }
-            }
-        } else if let Some(rest) = line.strip_prefix("+++ ") {
-            match &mut self.file {
-                Some(f) if f.saw_minus && !f.finalized => {
+        false
+    }
+
+    fn phase(&self) -> Option<Phase> {
+        self.file.as_ref().map(|f| f.phase)
+    }
+
+    fn line(&mut self, line: &str) {
+        if self
+            .hunk
+            .as_ref()
+            .is_some_and(|h| h.old_rem > 0 || h.new_rem > 0)
+        {
+            self.hunk_line(line);
+            return;
+        }
+        match self.phase() {
+            None => self.preamble_line(line),
+            Some(Phase::Header) => self.header_line(line),
+            Some(Phase::MinusSeen) => match line.strip_prefix("+++ ") {
+                Some(rest) => {
                     let p = header_path(rest, true);
                     if p == HeaderPath::Malformed {
-                        self.structural.insert("malformed_path");
+                        self.bad("malformed_path");
                     }
-                    f.new_path = Some(p);
-                }
-                _ => {
-                    self.structural.insert("added_line_outside_hunk");
-                }
-            }
-        } else if line.starts_with('+') {
-            if self.file.is_some() {
-                self.structural.insert("added_line_outside_hunk");
-            }
-        } else if line.starts_with('\\') {
-            if self.marker_allowed && is_no_newline_marker(line) {
-                self.marker_allowed = false;
-            } else if self.file.is_some() {
-                self.structural.insert("bad_marker");
-            }
-        } else if let Some(f) = &mut self.file {
-            if f.finalized {
-                // After a section's hunks: commit-trailer text such as `-- `.
-                return;
-            }
-            if let Some(rest) = line.strip_prefix("rename to ").or_else(|| line.strip_prefix("copy to ")) {
-                match header_path(rest, false) {
-                    HeaderPath::Path(p) => f.git_path = Some(p),
-                    _ => {
-                        self.structural.insert("malformed_path");
+                    if let Some(f) = &mut self.file {
+                        f.plus = Some(p);
+                        f.phase = Phase::PlusSeen;
                     }
                 }
-            } else if let Some(mode) = line.strip_prefix("new file mode ").or_else(|| line.strip_prefix("new mode ")) {
-                note_mode(f, mode);
-            } else if line.starts_with("deleted file mode ") {
-                f.deleted = true;
-            } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
-                f.binary = true;
+                None => self.bad("header_out_of_order"),
+            },
+            Some(Phase::PlusSeen) => {
+                if line.starts_with("@@") {
+                    self.start_hunk(line);
+                } else if line.starts_with("+++ ") {
+                    self.bad("duplicate_header");
+                } else {
+                    self.bad("header_out_of_order");
+                }
+            }
+            Some(Phase::Hunks) => self.between_hunks(line),
+            Some(Phase::BinaryData) => self.binary_line(line),
+        }
+    }
+
+    /// Before the first section, or after a section's trailer: commit
+    /// message, diffstat and mail text, none of it read.
+    fn preamble_line(&mut self, line: &str) {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            self.start_git_section(rest);
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            self.start_plain_section(rest);
+        } else if line.starts_with("@@") {
+            self.bad("hunk_without_file");
+        } else if line.starts_with("+++ ") {
+            self.bad("header_out_of_order");
+        }
+    }
+
+    fn start_git_section(&mut self, rest: &str) {
+        self.end_hunk();
+        self.end_file();
+        self.start_file();
+        if let Some(f) = &mut self.file {
+            f.git = git_pair(rest);
+            if f.git.is_none() {
+                f.git_raw = Some(rest.to_string());
             }
         }
     }
 
+    fn start_plain_section(&mut self, rest: &str) {
+        self.end_hunk();
+        self.end_file();
+        self.start_file();
+        self.set_minus(rest);
+    }
+
+    fn set_minus(&mut self, rest: &str) {
+        let p = header_path(rest, true);
+        if p == HeaderPath::Malformed {
+            self.bad("malformed_path");
+        }
+        if let Some(f) = &mut self.file {
+            f.minus = Some(p);
+            f.phase = Phase::MinusSeen;
+        }
+    }
+
+    fn header_line(&mut self, line: &str) {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            self.start_git_section(rest);
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            self.set_minus(rest);
+            return;
+        }
+        if line.is_empty() || line == "-- " {
+            self.end_file();
+            return;
+        }
+        if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            let Some(f) = &mut self.file else { return };
+            if !f.seen.insert("binary") {
+                self.bad("duplicate_header");
+                return;
+            }
+            f.binary = true;
+            if line == "GIT binary patch" {
+                f.phase = Phase::BinaryData;
+            }
+            return;
+        }
+        let Some(key) = EXTENDED_HEADERS
+            .iter()
+            .copied()
+            .find(|k| line.starts_with(k))
+        else {
+            self.bad("header_out_of_order");
+            return;
+        };
+        let value = &line[key.len()..];
+        let Some(f) = &mut self.file else { return };
+        if f.binary || !f.seen.insert(key) {
+            self.bad("duplicate_header");
+            return;
+        }
+        let mut malformed = false;
+        let mut name = || match header_path(value, false) {
+            HeaderPath::Path(p) => Some(p),
+            HeaderPath::DevNull | HeaderPath::Malformed => {
+                malformed = true;
+                None
+            }
+        };
+        match key {
+            "rename from " => f.rename_from = name(),
+            "rename to " => f.rename_to = name(),
+            "copy from " => f.copy_from = name(),
+            "copy to " => f.copy_to = name(),
+            "new file mode " | "new mode " => note_mode(f, value),
+            "deleted file mode " => f.deleted = true,
+            "index " => {
+                if let Some(mode) = value.split(' ').nth(1) {
+                    note_mode(f, mode);
+                }
+            }
+            "similarity index " => {
+                f.similarity = value.strip_suffix('%').and_then(|v| v.parse().ok());
+            }
+            _ => {}
+        }
+        if malformed {
+            self.bad("malformed_path");
+        }
+    }
+
+    /// After a hunk's counts are met: another hunk, one marker, the next
+    /// section, or the end of this one. Anything else is out of place.
+    fn between_hunks(&mut self, line: &str) {
+        if line.starts_with("@@") {
+            self.start_hunk(line);
+        } else if line.starts_with('\\') {
+            if self.marker_allowed && is_no_newline_marker(line) {
+                self.marker_allowed = false;
+            } else {
+                self.bad("bad_marker");
+            }
+        } else if let Some(rest) = line.strip_prefix("diff --git ") {
+            self.start_git_section(rest);
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            self.start_plain_section(rest);
+        } else if line.is_empty()
+            || line == "-- "
+            || line.starts_with("diff ")
+            || line.starts_with("Only in ")
+            || line.starts_with("Index: ")
+        {
+            self.end_hunk();
+            self.end_file();
+        } else if line.starts_with('+') {
+            self.bad("added_line_outside_hunk");
+        } else if line.starts_with('-') || line.starts_with(' ') {
+            self.bad("hunk_count_mismatch");
+        } else if EXTENDED_HEADERS.iter().any(|k| line.starts_with(k))
+            || line.starts_with("Binary files ")
+            || line == "GIT binary patch"
+        {
+            self.bad("extended_header_after_hunks");
+        } else {
+            self.bad("unexpected_line");
+        }
+    }
+
+    fn binary_line(&mut self, line: &str) {
+        const B85: &str =
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            self.start_git_section(rest);
+        } else if line == "-- " {
+            self.end_file();
+        } else if line.is_empty()
+            || line
+                .strip_prefix("literal ")
+                .or_else(|| line.strip_prefix("delta "))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            || (line.as_bytes()[0].is_ascii_alphabetic() && line.chars().all(|c| B85.contains(c)))
+        {
+            // Encoded data: not text, never scanned.
+        } else {
+            self.bad("malformed_binary");
+        }
+    }
+
     fn hunk_line(&mut self, line: &str) {
+        if line.contains('\r') {
+            // A carriage return inside a line can split it for one reader and not another.
+            self.bad("bare_carriage_return");
+            return;
+        }
         let first = line.chars().next().unwrap_or(' ');
         match first {
             '+' => {
-                let ok = self.hunk.as_ref().is_some_and(|h| h.new_rem > 0);
-                if !ok {
-                    self.structural.insert("hunk_count_mismatch");
-                    self.hunk = None;
+                if self.hunk.as_ref().is_none_or(|h| h.new_rem == 0) {
+                    self.bad("hunk_count_mismatch");
                     return;
                 }
                 self.added_line(&line[1..]);
             }
             '-' => {
-                let ok = self.hunk.as_ref().is_some_and(|h| h.old_rem > 0);
-                if !ok {
-                    self.structural.insert("hunk_count_mismatch");
-                    self.hunk = None;
+                if self.hunk.as_ref().is_none_or(|h| h.old_rem == 0) {
+                    self.bad("hunk_count_mismatch");
                     return;
                 }
                 self.removed_line(&line[1..]);
             }
             ' ' => {
                 // An empty line inside a hunk is a context line whose space was stripped.
-                let ok = self.hunk.as_ref().is_some_and(|h| h.old_rem > 0 && h.new_rem > 0);
-                if !ok {
-                    self.structural.insert("hunk_count_mismatch");
-                    self.hunk = None;
+                if !self
+                    .hunk
+                    .as_ref()
+                    .is_some_and(|h| h.old_rem > 0 && h.new_rem > 0)
+                {
+                    self.bad("hunk_count_mismatch");
                     return;
                 }
                 self.context_line(line.get(1..).unwrap_or(""));
             }
             '\\' => {
                 if !is_no_newline_marker(line) {
-                    self.structural.insert("bad_marker");
+                    self.bad("bad_marker");
                 }
             }
             _ => {
-                self.structural.insert("malformed_hunk");
-                self.hunk = None;
+                self.bad("malformed_hunk");
+                return;
             }
         }
-        if self.hunk.as_ref().is_some_and(|h| h.old_rem == 0 && h.new_rem == 0) {
+        if self
+            .hunk
+            .as_ref()
+            .is_some_and(|h| h.old_rem == 0 && h.new_rem == 0)
+        {
             self.marker_allowed = true;
         }
     }
@@ -938,52 +1461,153 @@ impl Scanner<'_> {
     fn start_file(&mut self) {
         self.files_total += 1;
         if self.files_total > MAX_FILES {
-            self.structural.insert("too_many_files");
-            self.stop = true;
+            self.bad("too_many_files");
             return;
         }
-        self.file = Some(FileState { index: self.files_total, ..FileState::default() });
+        self.file = Some(FileState {
+            index: self.files_total,
+            ..FileState::default()
+        });
         self.marker_allowed = false;
+    }
+
+    /// Every name a section gives must agree once `a/` and `b/` are
+    /// stripped; old and new may differ only through an explicit rename or
+    /// copy pair, and either side may be `/dev/null`.
+    fn paths_agree(f: &FileState) -> bool {
+        let path = |p: &Option<HeaderPath>| match p {
+            Some(HeaderPath::Path(p)) => Some(p.clone()),
+            _ => None,
+        };
+        if f.minus == Some(HeaderPath::DevNull) && f.plus == Some(HeaderPath::DevNull) {
+            return false;
+        }
+        let renamed = f.rename_from.is_some() || f.rename_to.is_some();
+        let copied = f.copy_from.is_some() || f.copy_to.is_some();
+        if renamed && copied {
+            return false;
+        }
+        if renamed && (f.rename_from.is_none() || f.rename_to.is_none())
+            || copied && (f.copy_from.is_none() || f.copy_to.is_none())
+        {
+            return false;
+        }
+        let (git_a, git_b) = match &f.git {
+            Some((a, b)) => (Some(a.clone()), Some(b.clone())),
+            None => (None, None),
+        };
+        let old: Vec<String> = [
+            git_a,
+            path(&f.minus),
+            f.rename_from.clone(),
+            f.copy_from.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let new: Vec<String> = [git_b, path(&f.plus), f.rename_to.clone(), f.copy_to.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let same = |v: &[String]| v.windows(2).all(|w| w[0] == w[1]);
+        let agree = if renamed || copied {
+            same(&old) && same(&new)
+        } else {
+            let all: Vec<String> = old.iter().chain(new.iter()).cloned().collect();
+            same(&all)
+        };
+        if !agree {
+            return false;
+        }
+        // A `diff --git` line that could not be split must spell exactly the
+        // names the rest of the section gives.
+        if let Some(raw) = &f.git_raw {
+            return match (old.first(), new.first()) {
+                (Some(o), Some(n)) => raw == &format!("a/{o} b/{n}"),
+                _ => false,
+            };
+        }
+        true
     }
 
     /// Settle a file's path, language and test status once its headers are read.
     fn finalize_file(&mut self) {
-        let Some(f) = &mut self.file else { return };
+        let Some(f) = &self.file else { return };
         if f.finalized {
             return;
         }
+        if !Self::paths_agree(f) {
+            self.bad("inconsistent_paths");
+        }
+        let Some(f) = &mut self.file else { return };
         f.finalized = true;
-        let path = match &f.new_path {
+        let git_b = f.git.as_ref().map(|(_, b)| b.clone());
+        let git_a = f.git.as_ref().map(|(a, _)| a.clone());
+        let old = match &f.minus {
+            Some(HeaderPath::Path(p)) => Some(p.clone()),
+            _ => f
+                .rename_from
+                .clone()
+                .or_else(|| f.copy_from.clone())
+                .or(git_a),
+        };
+        let path = match &f.plus {
             Some(HeaderPath::Path(p)) => Some(p.clone()),
             Some(HeaderPath::DevNull) => {
                 f.deleted = true;
-                f.git_path.clone()
+                old.clone()
             }
             Some(HeaderPath::Malformed) => None,
-            None => f.git_path.clone(),
+            None => f.rename_to.clone().or_else(|| f.copy_to.clone()).or(git_b),
         };
+        f.old_path = old;
         let safe = path.as_deref().is_some_and(is_safe_rel);
-        f.label = match (&path, safe) {
+        let short = path.as_deref().is_some_and(|p| p.len() <= MAX_LABEL_BYTES);
+        f.label = match (&path, safe && short) {
             (Some(p), true) => p.clone(),
             _ => format!("unsafe-path-{}", f.index),
         };
         if path.is_some() && !safe {
             self.notes.insert("unsafe_path_as_data");
+        } else if path.is_some() && !short {
+            self.notes.insert("long_path_as_data");
         }
         let language = path.as_deref().map_or(Language::Unsupported, language_of);
         f.language = Some(language);
-        f.test_file = self.opts.exclude_test_files && path.as_deref().is_some_and(|p| is_test_path(p, language));
-        if language == Language::Rust && safe && !f.symlink && !f.submodule && !f.deleted {
-            if let (Some(read), Some(p)) = (self.context, path.as_deref()) {
-                if let Some(text) = read(p) {
-                    let markers = test_markers(self.opts.ruleset);
-                    f.test_from_line = text
-                        .lines()
-                        .position(|l| markers.iter().any(|m| l.contains(m)))
-                        .and_then(|i| u64::try_from(i + 1).ok());
-                }
+        f.test_file = self.opts.exclude_test_files
+            && path.as_deref().is_some_and(|p| is_test_path(p, language));
+        let wants_context =
+            language == Language::Rust && safe && !f.symlink && !f.submodule && !f.deleted;
+        if let (true, Some(p)) = (wants_context, path) {
+            let ranges = self.context_ranges(&p);
+            if let Some(f) = &mut self.file {
+                f.context_ranges = ranges;
             }
         }
+    }
+
+    /// Test regions of a named file's new side, read once per path and
+    /// within the total context budget.
+    fn context_ranges(&mut self, path: &str) -> Option<Ranges> {
+        let read = self.env.context?;
+        if let Some(hit) = self.context_memo.get(path) {
+            return hit.clone();
+        }
+        if self.expired() {
+            return None;
+        }
+        let text = read(path);
+        if let Some(t) = &text {
+            self.context_bytes = self.context_bytes.saturating_add(t.len());
+            if self.context_bytes > MAX_CONTEXT_TOTAL_BYTES {
+                self.bad("context_budget");
+                return None;
+            }
+        }
+        let ranges =
+            text.map(|t| std::rc::Rc::new(test_ranges(&t, test_markers(self.opts.ruleset))));
+        self.context_memo.insert(path.to_string(), ranges.clone());
+        ranges
     }
 
     fn end_file(&mut self) {
@@ -1013,32 +1637,57 @@ impl Scanner<'_> {
         if status == "unsupported" && f.added > 0 {
             self.soft.insert("unsupported_language");
         }
+        if status == "test_file" {
+            self.notes.insert("test_file_excluded");
+        }
+        if language.is_code() && !f.deleted {
+            // Code that arrives without added lines to read.
+            if f.symlink {
+                self.soft.insert("code_symlink");
+            }
+            if f.rename_from.is_some() || f.copy_from.is_some() {
+                let old = f.old_path.as_deref().unwrap_or("");
+                let old_language = language_of(old);
+                let was_test = self.opts.exclude_test_files && is_test_path(old, old_language);
+                if old_language != language
+                    || (f.hunks == 0 && f.similarity != Some(100))
+                    || (was_test && !f.test_file)
+                {
+                    self.soft.insert("code_from_rename_or_copy");
+                }
+            }
+        }
         if self.files.len() < MAX_FILE_ENTRIES {
-            self.files.push(FileReport { file: f.label, language, status, added_lines: f.added });
+            self.files.push(FileReport {
+                file: f.label,
+                language,
+                status,
+                added_lines: f.added,
+            });
         }
     }
 
     fn start_hunk(&mut self, line: &str) {
         self.end_hunk();
         if self.file.is_none() {
-            self.structural.insert("hunk_without_file");
+            self.bad("hunk_without_file");
             return;
         }
         let Some((new_start, old_count, new_count)) = parse_hunk_header(line) else {
-            self.structural.insert("malformed_hunk_header");
+            self.bad("malformed_hunk_header");
             return;
         };
         self.finalize_file();
-        let markers = test_markers(self.opts.ruleset);
         if let Some(f) = &mut self.file {
             if f.binary {
                 self.structural.insert("text_hunk_in_binary_section");
+                self.stop = true;
             }
-            // The section text after `@@ ... @@` names the enclosing item.
-            let section = line.splitn(3, "@@").nth(2).unwrap_or("");
-            if f.language == Some(Language::Rust) && markers.iter().any(|m| section.contains(m.trim_end_matches(" {"))) {
-                f.in_test_region = true;
-            }
+            // The section text after `@@ ... @@` is never trusted; regions
+            // start fresh with each hunk.
+            f.phase = Phase::Hunks;
+            f.hunks += 1;
+            f.regions = TestRegions::default();
         }
         self.marker_allowed = false;
         self.hunk = Some(Hunk {
@@ -1075,20 +1724,38 @@ impl Scanner<'_> {
             self.notes.insert("findings_truncated");
             return;
         }
-        self.findings.push(Finding { file, line, rule, message });
+        self.findings.push(Finding {
+            file,
+            line,
+            rule,
+            message,
+        });
+    }
+
+    /// Whether a new-side line is test code: by the named file's own text
+    /// when context was read, else by the markers this hunk shows.
+    fn in_tests(&mut self, text: &str, line_no: u64) -> bool {
+        let markers = test_markers(self.opts.ruleset);
+        let Some(f) = &mut self.file else {
+            return false;
+        };
+        if f.language != Some(Language::Rust) {
+            return false;
+        }
+        let by_hunk = f.regions.line(text, markers);
+        match &f.context_ranges {
+            Some(ranges) => ranges.iter().any(|&(a, b)| a <= line_no && line_no <= b),
+            None => by_hunk,
+        }
     }
 
     fn context_line(&mut self, text: &str) {
-        let markers = test_markers(self.opts.ruleset);
-        if let Some(f) = &mut self.file {
-            if f.language == Some(Language::Rust) && markers.iter().any(|m| text.contains(m)) {
-                f.in_test_region = true;
-            }
-        }
+        let line_no = self.hunk.as_ref().map_or(0, |h| h.new_line);
+        self.in_tests(text, line_no);
         if let Some(h) = &mut self.hunk {
             h.old_rem -= 1;
             h.new_rem -= 1;
-            h.new_line += 1;
+            h.new_line = h.new_line.saturating_add(1);
         }
     }
 
@@ -1127,18 +1794,13 @@ impl Scanner<'_> {
         h.new_rem -= 1;
         h.added_guards += guards;
         let line_no = h.new_line;
-        h.new_line += 1;
+        h.new_line = h.new_line.saturating_add(1);
         self.added_lines += 1;
         if self.added_lines > MAX_ADDED_LINES {
-            self.structural.insert("too_many_added_lines");
-            self.stop = true;
+            self.bad("too_many_added_lines");
             return;
         }
-        if text.contains('\r') {
-            // A carriage return inside a line can split it for one reader and not another.
-            self.structural.insert("bare_carriage_return");
-        }
-        let markers = test_markers(self.opts.ruleset);
+        let in_tests = self.in_tests(text, line_no);
         let Some(f) = &mut self.file else { return };
         f.added += 1;
         let language = f.language.unwrap_or(Language::Unsupported);
@@ -1147,14 +1809,7 @@ impl Scanner<'_> {
             Language::Python => Lang::Python,
             Language::NonCode | Language::Unsupported => return,
         };
-        if f.symlink || f.submodule || f.binary || f.test_file {
-            return;
-        }
-        let in_tests = f.in_test_region || f.test_from_line.is_some_and(|start| line_no >= start);
-        if lang == Lang::Rust && markers.iter().any(|m| text.contains(m)) {
-            f.in_test_region = true;
-        }
-        if in_tests {
+        if f.symlink || f.submodule || f.binary || f.test_file || in_tests {
             return;
         }
         let label = f.label.clone();
@@ -1169,10 +1824,12 @@ impl Scanner<'_> {
                 self.push_finding(label.clone(), line_no, RULE_SPOOF, MSG_SPOOF);
             }
         }
+        let trimmed = text.trim_start();
         let is_comment = match lang {
-            // As the saved tuned sweep did: skip doc comments only.
-            Lang::Rust => tuned && (text.contains("/// ") || text.contains("//! ")),
-            Lang::Python => tuned && text.trim_start().starts_with('#'),
+            // As the saved tuned sweep did: skip doc comments only, and only
+            // when the whole line is one.
+            Lang::Rust => tuned && (trimmed.starts_with("///") || trimmed.starts_with("//!")),
+            Lang::Python => tuned && trimmed.starts_with('#'),
         };
         if is_comment {
             return;
@@ -1206,28 +1863,42 @@ fn test_markers(ruleset: Ruleset) -> &'static [&'static str] {
 /// a space, then letters and spaces only, so no code can hide in it.
 fn is_no_newline_marker(line: &str) -> bool {
     line.strip_prefix("\\ ").is_some_and(|rest| {
-        !rest.is_empty() && rest.len() <= 64 && rest.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+        !rest.is_empty()
+            && rest.len() <= 64
+            && rest.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
     })
 }
 
-/// `@@ -a[,b] +c[,d] @@[ section]` → (c, b, d).
+/// `@@ -a[,b] +c[,d] @@[ section]` → (c, b, d). Starts and counts above
+/// [`MAX_HUNK_NUMBER`] are refused, so no line arithmetic can overflow.
 fn parse_hunk_header(line: &str) -> Option<(u64, usize, usize)> {
     let rest = line.strip_prefix("@@ -")?;
     let end = rest.find(" @@")?;
     let (old, new) = rest[..end].split_once(" +")?;
-    let range = |part: &str| -> Option<(u64, usize)> {
+    let range = |part: &str| -> Option<(u64, u64)> {
         let (start, count) = match part.split_once(',') {
             Some((s, c)) => (s, c),
             None => (part, "1"),
         };
-        if start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) || !count.bytes().all(|b| b.is_ascii_digit()) {
+        let digits =
+            |s: &str| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(start) || !digits(count) {
             return None;
         }
-        Some((start.parse().ok()?, count.parse().ok()?))
+        let (start, count): (u64, u64) = (start.parse().ok()?, count.parse().ok()?);
+        if start > MAX_HUNK_NUMBER || count > MAX_HUNK_NUMBER {
+            return None;
+        }
+        start.checked_add(count)?;
+        Some((start, count))
     };
     let (_, old_count) = range(old)?;
     let (new_start, new_count) = range(new)?;
-    Some((new_start, old_count, new_count))
+    Some((
+        new_start,
+        usize::try_from(old_count).ok()?,
+        usize::try_from(new_count).ok()?,
+    ))
 }
 
 #[cfg(test)]

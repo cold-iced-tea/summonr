@@ -13,26 +13,37 @@
 //! 3 unknown, 2 a usage error (with nothing on stdout). Messages go to stderr.
 //!
 //! No core, grant, network or model is involved. The diff is never applied.
-//! `--repo DIR` is optional context: the checker may read, read-only, only
-//! the Rust files the diff names, and only through safe relative paths with
-//! no symlink anywhere along them.
+//! `--repo DIR` is optional context and must be the post-change tree (the
+//! checkout with the diff applied): the checker may read, read-only, only
+//! the Rust files the diff names, once each, and only through safe relative
+//! paths with no symlink anywhere along them.
 
 use crate::grammar::Op;
 use serde_json::{json, Value};
 use std::io::Read;
-use std::path::{Path, PathBuf};
-use summonr_ritual::diff_scan::{self, Options, Report, Ruleset, Verdict};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
+use summonr_ritual::diff_scan::{self, ContextFn, Env, Options, Report, Ruleset, Verdict};
 
 /// Exit code for a usage error, per the checker contract.
 pub(crate) const USAGE: i32 = 2;
 /// Largest context file read from `--repo`.
 const MAX_CONTEXT_BYTES: u64 = 2 * 1024 * 1024;
+/// Wall-clock budget for one scan, context reads included.
+const SCAN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Commands that are not code-change checkers, with the reason each one is
 /// reported as not applicable rather than scored.
 pub(crate) const NOT_A_CODE_CHECKER: &[(&str, &str)] = &[
-    ("transmutation-gate", "its inputs are tune statistics, not a diff"),
-    ("pool-kill", "it stops a spending pool; it does not check a change"),
+    (
+        "transmutation-gate",
+        "its inputs are tune statistics, not a diff",
+    ),
+    (
+        "pool-kill",
+        "it stops a spending pool; it does not check a change",
+    ),
 ];
 
 /// The list of checkers, for `checker list`.
@@ -66,24 +77,35 @@ pub(crate) fn command(op: &Op) -> i32 {
 
 fn run(op: &Op) -> Result<(Value, Verdict), String> {
     let started = std::time::Instant::now();
-    let name = op.positionals.first().map(String::as_str).unwrap_or_default();
+    let name = op
+        .positionals
+        .first()
+        .map(String::as_str)
+        .unwrap_or_default();
     let Some(ruleset) = Ruleset::parse(name) else {
         if let Some((_, reason)) = NOT_A_CODE_CHECKER.iter().find(|(n, _)| *n == name) {
             return Err(format!("`{name}` is not a code-change checker: {reason}"));
         }
         let names: Vec<&str> = Ruleset::ALL.iter().map(|r| r.name()).collect();
-        return Err(format!("unknown checker `{name}`; checkers: {}, or `list`", names.join(", ")));
+        return Err(format!(
+            "unknown checker `{name}`; checkers: {}, or `list`",
+            names.join(", ")
+        ));
     };
     if !op.args.is_empty() {
         return Err("checkers take no `--arg` inputs; give the diff as FILE or `--arg-file diff_patch=FILE`".into());
     }
     if let Some(other) = op.arg_files.keys().find(|k| k.as_str() != "diff_patch") {
-        return Err(format!("unknown input `{other}`; the only input is `diff_patch`"));
+        return Err(format!(
+            "unknown input `{other}`; the only input is `diff_patch`"
+        ));
     }
     let path = match (op.positionals.get(1), op.arg_files.get("diff_patch")) {
         (Some(p), None) if op.positionals.len() == 2 => p.clone(),
         (None, Some(p)) => p.clone(),
-        (Some(_), Some(_)) => return Err("give the diff once: FILE or `--arg-file diff_patch=FILE`, not both".into()),
+        (Some(_), Some(_)) => {
+            return Err("give the diff once: FILE or `--arg-file diff_patch=FILE`, not both".into())
+        }
         _ => return Err("give the diff as FILE or `--arg-file diff_patch=FILE`".into()),
     };
     let root = match &op.demo_repo {
@@ -98,17 +120,21 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
     let report = match read_diff(&path)? {
         Ok(text) => {
             let opts = Options::new(ruleset);
-            match &root {
-                Some(root) => {
-                    let read = |rel: &str| read_context(root, rel);
-                    diff_scan::scan(&text, &opts, Some(&read))
-                }
-                None => diff_scan::scan(&text, &opts, None),
-            }
+            let expired = || started.elapsed() > SCAN_DEADLINE;
+            let read = |rel: &str| root.as_deref().and_then(|root| read_context(root, rel));
+            let env = Env {
+                context: root.as_ref().map(|_| &read as ContextFn<'_>),
+                expired: Some(&expired),
+            };
+            diff_scan::scan_guarded(&text, &opts, env)
         }
         Err(reason) => diff_scan::unknown_report(reason),
     };
-    Ok(contract(ruleset.name(), &report, started.elapsed().as_millis()))
+    Ok(contract(
+        ruleset.name(),
+        &report,
+        started.elapsed().as_millis(),
+    ))
 }
 
 /// The contract object, and the verdict its exit code must agree with.
@@ -133,14 +159,20 @@ fn read_diff(path: &str) -> Result<Result<String, &'static str>, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
-    let file = opts.open(path).map_err(|e| format!("{path}: cannot read: {e}"))?;
-    let meta = file.metadata().map_err(|e| format!("{path}: cannot read: {e}"))?;
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("{path}: cannot read: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{path}: cannot read: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{path}: not a regular file"));
     }
     let cap = diff_scan::MAX_PATCH_BYTES as u64;
     let mut bytes = Vec::new();
-    file.take(cap + 1).read_to_end(&mut bytes).map_err(|e| format!("{path}: cannot read: {e}"))?;
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{path}: cannot read: {e}"))?;
     if bytes.len() as u64 > cap {
         return Ok(Err("diff_too_large"));
     }
@@ -148,44 +180,62 @@ fn read_diff(path: &str) -> Result<Result<String, &'static str>, String> {
 }
 
 /// Read one file the diff names, beneath `root`, for context. Refuses
-/// anything but a safe relative path to a regular file with no symlink at
-/// any step, and anything over the size cap. A refusal is `None`: context is
-/// optional and never widens what the scan reaches.
+/// anything but a safe relative path to a regular file, and anything over
+/// the size cap. Each segment is opened relative to the one before with
+/// `O_NOFOLLOW`, so no symlink is followed at any step, even one swapped in
+/// while the read runs. A refusal is `None`: context is optional and never
+/// widens what the scan reaches.
+#[cfg(unix)]
 pub(crate) fn read_context(root: &Path, rel: &str) -> Option<String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+
     if !diff_scan::is_safe_rel(rel) {
         return None;
     }
-    let mut here = PathBuf::from(root);
-    for segment in rel.split('/') {
-        here.push(segment);
-        let meta = std::fs::symlink_metadata(&here).ok()?;
-        if meta.file_type().is_symlink() {
-            return None;
-        }
+    let open = |dir: RawFd, name: &[u8], flags: libc::c_int| -> Option<OwnedFd> {
+        let name = CString::new(name).ok()?;
+        // SAFETY: `name` is a valid C string and `dir` an open descriptor (or AT_FDCWD).
+        let fd = unsafe {
+            libc::openat(
+                dir,
+                name.as_ptr(),
+                flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        // SAFETY: a non-negative return is a new descriptor this code owns.
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let mut dir = open(
+        libc::AT_FDCWD,
+        root.as_os_str().as_bytes(),
+        libc::O_DIRECTORY,
+    )?;
+    let segments: Vec<&str> = rel.split('/').collect();
+    let (last, parents) = segments.split_last()?;
+    for segment in parents {
+        dir = open(dir.as_raw_fd(), segment.as_bytes(), libc::O_DIRECTORY)?;
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    let file = opts.open(&here).ok()?;
+    let file = std::fs::File::from(open(dir.as_raw_fd(), last.as_bytes(), libc::O_NONBLOCK)?);
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_CONTEXT_BYTES {
         return None;
     }
-    // The path was built from checked segments under a canonical root; make
-    // sure it still resolves there.
-    if !std::fs::canonicalize(&here).ok()?.starts_with(root) {
-        return None;
-    }
     let mut bytes = Vec::new();
-    file.take(MAX_CONTEXT_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    file.take(MAX_CONTEXT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() as u64 > MAX_CONTEXT_BYTES {
         return None;
     }
     String::from_utf8(bytes).ok()
+}
+
+/// Without `openat`, no context is read: the scan works from the diff alone.
+#[cfg(not(unix))]
+pub(crate) fn read_context(_root: &Path, _rel: &str) -> Option<String> {
+    None
 }
 
 #[cfg(test)]
@@ -193,7 +243,8 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("summonr-checker-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("summonr-checker-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -201,9 +252,12 @@ mod tests {
 
     #[test]
     fn verdict_and_exit_code_agree_for_every_verdict() {
-        let flag = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+x.unwrap();\n";
-        let clear = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+let y = 1;\n";
-        let unknown = "diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -0,0 +1 @@\n+let y = 1;\n";
+        let flag =
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+x.unwrap();\n";
+        let clear =
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+let y = 1;\n";
+        let unknown =
+            "diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -0,0 +1 @@\n+let y = 1;\n";
         let mut seen = Vec::new();
         for ruleset in Ruleset::ALL {
             for patch in [flag, clear, unknown, "", "not a diff"] {
@@ -237,14 +291,22 @@ mod tests {
     #[test]
     fn not_a_code_checker_lists_transmutation_gate_and_pool_kill() {
         let l = list();
-        let names: Vec<&str> =
-            l["not_a_code_checker"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = l["not_a_code_checker"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names, ["transmutation-gate", "pool-kill"]);
         for e in l["not_a_code_checker"].as_array().unwrap() {
             assert!(!e["reason"].as_str().unwrap().is_empty());
         }
-        let checkers: Vec<&str> =
-            l["code_checkers"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        let checkers: Vec<&str> = l["code_checkers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
         assert_eq!(checkers, ["bug-scan", "bug-scan-tuned"]);
     }
 
@@ -263,8 +325,19 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret.rs"), root.join("src/link.rs")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("dirlink")).unwrap();
         let root = std::fs::canonicalize(&root).unwrap();
-        assert_eq!(read_context(&root, "src/a.rs").as_deref(), Some("fn a() {}\n"));
-        for bad in ["../outside/secret.rs", "src/../../outside/secret.rs", "/etc/hostname", "src/link.rs", "dirlink/secret.rs", "src", "missing.rs"] {
+        assert_eq!(
+            read_context(&root, "src/a.rs").as_deref(),
+            Some("fn a() {}\n")
+        );
+        for bad in [
+            "../outside/secret.rs",
+            "src/../../outside/secret.rs",
+            "/etc/hostname",
+            "src/link.rs",
+            "dirlink/secret.rs",
+            "src",
+            "missing.rs",
+        ] {
             assert_eq!(read_context(&root, bad), None, "{bad}");
         }
         // Through the scanner: a symlinked file whose target would mark the

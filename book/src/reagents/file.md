@@ -13,7 +13,7 @@ Scoped, descriptor-relative filesystem operations. Every path component is opene
 
 | Operation | Effect | Purpose |
 | --- | --- | --- |
-| `file.walk` | read | Recursively list bounded, sorted regular-file paths beneath a granted root. |
+| `file.walk` | read | Recursively list bounded, sorted regular-file paths beneath a granted root. Reports `truncated`, `depth_limited` (directories not entered because of `max_depth`, default 8) and `skipped_symlinks`, so a caller can tell a partial listing from a full one. |
 | `file.read_text` | read | Read bounded UTF-8 text beneath a granted directory; no symlinks. |
 | `file.read_json` | read | Read and parse bounded UTF-8 JSON beneath a granted directory; no symlinks. |
 | `file.stat` | read | Inspect whether a path beneath a granted directory exists, its kind, size, and SHA-256; no symlinks. |
