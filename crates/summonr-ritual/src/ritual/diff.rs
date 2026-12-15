@@ -470,6 +470,72 @@ fn step_label(step: &Step, idx: usize) -> String {
         .unwrap_or_else(|| format!("step#{idx}"))
 }
 
+/// One operation step, with where it sits: its arguments and the chain of
+/// control blocks (`if`/`match`/`each`/`fallback`) that reach it.
+struct OpSite {
+    label: String,
+    op: String,
+    hold: HoldSpec,
+    site: String,
+}
+
+/// Every operation step of `def` (steps, then `finally`) with its site.
+fn held_sites(def: &Ritual) -> Vec<OpSite> {
+    fn walk(steps: &[Step], path: &str, idx: &mut usize, out: &mut Vec<OpSite>) {
+        for step in steps {
+            let i = *idx;
+            *idx += 1;
+            if let Some(op) = &step.operation {
+                let args = step
+                    .arguments
+                    .as_ref()
+                    .map(|a| summonr_proto::util::canonical_json(&serde_json::to_value(a).unwrap_or(Value::Null)))
+                    .unwrap_or_default();
+                out.push(OpSite {
+                    label: step_label(step, i),
+                    op: op.clone(),
+                    hold: parse_hold_spec(step.hold.as_ref()),
+                    site: format!("{path}\u{0}{args}"),
+                });
+            }
+            let me = step_label(step, i);
+            let q = |s: &Option<String>| summonr_proto::util::canonical_json(&json!(s));
+            if let Some(body) = step.steps.as_deref() {
+                walk(body, &format!("{path}/each{}", q(&step.each)), idx, out);
+            }
+            if let Some(b) = step.then.as_deref() {
+                walk(b, &format!("{path}/if{}.then", q(&step.cond)), idx, out);
+            }
+            if let Some(cases) = &step.cases {
+                for (k, b) in cases {
+                    let k = summonr_proto::util::canonical_json(&json!(k));
+                    walk(b, &format!("{path}/match{}.case{k}", q(&step.match_expr)), idx, out);
+                }
+            }
+            if let Some(b) = step.otherwise.as_deref() {
+                let head = if step.match_expr.is_some() {
+                    format!("match{}", q(&step.match_expr))
+                } else {
+                    format!("if{}", q(&step.cond))
+                };
+                walk(b, &format!("{path}/{head}.else"), idx, out);
+            }
+            if let Some(b) = step.unknown.as_deref() {
+                walk(b, &format!("{path}/if{}.unknown", q(&step.cond)), idx, out);
+            }
+            if let Some(b) = step.fallback.as_deref() {
+                let me = summonr_proto::util::canonical_json(&json!(me));
+                walk(b, &format!("{path}/fallback{me}"), idx, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut idx = 0;
+    walk(&def.steps, "steps", &mut idx, &mut out);
+    walk(&def.finally, "finally", &mut idx, &mut out);
+    out
+}
+
 fn diff_effects(
     base: &Ritual,
     base_report: &ValidationReport,
@@ -497,90 +563,73 @@ fn diff_effects(
         .cloned()
         .collect();
 
-    // Detect step hold relaxations by step ID, by per-op held multiset (so
-    // renaming a held step alongside an unheld sibling cannot bypass), and by
-    // newly unheld invocations of previously always-held operations.
-    let base_ops: Vec<(String, String, HoldSpec)> = lint::walk(&base.steps)
-        .chain(lint::walk(&base.finally))
-        .enumerate()
-        .filter_map(|(i, s)| {
-            let op = s.operation.as_ref()?;
-            Some((step_label(s, i), op.clone(), parse_hold_spec(s.hold.as_ref())))
-        })
-        .collect();
-    let cand_ops: Vec<(String, String, HoldSpec)> = lint::walk(&cand.steps)
-        .chain(lint::walk(&cand.finally))
-        .enumerate()
-        .filter_map(|(i, s)| {
-            let op = s.operation.as_ref()?;
-            Some((step_label(s, i), op.clone(), parse_hold_spec(s.hold.as_ref())))
-        })
-        .collect();
+    // Detect step hold relaxations by step ID, by a held multiset keyed on
+    // each operation's *site* (its operation, its arguments, and the control
+    // path that reaches it), and by newly unheld invocations of previously
+    // always-held operations. Keying on the site, not just the operation,
+    // means a hold cannot move to a sibling with other arguments, or to a
+    // copy that never runs (`if: "false"`), while the real write goes unheld.
+    let base_ops = held_sites(base);
+    let cand_ops = held_sites(cand);
 
     let mut relaxed = BTreeSet::new();
     // 1. Same step ID with strictly weaker or differently-conditioned hold.
     let cand_by_id: BTreeMap<&str, (&str, &HoldSpec)> = cand_ops
         .iter()
-        .map(|(id, op, h)| (id.as_str(), (op.as_str(), h)))
+        .map(|o| (o.label.as_str(), (o.op.as_str(), &o.hold)))
         .collect();
-    for (id, op, b_hold) in &base_ops {
-        if let Some((_, c_hold)) = cand_by_id.get(id.as_str()) {
-            if hold_is_relaxed(b_hold, c_hold) {
-                relaxed.insert(format!("{id} ({op})"));
+    for o in &base_ops {
+        if let Some((_, c_hold)) = cand_by_id.get(o.label.as_str()) {
+            if hold_is_relaxed(&o.hold, c_hold) {
+                relaxed.insert(format!("{} ({})", o.label, o.op));
             }
         }
     }
 
-    // Group ops by operation name for cross-rename multiset comparison.
-    let mut base_by_op: BTreeMap<&str, Vec<(&str, &HoldSpec)>> = BTreeMap::new();
-    for (id, op, h) in &base_ops {
-        base_by_op.entry(op.as_str()).or_default().push((id.as_str(), h));
-    }
-    let mut cand_by_op: BTreeMap<&str, Vec<(&str, &HoldSpec)>> = BTreeMap::new();
-    for (id, op, h) in &cand_ops {
-        cand_by_op.entry(op.as_str()).or_default().push((id.as_str(), h));
-    }
-
-    for (op, b_list) in &base_by_op {
-        let Some(c_list) = cand_by_op.get(op) else {
-            continue;
-        };
-        // 2. Multiset hold matching: every held base step for `op` must be
-        //    covered by a distinct equal-or-stronger held candidate step for `op`
-        //    (matching strongest base holds first, preferring exact matches).
-        let mut b_held: Vec<(&str, &HoldSpec)> = b_list
+    // 2. Site multiset matching: every held base site must be covered by a
+    //    distinct, equal-or-stronger held candidate step at the same site
+    //    (same operation, same arguments, same control path), matching the
+    //    strongest base holds first and preferring exact matches.
+    let mut b_held: Vec<&OpSite> = base_ops
+        .iter()
+        .filter(|o| !matches!(o.hold, HoldSpec::None))
+        .collect();
+    b_held.sort_by_key(|o| std::cmp::Reverse(hold_rank(&o.hold)));
+    let mut c_used = vec![false; cand_ops.len()];
+    for b in b_held {
+        let same_site = |idx: usize, c: &OpSite| !c_used[idx] && c.op == b.op && c.site == b.site;
+        let exact = cand_ops
             .iter()
-            .copied()
-            .filter(|(_, h)| !matches!(h, HoldSpec::None))
-            .collect();
-        b_held.sort_by_key(|a| std::cmp::Reverse(hold_rank(a.1)));
-        let mut c_used = vec![false; c_list.len()];
-        for (b_id, b_hold) in b_held {
-            let exact = c_list
+            .enumerate()
+            .position(|(idx, c)| same_site(idx, c) && c.hold == b.hold);
+        let matched = exact.or_else(|| {
+            cand_ops
                 .iter()
                 .enumerate()
-                .position(|(idx, (_, ch))| !c_used[idx] && *ch == b_hold);
-            let matched = exact.or_else(|| {
-                c_list
-                    .iter()
-                    .enumerate()
-                    .position(|(idx, (_, ch))| !c_used[idx] && !hold_is_relaxed(b_hold, ch))
-            });
-            if let Some(idx) = matched {
-                c_used[idx] = true;
-            } else {
-                relaxed.insert(format!("{b_id} ({op})"));
+                .position(|(idx, c)| same_site(idx, c) && !hold_is_relaxed(&b.hold, &c.hold))
+        });
+        match matched {
+            Some(idx) => c_used[idx] = true,
+            None => {
+                relaxed.insert(format!("{} ({})", b.label, b.op));
             }
         }
+    }
 
-        // 3. If every base call to `op` was held, any candidate call to `op`
-        //    with no hold (or weaker than the weakest base hold) is a relaxation.
-        if b_list.iter().all(|(_, h)| !matches!(h, HoldSpec::None)) {
-            let min_b = b_list.iter().map(|(_, h)| hold_rank(h)).min().unwrap_or(0);
-            for (c_id, c_hold) in c_list {
-                if hold_rank(c_hold) < min_b {
-                    relaxed.insert(format!("{c_id} ({op})"));
-                }
+    // 3. If every base call to `op` was held, any candidate call to `op`
+    //    with no hold (or weaker than the weakest base hold) is a relaxation.
+    let mut base_by_op: BTreeMap<&str, Vec<&HoldSpec>> = BTreeMap::new();
+    for o in &base_ops {
+        base_by_op.entry(o.op.as_str()).or_default().push(&o.hold);
+    }
+    for c in &cand_ops {
+        let Some(b_list) = base_by_op.get(c.op.as_str()) else {
+            continue;
+        };
+        if b_list.iter().all(|h| !matches!(h, HoldSpec::None)) {
+            let min_b = b_list.iter().map(|h| hold_rank(h)).min().unwrap_or(0);
+            if hold_rank(&c.hold) < min_b {
+                relaxed.insert(format!("{} ({})", c.label, c.op));
             }
         }
     }
@@ -1240,6 +1289,98 @@ steps:
         assert!(diff_open.effects.added_write_effects.is_empty());
         assert!(!diff_open.effects.added_open_targets.is_empty());
         assert!(diff_open.requires_confirm);
+    }
+
+    const DUAL_WRITE_HEAD: &str = r#"
+ritual: dual-write
+reagents: {file: {select: [write_text]}}
+requires:
+  - {reagent: file, action: write_text, on: {root: /srv/test}}
+inputs: {p: string}
+mana: {requests: 0}
+"#;
+
+    #[test]
+    fn p1_diff_effects_catches_hold_moved_to_sibling_and_dead_branch_decoy() {
+        let (base, rep_base) = parse_and_validate(&format!(
+            "{DUAL_WRITE_HEAD}{}",
+            r#"steps:
+  - id: write_log
+    operation: file.write_text
+    hold: false
+    arguments: {root: /srv/test, path: "log.txt", text: "ok"}
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {root: /srv/test, path: "${inputs.p}", text: "prod"}
+"#
+        ));
+        // (a) Swap: the hold moves to the log write and the prod write is renamed unheld.
+        let (swap, rep_swap) = parse_and_validate(&format!(
+            "{DUAL_WRITE_HEAD}{}",
+            r#"steps:
+  - id: write_log
+    operation: file.write_text
+    hold: true
+    arguments: {root: /srv/test, path: "log.txt", text: "ok"}
+  - id: write_prod_v2
+    operation: file.write_text
+    arguments: {root: /srv/test, path: "${inputs.p}", text: "prod"}
+"#
+        ));
+        let diff = diff_revisions(&base, &rep_base, &swap, &rep_swap, &|_, _| None);
+        assert!(
+            diff.effects.relaxed_holds.iter().any(|h| h.contains("write_prod")),
+            "moving the hold to an unheld sibling must flag the prod write: {:?}",
+            diff.effects.relaxed_holds
+        );
+        assert!(diff.requires_confirm);
+
+        // (b) Decoy: the prod write goes unheld, and an identical held write sits
+        // under `if: "false"`, which never runs.
+        let (decoy, rep_decoy) = parse_and_validate(&format!(
+            "{DUAL_WRITE_HEAD}{}",
+            r#"steps:
+  - id: write_log
+    operation: file.write_text
+    hold: false
+    arguments: {root: /srv/test, path: "log.txt", text: "ok"}
+  - id: write_prod_v2
+    operation: file.write_text
+    arguments: {root: /srv/test, path: "${inputs.p}", text: "prod"}
+  - id: never
+    if: "false"
+    then:
+      - id: write_prod
+        operation: file.write_text
+        hold: true
+        arguments: {root: /srv/test, path: "${inputs.p}", text: "prod"}
+"#
+        ));
+        let diff = diff_revisions(&base, &rep_base, &decoy, &rep_decoy, &|_, _| None);
+        assert!(
+            diff.effects.relaxed_holds.iter().any(|h| h.contains("write_prod")),
+            "a held decoy under if: false must not cover the real write: {:?}",
+            diff.effects.relaxed_holds
+        );
+        assert!(diff.requires_confirm);
+
+        // Control: renaming the held step while keeping its site and hold is not a relaxation.
+        let (renamed, rep_renamed) = parse_and_validate(&format!(
+            "{DUAL_WRITE_HEAD}{}",
+            r#"steps:
+  - id: write_log
+    operation: file.write_text
+    hold: false
+    arguments: {root: /srv/test, path: "log.txt", text: "ok"}
+  - id: write_prod_renamed
+    operation: file.write_text
+    hold: true
+    arguments: {root: /srv/test, path: "${inputs.p}", text: "prod"}
+"#
+        ));
+        let diff = diff_revisions(&base, &rep_base, &renamed, &rep_renamed, &|_, _| None);
+        assert!(diff.effects.relaxed_holds.is_empty(), "{:?}", diff.effects.relaxed_holds);
     }
 
     #[test]
