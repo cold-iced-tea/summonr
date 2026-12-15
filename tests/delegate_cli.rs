@@ -192,6 +192,9 @@ impl Env {
             "command=worker-check",
             "--json",
         ]);
+        // `colab-worker` is a `cmd.write` with `stdin: brief`, which is
+        // unboundable under RM1 and crosses the built-in inward cloister.
+        self.ok_json(&["apert", "open", "--cloister", "inner-authority", "--json"]);
     }
 
     fn run_delegate(&self, branch: &str, gpu: &str, check_json: &str) -> std::process::Output {

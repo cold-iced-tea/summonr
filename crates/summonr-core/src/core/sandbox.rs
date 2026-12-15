@@ -44,8 +44,9 @@ impl Drop for Sandbox {
     }
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Result<String, RpcErr> {
-    let out = crate::git_reagent::command("git", true, None)
+fn git(cfg: &Config, cwd: &Path, args: &[&str]) -> Result<String, RpcErr> {
+    let bin = cfg.git.as_deref().unwrap_or("git");
+    let out = crate::git_reagent::command(bin, true, None)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("XDG_CONFIG_HOME", "/dev/null")
@@ -54,6 +55,8 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, RpcErr> {
             "core.quotepath=false",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
             "-c",
             "commit.gpgSign=false",
             "-c",
@@ -265,6 +268,7 @@ impl Sandbox {
             let bare_s = path_utf8(&bare)?;
             let real_s = path_utf8(&real)?;
             git(
+                cfg,
                 &dir,
                 &[
                     "clone",
@@ -279,6 +283,7 @@ impl Sandbox {
             let main = temp_parent.join(leaf);
             let main_s = path_utf8(&main)?;
             git(
+                cfg,
                 &dir,
                 &[
                     "clone", "--quiet", "--origin", &r.remote, "--branch", &r.trunk, "--", bare_s,
@@ -287,9 +292,9 @@ impl Sandbox {
             )?;
             check_copied_tree(&main)?;
             for key in ["user.name", "user.email"] {
-                if let Ok(v) = git(&real, &["config", "--get", key]) {
+                if let Ok(v) = git(cfg, &real, &["config", "--get", key]) {
                     if !v.is_empty() {
-                        git(&main, &["config", key, &v])?;
+                        git(cfg, &main, &["config", key, &v])?;
                     }
                 }
             }
@@ -537,8 +542,10 @@ mod tests {
     }
 
     fn commit_fixture(repo: &Path) {
-        git(repo, &["add", "."]).unwrap();
+        let cfg = Config::default();
+        git(&cfg, repo, &["add", "."]).unwrap();
         git(
+            &cfg,
             repo,
             &[
                 "-c",
@@ -561,13 +568,13 @@ mod tests {
         let fixture = test_dir();
         let outer = fixture.dir.join("outer");
         fs::create_dir_all(outer.join("files/child")).unwrap();
-        git(&outer, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &outer, &["init", "--quiet", "--initial-branch=master"]).unwrap();
         fs::write(outer.join("files/child/data"), "outer").unwrap();
         commit_fixture(&outer);
 
         let inner = outer.join("inner");
         fs::create_dir(&inner).unwrap();
-        git(&inner, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &inner, &["init", "--quiet", "--initial-branch=master"]).unwrap();
         fs::write(inner.join("data"), "inner").unwrap();
         commit_fixture(&inner);
 
@@ -614,7 +621,7 @@ mod tests {
         let real_wt = fixture.dir.join("real-worktrees");
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&real_wt).unwrap();
-        git(&repo, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &repo, &["init", "--quiet", "--initial-branch=master"]).unwrap();
         fs::write(repo.join("README.md"), "hello\n").unwrap();
         commit_fixture(&repo);
 
@@ -694,7 +701,7 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&wt_root).unwrap();
         fs::write(wt_root.join("existing.txt"), "kept").unwrap();
-        git(&repo, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        git(&Config::default(), &repo, &["init", "--quiet", "--initial-branch=master"]).unwrap();
         fs::write(repo.join("README.md"), "hello\n").unwrap();
         commit_fixture(&repo);
 

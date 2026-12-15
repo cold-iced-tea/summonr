@@ -74,6 +74,192 @@ pub(crate) fn config<'a>(auth: &'a Authority) -> Result<&'a Config, Fail> {
     auth.config.ok_or_else(|| Fail::Denied("no repositories are configured".into()))
 }
 
+std::thread_local! {
+    /// Per-call neutralisation `-c` overrides computed by `inspect_repo_config`
+    /// and applied automatically to every `run_git_proc` call inside `Git::call`.
+    static EXTRA_GIT_ARGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-call vetted global gitconfig path (0600 temp file with allowlisted
+    /// owner keys from `~/.gitconfig` / `$XDG_CONFIG_HOME/git/config`).
+    static VETTED_GLOBAL_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// RL5: tree id checked by `write_changed_paths` for an upcoming unheld
+    /// `git.commit`, bound to `(repo, branch)` and verified before `commit-tree`.
+    static CHECKED_COMMIT_TREE: std::cell::RefCell<Option<(String, String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn record_checked_commit_tree(repo: &str, branch: &str, tree: String) {
+    CHECKED_COMMIT_TREE.with(|c| *c.borrow_mut() = Some((repo.to_string(), branch.to_string(), tree)));
+}
+
+fn take_checked_commit_tree(repo: &str, branch: &str) -> Option<String> {
+    CHECKED_COMMIT_TREE.with(|c| {
+        let cur = c.borrow_mut().take();
+        match cur {
+            Some((r, b, tree)) if r == repo && b == branch => Some(tree),
+            _ => None,
+        }
+    })
+}
+
+struct ExtraGitArgsGuard {
+    prev_args: Vec<String>,
+    prev_global: Option<PathBuf>,
+    owned_global: Option<PathBuf>,
+}
+
+impl ExtraGitArgsGuard {
+    fn enter(args: Vec<String>, global: Option<PathBuf>) -> Self {
+        let prev_args = EXTRA_GIT_ARGS.with(|c| std::mem::replace(&mut *c.borrow_mut(), args));
+        let prev_global = VETTED_GLOBAL_PATH.with(|c| std::mem::replace(&mut *c.borrow_mut(), global.clone()));
+        Self { prev_args, prev_global, owned_global: global }
+    }
+}
+
+impl Drop for ExtraGitArgsGuard {
+    fn drop(&mut self) {
+        EXTRA_GIT_ARGS.with(|c| *c.borrow_mut() = std::mem::take(&mut self.prev_args));
+        VETTED_GLOBAL_PATH.with(|c| *c.borrow_mut() = self.prev_global.take());
+        if let Some(p) = self.owned_global.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn lexical_abs_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for c in path.components() {
+        match c {
+            std::path::Component::Normal(n) => out.push(n),
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Escape a value for a git config file (`key = "value"`).
+fn git_config_escape(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Build a summonr-owned `0600` global gitconfig file containing ONLY
+/// allowlisted keys copied from the owner's global/XDG git config (excluding
+/// any file inside a configured repo or worktree). Returns `None` when no
+/// allowlisted keys are present (caller falls back to `/dev/null`).
+fn build_vetted_global_config(cfg: &Config, deadline: Option<Instant>) -> Option<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (code, out, _) = git_inspect_hooks(
+        cfg,
+        Path::new("/"),
+        &["config", "--global", "--list", "--show-origin", "--includes", "--null"],
+        deadline,
+    )
+    .ok()?;
+    if code != 0 || out.is_empty() {
+        return None;
+    }
+    let repo_roots: Vec<PathBuf> = cfg
+        .repos
+        .values()
+        .flat_map(|r| {
+            let p = PathBuf::from(&r.path);
+            let mut v = vec![lexical_abs_path(&p)];
+            if let Ok(c) = std::fs::canonicalize(&p) {
+                v.push(c);
+            }
+            if let Some(wt) = r.worktree_root.as_deref() {
+                let wp = PathBuf::from(wt);
+                v.push(lexical_abs_path(&wp));
+                if let Ok(c) = std::fs::canonicalize(&wp) {
+                    v.push(c);
+                }
+            }
+            v
+        })
+        .collect();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut parts = out.split('\0');
+    while let Some(origin) = parts.next() {
+        if origin.is_empty() {
+            break;
+        }
+        let Some(kv) = parts.next() else {
+            break;
+        };
+        let Some(orig_file) = origin.strip_prefix("file:") else {
+            continue;
+        };
+        let orig_p = PathBuf::from(orig_file);
+        let orig_lex = lexical_abs_path(&orig_p);
+        let orig_canon = std::fs::canonicalize(&orig_p).unwrap_or_else(|_| orig_lex.clone());
+        // Never copy keys from a file inside any configured repo or worktree.
+        if repo_roots
+            .iter()
+            .any(|r| orig_lex.starts_with(r) || orig_canon.starts_with(r))
+        {
+            continue;
+        }
+        let (key, val) = match kv.split_once('\n') {
+            Some((k, v)) => (k, v),
+            None => (kv, ""),
+        };
+        let kl = key.to_ascii_lowercase();
+        let allowed = matches!(
+            kl.as_str(),
+            "user.name"
+                | "user.email"
+                | "safe.directory"
+                | "init.defaultbranch"
+                | "credential.helper"
+        ) || (kl.starts_with("url.") && kl.ends_with(".insteadof"));
+        if allowed {
+            entries.push((key.to_string(), val.to_string()));
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    for (key, val) in entries {
+        let Some((sec, rest)) = key.split_once('.') else {
+            continue;
+        };
+        if let Some((sub, name)) = rest.rsplit_once('.') {
+            text.push_str(&format!(
+                "[{sec} {}]\n\t{name} = {}\n",
+                git_config_escape(sub),
+                git_config_escape(&val)
+            ));
+        } else {
+            text.push_str(&format!("[{sec}]\n\t{rest} = {}\n", git_config_escape(&val)));
+        }
+    }
+    let path = std::env::temp_dir().join(crate::util::new_id("summonr-gitconfig"));
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    f.write_all(text.as_bytes()).ok()?;
+    Some(path)
+}
+
 fn run_git_proc(
     cfg: &Config,
     args: &[&str],
@@ -89,25 +275,40 @@ fn run_git_proc(
     } else {
         proc::EnvPolicy::Allowlist(proc::allowlisted_env(&cfg.git_env, cfg)?)
     };
+    let global_cfg: PathBuf = VETTED_GLOBAL_PATH
+        .with(|c| c.borrow().clone())
+        .unwrap_or_else(|| PathBuf::from("/dev/null"));
     let mut extra = vec![
         ("LC_ALL", std::ffi::OsStr::new("C")),
         ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
-        ("GIT_CONFIG_GLOBAL", std::ffi::OsStr::new("/dev/null")),
+        ("GIT_CONFIG_GLOBAL", global_cfg.as_os_str()),
         ("XDG_CONFIG_HOME", std::ffi::OsStr::new("/dev/null")),
     ];
     if let Some(index) = index {
         extra.push(("GIT_INDEX_FILE", index.as_os_str()));
     }
-    let mut full = vec![
+    let extra_c: Vec<String> = EXTRA_GIT_ARGS.with(|c| c.borrow().clone());
+    // RH1 + RM3: EVERY git call suppresses hooks, fsmonitor, gpg signing,
+    // external diff, and alternateRefsCommand, plus any per-repo neutralisations.
+    let mut full: Vec<&str> = vec![
         "-c",
         "core.quotepath=false",
         "-c",
         "core.fsmonitor=false",
         "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
         "commit.gpgSign=false",
         "-c",
         "tag.gpgSign=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.alternateRefsCommand=",
     ];
+    for a in &extra_c {
+        full.push(a.as_str());
+    }
     full.extend_from_slice(args);
     proc::run_process(&proc::ProcSpec {
         prog,
@@ -125,9 +326,10 @@ fn run_git_proc(
     .map(proc::ProcOutput::into_strings)
 }
 
-/// Read-only git invocation that preserves the owner's global git config (still
-/// disabling `core.fsmonitor`) solely for inspecting configured commit hooks
-/// without bypassing them.
+/// Read-only git probe (RL6 exception: intentionally preserves the owner's
+/// global config without `-c core.hooksPath=/dev/null` solely to inspect
+/// configured hooks or read allowlisted global identity keys; never executes
+/// hooks and always disables `core.fsmonitor`).
 fn git_inspect_hooks(
     cfg: &Config,
     cwd: &Path,
@@ -140,7 +342,10 @@ fn git_inspect_hooks(
     } else {
         proc::EnvPolicy::Allowlist(proc::allowlisted_env(&cfg.git_env, cfg)?)
     };
-    let extra = vec![("LC_ALL", std::ffi::OsStr::new("C"))];
+    let extra = vec![
+        ("LC_ALL", std::ffi::OsStr::new("C")),
+        ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
+    ];
     let mut full = vec!["-c", "core.fsmonitor=false"];
     full.extend_from_slice(args);
     proc::run_process(&proc::ProcSpec {
@@ -216,49 +421,212 @@ fn git_test(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<Instant>) 
     }
 }
 
-/// Refuse any repo-level `.git/config` that configures executable helpers
-/// (`hook.*`, `gpg.*`, `filter.*`, `diff.*.command`, or `diff.*.textconv`).
-fn refuse_dangerous_repo_config(
+/// Return every file path git's own config reader resolves for `repo_dir`
+/// (including `[include]`, `[includeIf]`, nested includes, etc.).
+pub fn repo_config_origin_files(
     cfg: &Config,
-    cwd: &Path,
+    repo_dir: &Path,
     deadline: Option<Instant>,
-) -> Result<(), Fail> {
+) -> Vec<PathBuf> {
+    let Ok((0, out, _)) = run_git_proc(
+        cfg,
+        &["config", "--list", "--show-origin", "--show-scope", "--includes", "--null"],
+        repo_dir,
+        deadline,
+        proc::OutputPolicy::Unbounded,
+        None,
+        None,
+    ) else {
+        return Vec::new();
+    };
+    let mut files = std::collections::BTreeSet::new();
+    let mut parts = out.split('\0');
+    while let Some(scope) = parts.next() {
+        if scope.is_empty() {
+            break;
+        }
+        let Some(origin) = parts.next() else { break };
+        let Some(_kv) = parts.next() else { break };
+        if let Some(raw) = origin.strip_prefix("file:") {
+            let p = Path::new(raw);
+            let abs = if p.is_absolute() { p.to_path_buf() } else { repo_dir.join(p) };
+            files.insert(std::fs::canonicalize(&abs).unwrap_or_else(|_| lexical_abs_path(&abs)));
+        }
+    }
+    files.into_iter().collect()
+}
+
+/// RH3 + RM3: Read the effective repo config using git's own reader
+/// (`git config --list --show-origin --show-scope --includes --null`).
+/// - Refuses immediately if ANY key originates from a file inside a worktree
+///   (outside `<git-common-dir>`), regardless of key name or include form.
+/// - For program-valued keys from owner files outside the worktree, returns
+///   `-c` neutralisation overrides so read-only ops (like `git.status` in an
+///   LFS or textconv repo) keep working safely, while refusing ops that cannot
+///   run correctly with that program neutralised.
+fn inspect_repo_config(
+    cfg: &Config,
+    repo_dir: &Path,
+    op: &str,
+    deadline: Option<Instant>,
+) -> Result<Vec<String>, Fail> {
     let (code, out, err) = run_git_proc(
         cfg,
-        &[
-            "config",
-            "--local",
-            "--get-regexp",
-            r"^(hook\.|gpg\.|filter\.|diff\..*\.(command|textconv))",
-        ],
-        cwd,
+        &["config", "--list", "--show-origin", "--show-scope", "--includes", "--null"],
+        repo_dir,
         deadline,
         proc::OutputPolicy::Unbounded,
         None,
         None,
     )?;
-    match code {
-        0 => {
-            let first = out.lines().next().unwrap_or("").trim();
-            Err(Fail::Denied(format!(
-                "refusing git operation: repo config sets disallowed helper `{first}`"
-            )))
-        }
-        1 => Ok(()),
-        _ => Err(Fail::Failed(format!("git config check failed: {}", err.trim()))),
+    if code != 0 {
+        return Err(Fail::Failed(format!("git config check failed: {}", err.trim())));
     }
+    let common_dir = git_common_dir(cfg, repo_dir, deadline);
+    let mut worktree_roots: Vec<PathBuf> = vec![
+        lexical_abs_path(repo_dir),
+        std::fs::canonicalize(repo_dir).unwrap_or_else(|_| lexical_abs_path(repo_dir)),
+    ];
+    if let Ok(wts) = repo_worktree_paths(cfg, repo_dir, deadline) {
+        for wt in wts {
+            worktree_roots.push(lexical_abs_path(&wt));
+            if let Ok(c) = std::fs::canonicalize(&wt) {
+                worktree_roots.push(c);
+            }
+        }
+    }
+    let repo_config_file = common_dir.as_ref().map(|c| c.join("config"));
+    let mut neutralise: Vec<String> = Vec::new();
+    let mut seen_filters: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut required_filters: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_merges: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_diffs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    let mut parts = out.split('\0');
+    while let Some(scope) = parts.next() {
+        if scope.is_empty() {
+            break;
+        }
+        let Some(origin) = parts.next() else { break };
+        let Some(kv) = parts.next() else { break };
+        if !matches!(scope, "local" | "worktree") {
+            continue;
+        }
+        let (key, val) = match kv.split_once('\n') {
+            Some((k, v)) => (k, v),
+            None => (kv, ""),
+        };
+        let kl = key.to_ascii_lowercase();
+        if let Some(raw_file) = origin.strip_prefix("file:") {
+            let p = Path::new(raw_file);
+            let abs = if p.is_absolute() { p.to_path_buf() } else { repo_dir.join(p) };
+            let lex = lexical_abs_path(&abs);
+            let canon = std::fs::canonicalize(&abs).unwrap_or_else(|_| lex.clone());
+            let in_common = common_dir
+                .as_ref()
+                .is_some_and(|c| lex.starts_with(c) || canon.starts_with(c));
+            let in_worktree = worktree_roots
+                .iter()
+                .any(|w| lex.starts_with(w) || canon.starts_with(w));
+            // Any key originating from inside a worktree (outside `.git` admin
+            // dir) is ritual-writable and must refuse immediately.
+            if in_worktree && !in_common {
+                return Err(Fail::Denied(format!(
+                    "refusing git operation: config key `{key}` comes from ritual-writable path `{}`",
+                    canon.display()
+                )));
+            }
+            let is_own_repo_cfg = repo_config_file
+                .as_ref()
+                .is_some_and(|rc| canon == *rc || lex == *rc)
+                || in_common;
+            let is_program_key = kl.starts_with("hook.")
+                || kl.starts_with("gpg.")
+                || kl.starts_with("filter.")
+                || kl.starts_with("credential.")
+                || kl == "diff.external"
+                || (kl.starts_with("diff.") && (kl.ends_with(".command") || kl.ends_with(".textconv")))
+                || (kl.starts_with("merge.") && kl.ends_with(".driver"))
+                || kl == "core.alternaterefscommand"
+                || kl == "core.sshcommand"
+                || (kl.starts_with("remote.") && (kl.ends_with(".receivepack") || kl.ends_with(".uploadpack")));
+            if is_program_key && !is_own_repo_cfg {
+                return Err(Fail::Denied(format!(
+                    "refusing git operation: included config `{}` sets disallowed helper `{key}`",
+                    canon.display()
+                )));
+            }
+        }
+        // Neutralise program-valued keys from owner repo config instead of
+        // blocking read-only ops (RM3).
+        if let Some(rest) = kl.strip_prefix("filter.") {
+            if let Some((fname, attr)) = rest.rsplit_once('.') {
+                if seen_filters.insert(fname.to_string()) {
+                    for suffix in ["clean", "smudge", "process"] {
+                        neutralise.push("-c".into());
+                        neutralise.push(format!("filter.{fname}.{suffix}="));
+                    }
+                    neutralise.push("-c".into());
+                    neutralise.push(format!("filter.{fname}.required=false"));
+                }
+                if attr == "required" && val.eq_ignore_ascii_case("true") {
+                    required_filters.insert(fname.to_string());
+                }
+            }
+        } else if let Some(rest) = kl.strip_prefix("merge.") {
+            if let Some((mname, attr)) = rest.rsplit_once('.') {
+                if attr == "driver" && seen_merges.insert(mname.to_string()) {
+                    neutralise.push("-c".into());
+                    neutralise.push(format!("merge.{mname}.driver="));
+                }
+            }
+        } else if let Some(rest) = kl.strip_prefix("diff.") {
+            if let Some((dname, attr)) = rest.rsplit_once('.') {
+                if matches!(attr, "command" | "textconv") && seen_diffs.insert(dname.to_string()) {
+                    neutralise.push("-c".into());
+                    neutralise.push(format!("diff.{dname}.command="));
+                    neutralise.push("-c".into());
+                    neutralise.push(format!("diff.{dname}.textconv="));
+                }
+            }
+        } else if kl == "gpg.program" {
+            neutralise.push("-c".into());
+            neutralise.push("gpg.program=".into());
+        } else if kl.starts_with("credential.") {
+            neutralise.push("-c".into());
+            neutralise.push("credential.helper=".into());
+        } else if kl.starts_with("remote.")
+            && (kl.ends_with(".receivepack") || kl.ends_with(".uploadpack"))
+            && matches!(op, "push" | "fetch" | "remote_head" | "delete_remote_branch")
+        {
+            return Err(Fail::Denied(format!(
+                "refusing git.{op}: repo config sets `{key}`"
+            )));
+        }
+    }
+    if !required_filters.is_empty() && matches!(op, "commit" | "apply_patch" | "merge_ff") {
+        let names: Vec<String> = required_filters.into_iter().collect();
+        return Err(Fail::Denied(format!(
+            "refusing git.{op}: repo requires disabled filter(s): {}",
+            names.join(", ")
+        )));
+    }
+    Ok(neutralise)
 }
 
-/// Detect owner-configured commit hooks without overriding `core.hooksPath` or
-/// `GIT_CONFIG_GLOBAL`. Refuses the commit on both held and unheld paths rather
-/// than silently skipping hooks.
-fn refuse_configured_commit_hooks(
+/// Detect owner-configured hooks without overriding `core.hooksPath` or
+/// `GIT_CONFIG_GLOBAL`. Refuses the operation rather than silently skipping
+/// owner hooks, while `run_git_proc` keeps `-c core.hooksPath=/dev/null` so
+/// hooks never execute.
+fn refuse_configured_hooks(
     cfg: &Config,
     worktree: &Path,
+    op_label: &str,
+    hooks: &[&str],
     deadline: Option<Instant>,
 ) -> Result<(), Fail> {
     use std::os::unix::fs::PermissionsExt;
-    for hook in ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"] {
+    for hook in hooks {
         let (code, out, err) = git_inspect_hooks(
             cfg,
             worktree,
@@ -275,18 +643,17 @@ fn refuse_configured_commit_hooks(
         match std::fs::metadata(&path) {
             Ok(meta) if meta.permissions().mode() & 0o111 != 0 => {
                 return Err(Fail::Invalid(format!(
-                    "held git.commit cannot run the configured {hook} hook; commit the reviewed changes with Git"
+                    "{op_label} cannot run the configured {hook} hook; run the reviewed operation with Git"
                 )));
             }
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
             Err(e) => return Err(Fail::Failed(format!("cannot check the Git {hook} hook: {e}"))),
         }
-        // Also detect git 2.56+ config-based `hook.*` entries without executing them.
         if let Ok((hcode, hout, _)) = git_inspect_hooks(cfg, worktree, &["hook", "list", hook], deadline) {
             if hcode == 0 && !hout.trim().is_empty() {
                 return Err(Fail::Invalid(format!(
-                    "held git.commit cannot run the configured {hook} hook; commit the reviewed changes with Git"
+                    "{op_label} cannot run the configured {hook} hook; run the reviewed operation with Git"
                 )));
             }
         }
@@ -716,6 +1083,8 @@ pub fn write_changed_paths(
     match tool {
         "commit" => {
             let w = commit_worktree(cfg, r, branch, deadline)?;
+            let neutralise = inspect_repo_config(cfg, &w.path, "commit", deadline)?;
+            let _guard = ExtraGitArgsGuard::enter(neutralise, None);
             let (head, idx_tree) = readonly_index_tree(cfg, &w.path, branch, false, deadline)?;
             let head_tree = git(
                 cfg,
@@ -740,6 +1109,7 @@ pub fn write_changed_paths(
                     "git returned an empty staged change list for a non-empty staged tree".into(),
                 ));
             }
+            record_checked_commit_tree(name, branch, tree);
             Ok(changed.into_iter().map(|p| w.path.join(p)).collect())
         }
         "merge_ff" => {
@@ -764,8 +1134,24 @@ pub(crate) fn commit_digest(
     let name = arg(args, "repo")?;
     let r = cfg.repos.get(name).ok_or_else(|| Fail::Denied(format!("unknown repository {name}")))?;
     let branch = arg(args, "branch")?;
-    let worktree = commit_worktree(cfg, r, branch, deadline)?;
-    Ok(staged_commit(cfg, &worktree.path, branch, deadline)?.digest())
+    let cap = Instant::now() + std::time::Duration::from_secs(15);
+    let bounded = Some(deadline.map_or(cap, |d| d.min(cap)));
+    let worktree = commit_worktree(cfg, r, branch, bounded)?;
+    // RL2: compute the petition digest from a private read-only index copy,
+    // never taking the worktree's real `<gitdir>/index.lock`.
+    let (head, tree) = readonly_index_tree(cfg, &worktree.path, branch, false, bounded)?;
+    let head_tree = git(
+        cfg,
+        &worktree.path,
+        &["--no-replace-objects", "rev-parse", &format!("{head}^{{tree}}")],
+        bounded,
+    )?;
+    if tree == head_tree.trim() {
+        return Err(Fail::Invalid(
+            "no staged changes to review; stage the files before filing the commit".into(),
+        ));
+    }
+    Ok(json!({"head": head, "tree": tree}).to_string())
 }
 
 fn staged_commit_paths(
@@ -842,7 +1228,13 @@ fn apply_staged_commit(
 ) -> Result<Value, Fail> {
     // Detect owner-configured hooks without overriding `core.hooksPath` or
     // `GIT_CONFIG_GLOBAL`; refuse rather than silently skipping them (NM2).
-    refuse_configured_commit_hooks(cfg, worktree, deadline)?;
+    refuse_configured_hooks(
+        cfg,
+        worktree,
+        "held git.commit",
+        &["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"],
+        deadline,
+    )?;
     let changed = staged_commit_paths(cfg, worktree, &staged, deadline)?;
     let args = [
         "--no-replace-objects", "commit-tree", &staged.tree, "-p", &staged.head, "-m", message,
@@ -1198,7 +1590,9 @@ impl Reagent for Git {
         }
         let r = repo(auth, arg(args, "repo")?)?;
         let main = Path::new(&r.path);
-        refuse_dangerous_repo_config(cfg, main, d)?;
+        let neutralise = inspect_repo_config(cfg, main, name, d)?;
+        let vetted_global = build_vetted_global_config(cfg, d);
+        let _git_guard = ExtraGitArgsGuard::enter(neutralise, vetted_global);
         match name {
             "log" => history(cfg, main, args["since"].as_str(), d),
             "status" => {
@@ -1269,6 +1663,7 @@ impl Reagent for Git {
             "merge_ff" => op_merge_ff(cfg, r, main, args, auth, d),
             "push" => {
                 let branch = arg(args, "branch")?;
+                refuse_configured_hooks(cfg, main, "git.push", &["pre-push"], d)?;
                 let tip = write_tip(cfg, main, branch, auth)?;
                 let refspec = format!("{tip}:refs/heads/{branch}");
                 git(cfg, main, &[
@@ -1345,6 +1740,7 @@ fn op_merge_ff(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, auth: &A
                         clobbered.join(", ")
                     )));
                 }
+                refuse_configured_hooks(cfg, main, "git.merge_ff", &["post-merge"], d)?;
                 git(cfg, main, &["merge", "--ff-only", "--quiet", &tip], d)?;
                 let commit = git(cfg, main, &["rev-parse", "HEAD"], d)?;
                 Ok(json!({"trunk": r.trunk, "commit": commit.trim()}))
@@ -1473,6 +1869,7 @@ fn op_remove_worktree(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d
 
 fn op_worktree_add(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: Option<Instant>) -> Result<Value, Fail> {
                 let branch = arg(args, "branch")?;
+                refuse_configured_hooks(cfg, main, "git.worktree_add", &["post-checkout"], d)?;
                 let (on, _) = checkout_state(cfg, main, d)?;
                 if on.as_deref() != Some(r.trunk.as_str()) {
                     return Err(Fail::Invalid(format!("the main checkout is not on {}", r.trunk)));
@@ -1525,7 +1922,9 @@ fn op_worktree_add(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: O
 }
 
 fn op_commit(cfg: &Config, r: &RepoConfig, args: &Value, auth: &Authority, d: Option<Instant>) -> Result<Value, Fail> {
+                let repo_name = arg(args, "repo")?;
                 let branch = arg(args, "branch")?;
+                let checked_tree = take_checked_commit_tree(repo_name, branch);
                 let message = arg(args, "message")?;
                 if message.trim().is_empty() {
                     return Err(Fail::Invalid("a commit needs a message".into()));
@@ -1562,7 +1961,19 @@ fn op_commit(cfg: &Config, r: &RepoConfig, args: &Value, auth: &Authority, d: Op
                 // that staged tree (the exact tree checked by `write_changed_paths`)
                 // with no `git add --all`.
                 match staged_commit(cfg, &w.path, branch, d) {
-                    Ok(staged) => return apply_staged_commit(cfg, &w.path, branch, staged, message, d),
+                    Ok(staged) => {
+                        if let Some(ref want_tree) = checked_tree {
+                            if staged.tree != *want_tree {
+                                return Err(Fail::Stale {
+                                    current: Some(staged.tree),
+                                    message: format!(
+                                        "staged tree for branch {branch} changed between cloister check ({want_tree}) and commit"
+                                    ),
+                                });
+                            }
+                        }
+                        return apply_staged_commit(cfg, &w.path, branch, staged, message, d);
+                    }
                     Err(Fail::Invalid(ref msg)) if msg.starts_with("no staged changes to review") => {}
                     Err(e) => return Err(e),
                 }
@@ -1598,6 +2009,16 @@ fn op_commit(cfg: &Config, r: &RepoConfig, args: &Value, auth: &Authority, d: Op
                 let staged = staged_commit(cfg, &w.path, branch, d).map_err(|e| {
                     Fail::Failed(format!("the changes are staged in {} but nothing was committed: {}", w.path.display(), e.message()))
                 })?;
+                if let Some(ref want_tree) = checked_tree {
+                    if staged.tree != *want_tree {
+                        return Err(Fail::Stale {
+                            current: Some(staged.tree),
+                            message: format!(
+                                "staged tree for branch {branch} changed between cloister check ({want_tree}) and commit"
+                            ),
+                        });
+                    }
+                }
                 apply_staged_commit(cfg, &w.path, branch, staged, message, d).map_err(|e| match e {
                     Fail::Invalid(msg) if msg.contains("cannot run the configured") => Fail::Invalid(msg),
                     other => Fail::Failed(format!("the changes are staged in {} but nothing was committed: {}", w.path.display(), other.message())),
@@ -1631,7 +2052,7 @@ fn op_diff(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: Option<In
                 files.sort();
                 let (code, out, err) = run_git_proc(
                     cfg,
-                    &["diff", "--no-color", "--no-ext-diff", &range],
+                    &["diff", "--no-color", "--no-ext-diff", "--no-textconv", &range],
                     main,
                     d,
                     proc::OutputPolicy::KeepTail(MAX_DIFF_BYTES + 1),

@@ -1084,6 +1084,9 @@ stages:
             core.dispatch("inscribe", json!({"path":example.join("rituals").join(format!("{name}.yaml"))})).unwrap();
             core.dispatch("grant", json!({"ritual":name,"scopes":[{"reagent":"cmd","select":[effect]}],"hold":"never"})).unwrap();
         }
+        // The test-lab rituals invoke `python3` via `cmd.write`, which is
+        // unboundable under RM1 and crosses the built-in inward cloister.
+        core.dispatch("apert_open", json!({"cloister": "inner-authority"})).unwrap();
         for (rite, expected, count) in [
             ("flake-court", "order_sensitivity_on_both_revisions", 8),
             ("report-to-test", "verified_fix", 2),

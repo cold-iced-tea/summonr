@@ -125,40 +125,98 @@ pub(crate) fn open_parent_and_leaf<'a>(root: &str, path: &'a str) -> Result<(Fil
     Ok((fd, leaf))
 }
 
-/// Collect `include.path` / `includeIf.*.path` targets from a git config file.
+fn lexical_abs_file(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for c in path.components() {
+        match c {
+            Component::Normal(n) => out.push(n),
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Strip a trailing `;` or `#` git-config comment outside quotes.
+fn strip_git_comment(val: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in val.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' | '#' if !in_quotes => return val[..idx].trim(),
+            _ => {}
+        }
+    }
+    val.trim()
+}
+
+/// Collect `include.path` / `includeIf.*.path` targets from a git config file,
+/// handling one-line `[include] path = x`, trailing `;`/`#` comments, missing
+/// `..` targets (lexically normalised), and nested includes (cycle-safe).
 fn git_config_include_targets(cfg_file: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(cfg_file) else {
-        return Vec::new();
-    };
-    let base_dir = cfg_file.parent().unwrap_or_else(|| Path::new("/"));
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut in_include = false;
     let mut out = Vec::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack = vec![cfg_file.to_path_buf()];
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    while let Some(cur) = stack.pop() {
+        let cur_key = std::fs::canonicalize(&cur).unwrap_or_else(|_| lexical_abs_file(&cur));
+        if !visited.insert(cur_key) {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let sec = line[1..line.len() - 1].trim().to_ascii_lowercase();
-            in_include = sec == "include" || sec.starts_with("includeif ");
+        let Ok(text) = std::fs::read_to_string(&cur) else {
             continue;
-        }
-        if in_include {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("path") {
-                    let val = v.trim().trim_matches('"').trim_matches('\'');
-                    if val.is_empty() {
+        };
+        let base_dir = cur.parent().unwrap_or_else(|| Path::new("/"));
+        let mut in_include = false;
+        for raw in text.lines() {
+            let mut line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            // Support one-line `[include] path = ...` as well as section-only lines.
+            if line.starts_with('[') {
+                if let Some(close) = line.find(']') {
+                    let sec = line[1..close].trim().to_ascii_lowercase();
+                    in_include = sec == "include"
+                        || sec.starts_with("includeif ")
+                        || sec.starts_with("includeif\t")
+                        || sec.starts_with("includeif\"");
+                    line = line[close + 1..].trim();
+                    if line.is_empty() {
                         continue;
                     }
-                    let p = if let Some(rest) = val.strip_prefix("~/") {
-                        home.as_ref().map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(val))
-                    } else if Path::new(val).is_absolute() {
-                        PathBuf::from(val)
-                    } else {
-                        base_dir.join(val)
-                    };
-                    out.push(std::fs::canonicalize(&p).unwrap_or(p));
+                }
+            }
+            if in_include {
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("path") {
+                        let clean = strip_git_comment(v).trim_matches('"').trim_matches('\'');
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        let p = if let Some(rest) = clean.strip_prefix("~/") {
+                            home.as_ref().map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(clean))
+                        } else if Path::new(clean).is_absolute() {
+                            PathBuf::from(clean)
+                        } else {
+                            base_dir.join(clean)
+                        };
+                        let lex = lexical_abs_file(&p);
+                        let resolved = std::fs::canonicalize(&p).unwrap_or_else(|_| lex.clone());
+                        out.push(lex);
+                        if resolved != *out.last().unwrap() {
+                            out.push(resolved.clone());
+                        }
+                        stack.push(resolved);
+                    }
                 }
             }
         }
@@ -166,9 +224,21 @@ fn git_config_include_targets(cfg_file: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Resolve a `.git` file's `gitdir: <path>` directly without spawning git (RL1).
+fn parse_dot_git_file(repo_path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(repo_path.join(".git")).ok()?;
+    let raw = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = Path::new(raw);
+    let abs = if p.is_absolute() { p.to_path_buf() } else { repo_path.join(p) };
+    Some(std::fs::canonicalize(&abs).unwrap_or_else(|_| lexical_abs_file(&abs)))
+}
+
 /// Refuse any `file.*` write targeting a `.git` file/directory, `$HOME/.gitconfig`,
-/// `$XDG_CONFIG_HOME/git/**`, any `include.path` target, or any configured repo's
-/// git admin directory (bounded by `min(deadline, 15s)` and failing closed on timeout).
+/// `$XDG_CONFIG_HOME/git/**`, any `include.path` target (resolved both lexically
+/// and via git's own reader), or any configured repo's git admin directory.
 fn refuse_git_admin_write(
     root: &str,
     path: &str,
@@ -189,7 +259,13 @@ fn refuse_git_admin_write(
     let target = std::fs::canonicalize(root)
         .map(|r| r.join(path))
         .unwrap_or_else(|_| Path::new(root).join(path));
-    let target_canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    let target_lex = lexical_abs_file(&target);
+    let target_canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target_lex.clone());
+    let matches_file = |bf: &Path| {
+        let bf_l = lexical_abs_file(bf);
+        let bf_c = std::fs::canonicalize(bf).unwrap_or_else(|_| bf_l.clone());
+        target_lex == bf_l || target_canon == bf_c || target_lex == bf_c || target_canon == bf_l
+    };
     let mut blocked_files: Vec<PathBuf> = Vec::new();
     let mut blocked_dirs: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
@@ -210,8 +286,7 @@ fn refuse_git_admin_write(
         }
     }
     for bf in &blocked_files {
-        let bf_c = std::fs::canonicalize(bf).unwrap_or_else(|_| bf.clone());
-        if target == *bf || target == bf_c || target_canon == bf_c {
+        if matches_file(bf) {
             return Err(Fail::Denied(format!(
                 "refusing file write to git config path `{}`",
                 target.display()
@@ -219,8 +294,8 @@ fn refuse_git_admin_write(
         }
     }
     for bd in &blocked_dirs {
-        let bd_c = std::fs::canonicalize(bd).unwrap_or_else(|_| bd.clone());
-        if target == *bd || target.starts_with(bd) || target_canon.starts_with(&bd_c) {
+        let bd_c = std::fs::canonicalize(bd).unwrap_or_else(|_| lexical_abs_file(bd));
+        if target_lex == bd_c || target_lex.starts_with(&bd_c) || target_canon.starts_with(&bd_c) {
             return Err(Fail::Denied(format!(
                 "refusing file write inside git config directory `{}`",
                 bd.display()
@@ -234,35 +309,63 @@ fn refuse_git_admin_write(
             for repo in cfg.repos.values() {
                 let repo_path = Path::new(&repo.path);
                 let dot_git = repo_path.join(".git");
-                // Fast path: when `.git` is a regular directory, `.git` itself
-                // is already blocked above; only inspect its `config` includes.
-                if dot_git.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                    for inc in git_config_include_targets(&dot_git.join("config")) {
-                        if target == inc || target_canon == inc {
+                // Fast path (0 subprocesses): `.git` dir or parseable `.git` file.
+                let admin_dir = if dot_git.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    Some(std::fs::canonicalize(&dot_git).unwrap_or_else(|_| lexical_abs_file(&dot_git)))
+                } else if dot_git.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    parse_dot_git_file(repo_path)
+                } else {
+                    None
+                };
+                if let Some(admin) = admin_dir {
+                    if target_lex == admin || target_lex.starts_with(&admin) || target_canon.starts_with(&admin) {
+                        return Err(Fail::Denied(format!(
+                            "refusing file write inside git admin directory `{}`",
+                            admin.display()
+                        )));
+                    }
+                    for inc in git_config_include_targets(&admin.join("config")) {
+                        if matches_file(&inc) {
                             return Err(Fail::Denied(format!(
                                 "refusing file write to git config include `{}`",
                                 inc.display()
                             )));
                         }
                     }
+                    // Also check git's own resolved origin files when the repo
+                    // config actually uses `includeIf` (handles conditional
+                    // includes without spawning git on every normal file write).
+                    let cfg_text = std::fs::read_to_string(admin.join("config")).unwrap_or_default();
+                    if cfg_text.to_ascii_lowercase().contains("includeif") {
+                        let repo_canon = std::fs::canonicalize(repo_path).unwrap_or_else(|_| lexical_abs_file(repo_path));
+                        if target_canon.starts_with(&repo_canon) || target_lex.starts_with(&repo_canon) {
+                            for orig in crate::reagents::git_reagent::repo_config_origin_files(cfg, repo_path, bounded) {
+                                if matches_file(&orig) {
+                                    return Err(Fail::Denied(format!(
+                                        "refusing file write to git config include `{}`",
+                                        orig.display()
+                                    )));
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                // Separate git-dir or non-standard layout: resolve with bounded
-                // deadline and fail closed if resolution times out or fails.
+                // Non-standard layout: resolve via git with bounded deadline.
                 let Some(common) = crate::reagents::git_reagent::git_common_dir(cfg, repo_path, bounded) else {
                     return Err(Fail::Denied(format!(
                         "refusing file write: could not verify git admin directory for `{}` within deadline",
                         repo_path.display()
                     )));
                 };
-                if target == common || target.starts_with(&common) || target_canon.starts_with(&common) {
+                if target_lex == common || target_lex.starts_with(&common) || target_canon.starts_with(&common) {
                     return Err(Fail::Denied(format!(
                         "refusing file write inside git admin directory `{}`",
                         common.display()
                     )));
                 }
                 for inc in git_config_include_targets(&common.join("config")) {
-                    if target == inc || target_canon == inc {
+                    if matches_file(&inc) {
                         return Err(Fail::Denied(format!(
                             "refusing file write to git config include `{}`",
                             inc.display()

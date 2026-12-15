@@ -474,6 +474,153 @@ fn step_label(step: &Step, idx: usize) -> String {
         .unwrap_or_else(|| format!("step#{idx}"))
 }
 
+/// Normalized write target classification used by Rule 6 (coarser shadow-write
+/// confirm rule) to detect overlapping writes across different spellings,
+/// different file-writing operations, templates, `cmd.write`, and child rituals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WriteTouch {
+    FilePath(String),
+    AnyFile,
+    OpTarget(String, String),
+    AnyReagent(String),
+    AnyWrite,
+}
+
+fn lexical_join_norm(root: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in root.split('/').chain(path.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn classify_write_touch(op: &str, args: &Value, target_json: &str) -> WriteTouch {
+    if op == "cmd.write" {
+        return WriteTouch::AnyFile;
+    }
+    if op.starts_with("file.") {
+        let root = args.get("root").and_then(Value::as_str);
+        let path = args.get("path").and_then(Value::as_str);
+        let is_literal = |s: &str| {
+            !s.contains("${") && !s.contains('*') && !s.contains('?') && !s.contains('[')
+        };
+        if let (Some(r), Some(p)) = (root, path) {
+            if is_literal(r) && is_literal(p) {
+                return WriteTouch::FilePath(lexical_join_norm(r, p));
+            }
+        }
+        return WriteTouch::AnyFile;
+    }
+    let reagent = op.split_once('.').map(|(r, _)| r).unwrap_or(op);
+    if target_json.contains("${") {
+        WriteTouch::AnyReagent(reagent.to_string())
+    } else {
+        WriteTouch::OpTarget(op.to_string(), target_json.to_string())
+    }
+}
+
+fn touches_overlap(a: &WriteTouch, b: &WriteTouch) -> bool {
+    use WriteTouch::*;
+    match (a, b) {
+        (FilePath(p1), FilePath(p2)) => p1 == p2,
+        (AnyWrite, _)
+        | (_, AnyWrite)
+        | (FilePath(_) | AnyFile, AnyFile)
+        | (AnyFile, FilePath(_)) => true,
+        (OpTarget(o1, t1), OpTarget(o2, t2)) => o1 == o2 && t1 == t2,
+        (OpTarget(o, _), AnyReagent(r)) | (AnyReagent(r), OpTarget(o, _)) => {
+            o.split_once('.').map(|(x, _)| x).unwrap_or(o) == r
+        }
+        (AnyReagent(r1), AnyReagent(r2)) => r1 == r2,
+        _ => false,
+    }
+}
+
+/// Collect unheld write touches contributed recursively by child `ritual:` calls.
+fn collect_child_unheld_writes(
+    def: &Ritual,
+    resolver: Resolver<'_>,
+    catalog: &dyn ToolCatalog,
+) -> Vec<(String, WriteTouch)> {
+    fn walk_children(
+        def: &Ritual,
+        resolver: Resolver<'_>,
+        catalog: &dyn ToolCatalog,
+        depth: usize,
+        visited: &mut BTreeSet<String>,
+        out: &mut Vec<(String, WriteTouch)>,
+    ) {
+        if depth >= 8 {
+            return;
+        }
+        for (i, step) in lint::walk(&def.steps).chain(lint::walk(&def.finally)).enumerate() {
+            let Some(child_name) = &step.ritual else {
+                continue;
+            };
+            let call_label = format!("{} (ritual:{child_name})", step_label(step, i));
+            let call_templated = step
+                .arguments
+                .as_ref()
+                .map(|a| summonr_proto::util::canonical_json(&json!(a)).contains("${"))
+                .unwrap_or(false);
+            let Some((_, _, child)) = resolver(child_name, step.version) else {
+                // Fail closed when a child ritual cannot be resolved.
+                out.push((call_label, WriteTouch::AnyWrite));
+                continue;
+            };
+            if !visited.insert(child_name.clone()) {
+                continue;
+            }
+            for cs in lint::walk(&child.steps).chain(lint::walk(&child.finally)) {
+                if let Some(op) = &cs.operation {
+                    let hold = parse_hold_spec(cs.hold.as_ref());
+                    if matches!(hold, HoldSpec::Always) {
+                        continue;
+                    }
+                    let meta = op.split_once('.').and_then(|(r, t)| catalog.tool_meta(r, t));
+                    let is_write = meta
+                        .as_ref()
+                        .map(|m| !matches!(m.effect, "pure" | "read"))
+                        .unwrap_or(true);
+                    if !is_write {
+                        continue;
+                    }
+                    let args = cs
+                        .arguments
+                        .as_ref()
+                        .map(|a| serde_json::to_value(a).unwrap_or(Value::Null))
+                        .unwrap_or(Value::Null);
+                    let target_json = summonr_proto::util::canonical_json(&args);
+                    let touch = if call_templated {
+                        if op.starts_with("file.") || op == "cmd.write" {
+                            WriteTouch::AnyFile
+                        } else {
+                            WriteTouch::AnyReagent(
+                                op.split_once('.').map(|(r, _)| r).unwrap_or(op).to_string(),
+                            )
+                        }
+                    } else {
+                        classify_write_touch(op, &args, &target_json)
+                    };
+                    out.push((call_label.clone(), touch));
+                }
+            }
+            walk_children(&child, resolver, catalog, depth + 1, visited, out);
+            visited.remove(child_name);
+        }
+    }
+    let mut visited = BTreeSet::new();
+    let mut out = Vec::new();
+    walk_children(def, resolver, catalog, 0, &mut visited, &mut out);
+    out
+}
+
 /// One operation step, with where it sits: the chain of control blocks
 /// (`if`/`match`/`each`/`fallback`) that reach it and the values of its write
 /// targets. Content arguments are not part of the site, so editing the text
@@ -490,6 +637,8 @@ struct OpSite {
     target: String,
     /// Control path plus target: where the step acts.
     site: String,
+    /// Normalized write target classification for Rule 6 overlap checks.
+    touch: WriteTouch,
 }
 
 impl OpSite {
@@ -663,6 +812,7 @@ fn held_sites(def: &Ritual, report: &ValidationReport, catalog: &dyn ToolCatalog
                         summonr_proto::util::canonical_json(&args),
                     ),
                 };
+                let touch = classify_write_touch(op, &args, &target);
                 out.push(OpSite {
                     label: step_label(step, i),
                     op: op.clone(),
@@ -671,6 +821,7 @@ fn held_sites(def: &Ritual, report: &ValidationReport, catalog: &dyn ToolCatalog
                     effect,
                     site: format!("{cur_path}\u{0}{target}"),
                     target,
+                    touch,
                 });
             }
             let me = step_label(step, i);
@@ -774,6 +925,7 @@ fn diff_effects(
     base_report: &ValidationReport,
     cand: &Ritual,
     cand_report: &ValidationReport,
+    resolver: Resolver<'_>,
     catalog: &dyn ToolCatalog,
 ) -> EffectDelta {
     let to_set = |effects: &[Effect]| -> BTreeSet<EffectSummary> {
@@ -932,23 +1084,31 @@ fn diff_effects(
         });
     }
 
-    // 6. Coarser shadow-write rule (NH2/NH3): whenever a ritual has an unheld
-    //    (or conditionally held) write whose `(op, target)` matches a write
-    //    held anywhere in the same ritual, ANY change to that ritual is a
-    //    relaxation and needs `--confirm`.
+    // 6. Coarser shadow-write rule (NH2/NH3/RH2): whenever a ritual has an
+    //    unheld (or conditionally held) write — direct, `cmd.write`, or inside
+    //    a child ritual — whose resolved target may overlap a write held
+    //    anywhere in the same ritual, ANY change to that ritual is a relaxation
+    //    and needs `--confirm`.
     if crate::ritual::canonical_json(base) != crate::ritual::canonical_json(cand) {
-        let held_targets: BTreeSet<(&str, &str)> = base_ops
+        let held_touches: Vec<&WriteTouch> = base_ops
             .iter()
             .chain(cand_ops.iter())
             .filter(|o| o.held() && !matches!(o.effect.as_str(), "pure" | "read"))
-            .map(|o| (o.op.as_str(), o.target.as_str()))
+            .map(|o| &o.touch)
             .collect();
-        for c in cand_ops
-            .iter()
-            .filter(|c| !matches!(c.effect.as_str(), "pure" | "read") && !c.always_held())
-        {
-            if held_targets.contains(&(c.op.as_str(), c.target.as_str())) {
-                relaxed.insert(label(c));
+        if !held_touches.is_empty() {
+            for c in cand_ops
+                .iter()
+                .filter(|c| !matches!(c.effect.as_str(), "pure" | "read") && !c.always_held())
+            {
+                if held_touches.iter().any(|h| touches_overlap(h, &c.touch)) {
+                    relaxed.insert(label(c));
+                }
+            }
+            for (child_label, child_touch) in collect_child_unheld_writes(cand, resolver, catalog) {
+                if held_touches.iter().any(|h| touches_overlap(h, &child_touch)) {
+                    relaxed.insert(child_label);
+                }
             }
         }
     }
@@ -1080,7 +1240,7 @@ pub fn diff_revisions_with_catalog(
     let contract = diff_contract(base, base_report, candidate, candidate_report);
     let model = diff_model(base, base_report, candidate, candidate_report, resolver);
     let mana = diff_mana(&base.mana, &candidate.mana);
-    let effects = diff_effects(base, base_report, candidate, candidate_report, catalog);
+    let effects = diff_effects(base, base_report, candidate, candidate_report, resolver, catalog);
 
     let mut risk_flags = Vec::new();
     if !effects.added_write_effects.is_empty() {
@@ -1722,6 +1882,21 @@ mana: {requests: 0}
         assert!(diff.requires_confirm);
 
         // Control: renaming the held step while keeping its site and hold is not a relaxation.
+        // Control: renaming a non-overlapping held step (`prod.txt` vs `log.txt`)
+        // without changing its site or hold is not a relaxation.
+        let (const_base, rep_const_base) = parse_and_validate(&format!(
+            "{DUAL_WRITE_HEAD}{}",
+            r#"steps:
+  - id: write_log
+    operation: file.write_text
+    hold: false
+    arguments: {root: /srv/test, path: "log.txt", text: "ok"}
+  - id: write_prod
+    operation: file.write_text
+    hold: true
+    arguments: {root: /srv/test, path: "prod.txt", text: "prod"}
+"#
+        ));
         let (renamed, rep_renamed) = parse_and_validate(&format!(
             "{DUAL_WRITE_HEAD}{}",
             r#"steps:
@@ -1732,10 +1907,10 @@ mana: {requests: 0}
   - id: write_prod_renamed
     operation: file.write_text
     hold: true
-    arguments: {root: /srv/test, path: "${inputs.p}", text: "prod"}
+    arguments: {root: /srv/test, path: "prod.txt", text: "prod"}
 "#
         ));
-        let diff = diff_revisions(&base, &rep_base, &renamed, &rep_renamed, &|_, _| None);
+        let diff = diff_revisions(&const_base, &rep_const_base, &renamed, &rep_renamed, &|_, _| None);
         assert!(diff.effects.relaxed_holds.is_empty(), "{:?}", diff.effects.relaxed_holds);
     }
 
@@ -1841,23 +2016,27 @@ mana: {requests: 0}
         assert!(diff.risk_flags.contains(&"adds_write_effects".to_string()));
         assert!(diff.requires_confirm);
 
-        // Control: changing only what the unheld log write says is not a new
-        // write target.
+        // Control: changing only what a non-overlapping unheld log write says
+        // is not a new write target (note: when the held step is templated
+        // `${inputs.p}`, RH2 conservatively treats it as overlapping `log.txt`).
+        let disjoint_base = DUAL_WRITE_BASE.replace("path: \"${inputs.p}\"", "path: \"prod.txt\"");
+        let (db, rep_db) = parse_and_validate(&format!("{DUAL_WRITE_HEAD}{disjoint_base}"));
         let (same, rep_same) = parse_and_validate(&format!(
             "{DUAL_WRITE_HEAD}{}",
-            DUAL_WRITE_BASE.replace("text: \"ok\"", "text: \"ok2\"")
+            disjoint_base.replace("text: \"ok\"", "text: \"ok2\"")
         ));
-        let diff = diff_revisions(&base, &rep_base, &same, &rep_same, &|_, _| None);
+        let diff = diff_revisions(&db, &rep_db, &same, &rep_same, &|_, _| None);
         assert!(diff.effects.added_write_effects.is_empty(), "{:?}", diff.effects.added_write_effects);
         assert!(!diff.requires_confirm);
     }
 
     #[test]
     fn p1_diff_effects_reads_a_content_edit_on_a_held_step_as_no_hold_change() {
-        let (base, rep_base) = parse_and_validate(&format!("{DUAL_WRITE_HEAD}{DUAL_WRITE_BASE}"));
+        let disjoint_base = DUAL_WRITE_BASE.replace("path: \"${inputs.p}\"", "path: \"prod.txt\"");
+        let (base, rep_base) = parse_and_validate(&format!("{DUAL_WRITE_HEAD}{disjoint_base}"));
         let (cand, rep_cand) = parse_and_validate(&format!(
             "{DUAL_WRITE_HEAD}{}",
-            DUAL_WRITE_BASE.replace("text: \"prod\"", "text: \"prod2\"")
+            disjoint_base.replace("text: \"prod\"", "text: \"prod2\"")
         ));
         let diff = diff_revisions(&base, &rep_base, &cand, &rep_cand, &|_, _| None);
         assert!(diff.effects.relaxed_holds.is_empty(), "{:?}", diff.effects.relaxed_holds);
@@ -1867,7 +2046,7 @@ mana: {requests: 0}
         // Moving where the held step writes is still a hold change.
         let (moved, rep_moved) = parse_and_validate(&format!(
             "{DUAL_WRITE_HEAD}{}",
-            DUAL_WRITE_BASE.replace("path: \"${inputs.p}\"", "path: \"${inputs.p}.2\"")
+            disjoint_base.replace("path: \"prod.txt\"", "path: \"prod2.txt\"")
         ));
         let diff = diff_revisions(&base, &rep_base, &moved, &rep_moved, &|_, _| None);
         assert!(!diff.effects.relaxed_holds.is_empty());

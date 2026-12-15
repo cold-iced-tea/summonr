@@ -431,7 +431,7 @@ impl Core {
         let mut extra_places: Vec<PathBuf> = Vec::new();
         let mut git_paths_unknown = false;
         if op == "cmd.write" {
-            let mut has_script_token = false;
+            let mut has_unboundable_cmd = false;
             let mut push_tokens = |cwd: &Path, cwd_canon: &Path, tok: &str| {
                 let mut candidates: Vec<&str> = vec![tok];
                 if let Some((_, v)) = tok.split_once('=') {
@@ -462,13 +462,17 @@ impl Core {
                 Ok((cwd, argv, stdin)) => {
                     let cwd = PathBuf::from(cwd);
                     let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or_else(|_| lexical_abs(&cwd));
+                    if argv.first().is_some_and(|prog| is_interpreter_program(prog)) {
+                        has_unboundable_cmd = true;
+                    }
                     for tok in &argv {
                         if tok.chars().any(char::is_whitespace) {
-                            has_script_token = true;
+                            has_unboundable_cmd = true;
                         }
                         push_tokens(&cwd, &cwd_canon, tok);
                     }
                     if let Some(body) = stdin {
+                        has_unboundable_cmd = true;
                         for tok in body.split_whitespace() {
                             push_tokens(&cwd, &cwd_canon, tok);
                         }
@@ -482,6 +486,9 @@ impl Core {
                         .and_then(Value::as_str)
                         .and_then(|c| self.cfg.commands.get(c))
                     {
+                        if is_interpreter_program(&c.program) || c.stdin.is_some() {
+                            has_unboundable_cmd = true;
+                        }
                         let p = PathBuf::from(&c.cwd);
                         let pc = std::fs::canonicalize(&p).unwrap_or_else(|_| lexical_abs(&p));
                         extra_places.push(p);
@@ -547,9 +554,10 @@ impl Core {
                     whole_repo_cloisters.extend(names);
                 }
             }
-            // 3. NM3: a script token (whitespace in argv) outside every repo is
-            //    unboundable and crosses all built-in inward cloisters.
-            if has_script_token {
+            // 3. NM3 + RM1: an interpreter program, any `stdin` parameter, or a
+            //    script token (whitespace in argv) is unboundable and crosses
+            //    all built-in inward cloisters.
+            if has_unboundable_cmd {
                 for c in &policy.cloisters {
                     if c.inward_requires_apert && builtin.contains(&c.name) {
                         whole_repo_cloisters.insert(c.name.clone());
@@ -578,6 +586,19 @@ impl Core {
         };
         let mut whole_repo_cloisters = BTreeSet::new();
         let mut whole_repos = Vec::new();
+        // RH3: hold writes to `.gitattributes` files that declare a filter,
+        // diff, or merge driver.
+        if op.starts_with("file.")
+            && targets
+                .iter()
+                .any(|t| Path::new(t).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".gitattributes")))
+        {
+            let body = args.get("text").and_then(Value::as_str).unwrap_or("");
+            let bl = body.to_ascii_lowercase();
+            if bl.contains("filter=") || bl.contains("diff=") || bl.contains("merge=") {
+                whole_repo_cloisters.insert("gitattributes-driver".to_string());
+            }
+        }
         if git_paths_unknown {
             // Fail closed: when git cannot list changed paths (or times out),
             // cross the union of every configured and built-in inward cloister.
@@ -669,6 +690,14 @@ impl Core {
                 .as_deref()
                 .map(|w| forms(Path::new(w)))
                 .unwrap_or_default();
+            let direct_hit = place_forms.iter().any(|p| {
+                repo_forms.iter().any(|r| p.starts_with(r) || sibling(p, r))
+                    || wt_forms.iter().any(|w| p.starts_with(w))
+            });
+            if direct_hit {
+                touched.insert(repo_path.to_path_buf());
+                continue;
+            }
             let mut porcelain_forms: Vec<PathBuf> = Vec::new();
             let mut porcelain_failed = false;
             match crate::git_reagent::repo_worktree_paths(&self.cfg, repo_path, deadline) {
@@ -683,13 +712,12 @@ impl Core {
                 Err(_) => {}
             }
             let hit = porcelain_failed
-                || place_forms.iter().any(|p| {
-                    repo_forms.iter().any(|r| p.starts_with(r) || sibling(p, r))
-                        || wt_forms.iter().any(|w| p.starts_with(w))
-                        || porcelain_forms.iter().any(|w| p.starts_with(w))
-                });
+                || place_forms
+                    .iter()
+                    .any(|p| porcelain_forms.iter().any(|w| p.starts_with(w)));
             if hit {
                 touched.insert(repo_path.to_path_buf());
+                continue;
             }
             let common = if has_place_git_entry {
                 crate::git_reagent::git_common_dir(&self.cfg, repo_path, deadline)
@@ -700,35 +728,38 @@ impl Core {
         }
 
         // Fail closed on any unresolvable `.git` entry on a target's ancestor
-        // chain, and also match resolved common dirs back to configured repos.
-        let mut checked_git_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut unresolvable_git = false;
-        let mut place_common_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        for p in &place_forms {
-            if let Some(git_root) = nearest_git_entry_dir(p) {
-                if checked_git_dirs.insert(git_root.clone()) {
-                    match crate::git_reagent::git_common_dir(&self.cfg, &git_root, deadline) {
-                        Some(common) => {
-                            place_common_dirs.insert(common);
-                        }
-                        None => {
-                            unresolvable_git = true;
+        // chain, and also match resolved common dirs back to any remaining
+        // untouched configured repos.
+        if !repo_commons.is_empty() && has_place_git_entry {
+            let mut checked_git_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut unresolvable_git = false;
+            let mut place_common_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+            for p in &place_forms {
+                if let Some(git_root) = nearest_git_entry_dir(p) {
+                    if checked_git_dirs.insert(git_root.clone()) {
+                        match crate::git_reagent::git_common_dir(&self.cfg, &git_root, deadline) {
+                            Some(common) => {
+                                place_common_dirs.insert(common);
+                            }
+                            None => {
+                                unresolvable_git = true;
+                            }
                         }
                     }
                 }
             }
-        }
-        if unresolvable_git {
-            for repo in self.cfg.repos.values() {
-                touched.insert(PathBuf::from(&repo.path));
-            }
-        } else {
-            for (repo_path, common) in repo_commons {
-                if common
-                    .as_ref()
-                    .is_some_and(|c| place_common_dirs.contains(c))
-                {
+            if unresolvable_git {
+                for (repo_path, _) in repo_commons {
                     touched.insert(repo_path.to_path_buf());
+                }
+            } else {
+                for (repo_path, common) in repo_commons {
+                    if common
+                        .as_ref()
+                        .is_some_and(|c| place_common_dirs.contains(c))
+                    {
+                        touched.insert(repo_path.to_path_buf());
+                    }
                 }
             }
         }
@@ -858,6 +889,52 @@ fn resolve_through_existing(path: &Path) -> Option<PathBuf> {
         rest.push(base.file_name()?);
         base = base.parent()?;
     }
+}
+
+/// Whether `prog` (matched by basename after canonicalisation when it is a
+/// path) is an interpreter or script runner whose writes cannot be bounded by
+/// lexical argv inspection (RM1).
+fn is_interpreter_program(prog: &str) -> bool {
+    let p = Path::new(prog);
+    let resolved = if prog.contains('/') {
+        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    } else {
+        p.to_path_buf()
+    };
+    let Some(base) = resolved.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let bl = base.to_ascii_lowercase();
+    matches!(
+        bl.as_str(),
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "mksh"
+            | "ash"
+            | "fish"
+            | "csh"
+            | "tcsh"
+            | "busybox"
+            | "env"
+            | "xargs"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "sed"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "lua"
+            | "php"
+            | "make"
+            | "gmake"
+            | "cmake"
+    ) || bl.starts_with("python")
 }
 
 /// Nearest existing directory ancestor of `path` containing a `.git` file or

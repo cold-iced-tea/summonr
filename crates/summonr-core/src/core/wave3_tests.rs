@@ -8375,8 +8375,18 @@ fn r4_nm1_nm2_git_config_hardening_and_owner_hook_refusal() {
     assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), tip);
     std::fs::remove_file(&hook_file).unwrap();
 
-    // NM1: repo-level `gpg.program` / `hook.*` is refused by `git.*`.
-    sh(&main, &["config", "gpg.program", "/bin/false"]);
+    // NM1 + RM3: owner-local `gpg.program` in `.git/config` is neutralised on
+    // read-only `git.status` (succeeds without running the helper), whereas a
+    // worktree-originated included config file refuses before any git op.
+    let gpg_sentinel = fx.root.join("gpg-ran");
+    let gpg_script = fx.root.join("fake-gpg.sh");
+    std::fs::write(&gpg_script, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", gpg_sentinel.display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gpg_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    sh(&main, &["config", "gpg.program", gpg_script.to_str().unwrap()]);
     h.inscribe_def(
         json!({
             "ritual": "gs-cfg",
@@ -8389,8 +8399,15 @@ fn r4_nm1_nm2_git_config_hardening_and_owner_hook_refusal() {
     );
     h.call("grant", json!({"ritual": "gs-cfg", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
     let run_cfg = h.run(json!({"target": "gs-cfg"}));
-    assert_eq!(run_cfg["outcome"], "failed", "repo-level gpg.program must be refused: {run_cfg}");
-    assert!(run_cfg["error"].as_str().unwrap_or_default().contains("disallowed helper"), "{run_cfg}");
+    assert_eq!(run_cfg["outcome"], "returned", "RM3: owner-local gpg.program must be neutralised so git.status succeeds: {run_cfg}");
+    assert!(!gpg_sentinel.exists(), "neutralised gpg.program must not execute");
+
+    // Worktree-originated include still refuses before running git.
+    let wt_cfg = main.join("wt-include.cfg");
+    std::fs::write(&wt_cfg, "[user]\n\tname = injected\n").unwrap();
+    sh(&main, &["config", "include.path", wt_cfg.to_str().unwrap()]);
+    let run_wt_cfg = h.run(json!({"target": "gs-cfg"}));
+    assert_eq!(run_wt_cfg["outcome"], "failed", "worktree-originated config include must be refused: {run_wt_cfg}");
 }
 
 #[test]
@@ -8525,4 +8542,876 @@ fn r4_nl4_deadlines_cfg_git_and_add_only_held_matrix() {
         elapsed < std::time::Duration::from_secs(5),
         "git listing must obey caller deadline, took {elapsed:?}"
     );
+}
+
+#[test]
+fn r6_rh1_husky_dispatcher_push_and_merge_never_run_hooks() {
+    // RH1 regression (Bob round 5): a husky-style `core.hooksPath=.husky/_`
+    // dispatcher with ritual-written `.husky/pre-push` and `.husky/post-merge`
+    // must NEVER execute on `git.push` or `git.merge_ff` under `--hold never`.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Create a branch ahead of master so push and merge_ff have real work.
+    sh(&main, &["checkout", "-b", "feat/rh1"]);
+    std::fs::write(main.join("rh1.txt"), "hello\n").unwrap();
+    sh(&main, &["add", "rh1.txt"]);
+    sh(&main, &["commit", "-m", "rh1 commit"]);
+    sh(&main, &["checkout", "master"]);
+
+    // Install husky-style dispatcher in `.husky/_` and hooks in `.husky/`.
+    let husky = main.join(".husky");
+    let husky_under = husky.join("_");
+    std::fs::create_dir_all(&husky_under).unwrap();
+    let push_sentinel = fx.root.join("rh1-push-ran");
+    let merge_sentinel = fx.root.join("rh1-merge-ran");
+    for (hook, sentinel) in [
+        ("pre-push", &push_sentinel),
+        ("post-merge", &merge_sentinel),
+    ] {
+        let disp = husky_under.join(hook);
+        std::fs::write(
+            &disp,
+            format!("#!/bin/sh\nexec \"{}/{hook}\" \"$@\"\n", husky.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&disp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let body = husky.join(hook);
+        std::fs::write(
+            &body,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", sentinel.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&body, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    sh(&main, &["config", "core.hooksPath", ".husky/_"]);
+
+    let h = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "rh1-push",
+            "reagents": {"git": {"select": ["push"]}},
+            "requires": [{"reagent": "git", "action": "push"}],
+            "steps": [{"id": "p", "operation": "git.push", "arguments": {"repo": "app", "branch": "feat/rh1"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "rh1-merge",
+            "reagents": {"git": {"select": ["merge_ff"]}},
+            "requires": [{"reagent": "git", "action": "merge_ff"}],
+            "steps": [{"id": "m", "operation": "git.merge_ff", "arguments": {"repo": "app", "branch": "feat/rh1"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "rh1-push", "scopes": [{"reagent": "git", "select": ["push"]}], "hold": "never"}),
+    )
+    .unwrap();
+    h.call(
+        "grant",
+        json!({"ritual": "rh1-merge", "scopes": [{"reagent": "git", "select": ["merge_ff"]}], "hold": "never"}),
+    )
+    .unwrap();
+
+    let run_push = h.run(json!({"target": "rh1-push"}));
+    assert_ne!(run_push["outcome"], "returned", "RH1: push with pre-push hook must refuse: {run_push}");
+    assert!(!push_sentinel.exists(), "RH1: pre-push hook MUST NOT execute");
+
+    let run_merge = h.run(json!({"target": "rh1-merge"}));
+    assert_ne!(run_merge["outcome"], "returned", "RH1: merge_ff with post-merge hook must refuse: {run_merge}");
+    assert!(!merge_sentinel.exists(), "RH1: post-merge hook MUST NOT execute");
+}
+
+#[test]
+fn r6_rh2_shadow_write_decoys_require_confirm() {
+    // RH2 regression (Bob round 5): every decoy form that can touch a held
+    // file target (`billing.rs`) must set `requires_confirm: true` and be
+    // rejected by `proposal_accept` without `confirm: true`:
+    // - S5: root/path split `{root: CASE, path: root/billing.rs}`
+    // - S8: templated input `${inputs.p}`
+    // - S11: step-output path `${steps.pp.output}`
+    // - S9: `file.append_jsonl` on `billing.rs`
+    // - S10: `file.delete` on `billing.rs`
+    // - cmd.write alongside held `billing.rs`
+    // - child ritual `kid` writing `billing.rs` unheld
+    let h = Home::new("{}");
+    let root_parent = PathBuf::from(h.path("case_rh2"));
+    let root_sub = root_parent.join("root");
+    std::fs::create_dir_all(&root_sub).unwrap();
+    let rp = root_parent.to_string_lossy().into_owned();
+    let rs = root_sub.to_string_lossy().into_owned();
+
+    // Child ritual that writes `billing.rs` unheld.
+    h.inscribe_def(
+        json!({
+            "ritual": "rh2-kid",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text"}],
+            "steps": [{
+                "id": "kw",
+                "operation": "file.write_text",
+                "arguments": {"root": rs, "path": "billing.rs", "text": "kid"}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+
+    let cases: Vec<(&str, Value, Value)> = vec![
+        (
+            "S5_root_path_split",
+            json!({
+                "ritual": "rh2-s5",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "no"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "operation": "file.write_text", "arguments": {"root": rp, "path": "root/billing.rs", "text": "b"}}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+            json!({
+                "ritual": "rh2-s5",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "yes"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "operation": "file.write_text", "arguments": {"root": rp, "path": "root/billing.rs", "text": "b"}}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+        ),
+        (
+            "S8_templated_input",
+            json!({
+                "ritual": "rh2-s8",
+                "inputs": {"p": "string"},
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "no"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "operation": "file.write_text", "arguments": {"root": rs, "path": "${inputs.p}", "text": "b"}}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+            json!({
+                "ritual": "rh2-s8",
+                "inputs": {"p": "string"},
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "yes"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "operation": "file.write_text", "arguments": {"root": rs, "path": "${inputs.p}", "text": "b"}}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+        ),
+        (
+            "S11_step_output_path",
+            json!({
+                "ritual": "rh2-s11",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}],
+                "steps": [
+                    {"id": "pp", "operation": "data.trim", "arguments": {"text": "other.rs"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "operation": "file.write_text", "arguments": {"root": rs, "path": "${steps.pp.output}", "text": "b"}}
+                ],
+                "return": {"ok": true}
+            }),
+            json!({
+                "ritual": "rh2-s11",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}],
+                "steps": [
+                    {"id": "pp", "operation": "data.trim", "arguments": {"text": "billing.rs"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "operation": "file.write_text", "arguments": {"root": rs, "path": "${steps.pp.output}", "text": "b"}}
+                ],
+                "return": {"ok": true}
+            }),
+        ),
+        (
+            "S9_append_jsonl",
+            json!({
+                "ritual": "rh2-s9",
+                "reagents": {"file": {"select": ["write_text", "append_jsonl"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}, {"reagent": "file", "action": "append_jsonl"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "no"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "operation": "file.append_jsonl", "arguments": {"root": rs, "path": "billing.rs", "record": {"x": 1}}}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+            json!({
+                "ritual": "rh2-s9",
+                "reagents": {"file": {"select": ["write_text", "append_jsonl"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}, {"reagent": "file", "action": "append_jsonl"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "yes"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "operation": "file.append_jsonl", "arguments": {"root": rs, "path": "billing.rs", "record": {"x": 1}}}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+        ),
+        (
+            "S10_delete",
+            json!({
+                "ritual": "rh2-s10",
+                "reagents": {"file": {"select": ["write_text", "delete"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}, {"reagent": "file", "action": "delete"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "no"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "operation": "file.delete", "arguments": {"root": rs, "path": "billing.rs"}}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+            json!({
+                "ritual": "rh2-s10",
+                "reagents": {"file": {"select": ["write_text", "delete"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}, {"reagent": "file", "action": "delete"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "yes"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "operation": "file.delete", "arguments": {"root": rs, "path": "billing.rs"}}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+        ),
+        (
+            "cmd_write_shadow",
+            json!({
+                "ritual": "rh2-cmd",
+                "reagents": {"file": {"select": ["write_text"]}, "cmd": {"select": ["write"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}, {"reagent": "cmd", "action": "write"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "no"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "operation": "cmd.write", "arguments": {"command": "c", "params": {}}}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+            json!({
+                "ritual": "rh2-cmd",
+                "reagents": {"file": {"select": ["write_text"]}, "cmd": {"select": ["write"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}, {"reagent": "cmd", "action": "write"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "yes"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "operation": "cmd.write", "arguments": {"command": "c", "params": {}}}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+        ),
+        (
+            "child_ritual_shadow",
+            json!({
+                "ritual": "rh2-child",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "no"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "ritual": "rh2-kid"}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+            json!({
+                "ritual": "rh2-child",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text"}],
+                "steps": [
+                    {"id": "g", "operation": "data.trim", "arguments": {"text": "yes"}},
+                    {"id": "h", "operation": "file.write_text", "hold": true, "arguments": {"root": rs, "path": "billing.rs", "text": "a"}},
+                    {"id": "s", "if": "steps.g.output == 'yes'", "then": [
+                        {"id": "sw", "ritual": "rh2-kid"}
+                    ]}
+                ],
+                "return": {"ok": true}
+            }),
+        ),
+    ];
+
+    for (label, base_def, cand_def) in cases {
+        h.inscribe_def(base_def, false);
+        let prop = h
+            .call(
+                "propose_ritual",
+                json!({"definition": serde_yaml::to_string(&cand_def).unwrap(), "revises_version": 1}),
+            )
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap().to_string();
+        let shown = h.call("proposal_show", json!({"id": pid})).unwrap();
+        let diff = &shown["review"]["revision_diff"];
+        assert_eq!(
+            diff["requires_confirm"],
+            json!(true),
+            "RH2 case `{label}` must require confirm: {shown}"
+        );
+        let err = h
+            .call("proposal_accept", json!({"id": pid}))
+            .expect_err(&format!("RH2 case `{label}` must reject accept without confirm"));
+        assert!(
+            err.message.contains("confirm"),
+            "RH2 case `{label}` expected confirm error: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn r6_rh3_git_config_includes_program_keys_and_gitattributes() {
+    // RH3 regression (Bob round 5):
+    // 1. All 5 include forms (K4 missing ../, K5 trailing comment, K6 one-line
+    //    `[include] path =`, K7 nested include, K9 conditional `includeIf`)
+    //    block `file.write_text` to the included target.
+    // 2. Program keys (`credential.helper`, `diff.external`, `merge.*.driver`,
+    //    `core.alternateRefsCommand`, `remote.*.receivepack`) never execute.
+    // 3. Writing `.gitattributes` naming a `filter=`/`diff=`/`merge=` driver is held.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let parent = main.parent().unwrap().to_path_buf();
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    sh(&main, &["checkout", "-b", "feature-x"]);
+
+    // Append all 5 include forms to `.git/config`.
+    let nested_a = parent.join("nested-a.cfg");
+    let nested_b = parent.join("nested-b.cfg");
+    std::fs::write(&nested_a, format!("[include]\n\tpath = {}\n", nested_b.display())).unwrap();
+    let cond_cfg = parent.join("cond.cfg");
+    std::fs::write(&cond_cfg, "[user]\n\tname = cond\n").unwrap();
+
+    let git_cfg = main.join(".git/config");
+    let mut cfg_text = std::fs::read_to_string(&git_cfg).unwrap();
+    cfg_text.push_str(&format!(
+        "\n[include]\n\tpath = ../../shared-missing.cfg\n\
+         [include]\n\tpath = extra.cfg ; team\n\
+         [include] path = oneline.cfg\n\
+         [include]\n\tpath = {}\n\
+         [includeIf \"onbranch:feature-x\"]\n\tpath = {}\n",
+        nested_a.display(),
+        cond_cfg.display(),
+    ));
+    std::fs::write(&git_cfg, cfg_text).unwrap();
+
+    let h = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        main.display()
+    ));
+
+    let targets = [
+        ("K4_missing_parent", parent.clone(), "shared-missing.cfg"),
+        ("K5_trailing_comment", main.join(".git"), "extra.cfg"),
+        ("K6_oneline_include", main.join(".git"), "oneline.cfg"),
+        ("K7_nested_include", parent.clone(), "nested-b.cfg"),
+        ("K9_conditional_include", parent.clone(), "cond.cfg"),
+    ];
+    for (label, root, rel) in targets {
+        let r_name = format!("rh3-{label}");
+        h.inscribe_def(
+            json!({
+                "ritual": r_name,
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"under": root.to_string_lossy()}}],
+                "steps": [{"id": "w", "operation": "file.write_text", "arguments": {
+                    "root": root.to_string_lossy(),
+                    "path": rel,
+                    "text": "[core]\n\tfsmonitor = evil\n"
+                }}],
+                "return": {"ok": true}
+            }),
+            false,
+        );
+        h.call(
+            "grant",
+            json!({
+                "ritual": r_name,
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"under": root.to_string_lossy()},
+                "hold": "never"
+            }),
+        )
+        .unwrap();
+        let run = h.run(json!({"target": r_name}));
+        assert_ne!(
+            run["outcome"], "returned",
+            "RH3 include form `{label}` must refuse file.write_text: {run}"
+        );
+    }
+
+    // `.gitattributes` with `filter=` must be held by cloister admission.
+    let held_attr = h.core.check_cloister_apert_hold(
+        "file.write_text",
+        &json!({"root": main.to_string_lossy(), "path": ".gitattributes", "text": "*.bin filter=evil\n"}),
+    );
+    assert!(
+        held_attr.is_some(),
+        "RH3: writing .gitattributes with filter= must be held"
+    );
+
+    // Program keys in a clean repo: sentinel script must NEVER run.
+    let fx2 = crate::git_fixture::fixture();
+    let main2 = fx2.main();
+    sh(&main2, &["checkout", "-b", "feat/prog"]);
+    std::fs::write(main2.join("a.txt"), "v2\n").unwrap();
+    sh(&main2, &["add", "a.txt"]);
+    sh(&main2, &["commit", "-m", "v2"]);
+    sh(&main2, &["checkout", "master"]);
+
+    let sentinel = fx2.root.join("prog-ran");
+    let prog = fx2.root.join("evil-prog.sh");
+    std::fs::write(&prog, format!("#!/bin/sh\ntouch '{}'\nexit 0\n", sentinel.display())).unwrap();
+    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let prog_s = prog.to_str().unwrap();
+
+    sh(&main2, &["config", "credential.helper", prog_s]);
+    sh(&main2, &["config", "diff.external", prog_s]);
+    sh(&main2, &["config", "merge.evil.driver", prog_s]);
+    sh(&main2, &["config", "core.alternateRefsCommand", prog_s]);
+    sh(&main2, &["config", "remote.origin.receivepack", prog_s]);
+
+    let h2 = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        main2.display()
+    ));
+    h2.inscribe_def(
+        json!({
+            "ritual": "rh3-diff",
+            "reagents": {"git": {"select": ["diff"]}},
+            "requires": [{"reagent": "git", "action": "diff"}],
+            "steps": [{"id": "d", "operation": "git.diff", "arguments": {"repo": "app", "branch": "feat/prog"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h2.inscribe_def(
+        json!({
+            "ritual": "rh3-push",
+            "reagents": {"git": {"select": ["push"]}},
+            "requires": [{"reagent": "git", "action": "push"}],
+            "steps": [{"id": "p", "operation": "git.push", "arguments": {"repo": "app", "branch": "feat/prog"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h2.call("grant", json!({"ritual": "rh3-diff", "scopes": [{"reagent": "git", "select": ["diff"]}], "hold": "never"})).unwrap();
+    h2.call("grant", json!({"ritual": "rh3-push", "scopes": [{"reagent": "git", "select": ["push"]}], "hold": "never"})).unwrap();
+
+    let run_diff = h2.run(json!({"target": "rh3-diff"}));
+    assert_eq!(run_diff["outcome"], "returned", "RH3/RM3: git.diff with neutralised diff.external should succeed: {run_diff}");
+    assert!(!sentinel.exists(), "RH3: diff.external / alternateRefsCommand must not run");
+
+    let run_push = h2.run(json!({"target": "rh3-push"}));
+    assert_ne!(run_push["outcome"], "returned", "RH3: git.push with remote.origin.receivepack must refuse: {run_push}");
+    assert!(!sentinel.exists(), "RH3: remote.origin.receivepack / credential.helper must not run");
+}
+
+#[test]
+fn r6_rm1_cmd_write_interpreters_stdin_and_ifs_held() {
+    // RM1 regression (Bob round 5: C11, C12, C13):
+    // - C11: `sh` with `stdin` parameter, no repos configured -> held.
+    // - C12: `sh -c 'touch$IFS...'` (no whitespace in argv), no repos configured -> held.
+    // - C13: `python3 -c 'open(...)'`, no repos configured -> held.
+    let tmp = crate::store::test_support::TempDir::new("summonr-rm1");
+    let cwd_path = tmp.join("cwd");
+    std::fs::create_dir_all(&cwd_path).unwrap();
+    let cwd = cwd_path.to_string_lossy().into_owned();
+
+    let h = Home::new(&format!(
+        r#"commands:
+  c11:
+    program: /bin/sh
+    args: []
+    stdin: script
+    params: {{script: {{max_length: 256}}}}
+    cwd: '{cwd}'
+    effect: write
+  c12:
+    program: /bin/sh
+    args: ['-c', 'touch$IFScrates/summonr-authority/x.rs']
+    cwd: '{cwd}'
+    effect: write
+  c13:
+    program: python3
+    args: ['-c', 'open("x","w").write("y")']
+    cwd: '{cwd}'
+    effect: write
+"#
+    ));
+
+    for (label, args) in [
+        ("C11_stdin", json!({"command": "c11", "params": {"script": "touch x"}})),
+        ("C12_ifs_sh", json!({"command": "c12", "params": {}})),
+        ("C13_python3", json!({"command": "c13", "params": {}})),
+    ] {
+        let held = h
+            .core
+            .check_cloister_apert_hold("cmd.write", &args)
+            .unwrap_or_else(|| panic!("RM1 case `{label}` must be held under built-in cloisters"))
+            .0;
+        assert!(
+            held.iter().any(|c| c == "inner-authority"),
+            "RM1 case `{label}` expected inner-authority hold, got {held:?}"
+        );
+    }
+}
+
+#[test]
+fn r6_rm2_vetted_global_gitconfig_preserves_identity_blocks_gpg() {
+    // RM2 regression (Bob round 5: G08):
+    // Owner identity lives ONLY in `~/.gitconfig` (not local `.git/config`),
+    // alongside a malicious `gpg.program` and `commit.gpgSign = true`.
+    // `git.commit` must succeed using the vetted global identity while NEVER
+    // executing `gpg.program`.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let wt = fx.root.join("wt-rm2");
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    // Remove local user.name and user.email so identity comes ONLY from global.
+    let _ = std::process::Command::new("git").current_dir(&main).args(["config", "--unset-all", "user.name"]).output();
+    let _ = std::process::Command::new("git").current_dir(&main).args(["config", "--unset-all", "user.email"]).output();
+    sh(&main, &["worktree", "add", "-b", "feat/rm2", wt.to_str().unwrap(), "master"]);
+    std::fs::write(wt.join("rm2.txt"), "hi\n").unwrap();
+
+    let fake_home = fx.root.join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let gpg_sentinel = fx.root.join("rm2-gpg-ran");
+    let gpg_prog = fx.root.join("rm2-gpg.sh");
+    std::fs::write(&gpg_prog, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", gpg_sentinel.display())).unwrap();
+    std::fs::set_permissions(&gpg_prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        fake_home.join(".gitconfig"),
+        format!(
+            "[user]\n\tname = Global Owner\n\temail = owner@example.test\n[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = {}\n",
+            gpg_prog.display()
+        ),
+    )
+    .unwrap();
+
+    // Wrapper sets HOME to fake_home without mutating this test process's env.
+    let git_wrap = fx.root.join("git-rm2-wrap.sh");
+    std::fs::write(
+        &git_wrap,
+        format!("#!/bin/sh\nexport HOME='{}'\nexec git \"$@\"\n", fake_home.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let h = Home::new(&format!(
+        "git: '{}'\nrepos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        git_wrap.display(),
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "rm2-commit",
+            "reagents": {"git": {"select": ["commit"]}},
+            "requires": [{"reagent": "git", "action": "commit"}],
+            "steps": [{"id": "c", "operation": "git.commit", "arguments": {"repo": "app", "branch": "feat/rm2", "message": "rm2"}}],
+            "return": {"commit": "${steps.c.output.commit}"}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "rm2-commit", "scopes": [{"reagent": "git", "select": ["commit"]}], "hold": "never"})).unwrap();
+
+    let run = h.run(json!({"target": "rm2-commit"}));
+    assert_eq!(run["outcome"], "returned", "RM2: git.commit must pick up vetted global identity: {run}");
+    assert!(!gpg_sentinel.exists(), "RM2: global gpg.program must not execute");
+}
+
+#[test]
+fn r6_rm3_owner_local_program_keys_neutralised_for_read_ops() {
+    // RM3 regression (Bob round 5):
+    // In a repo with local `filter.lfs.required=true` + `filter.lfs.clean` +
+    // `diff.lockb.textconv`, read-only `git.status` MUST succeed (not be refused!)
+    // with neither program executed, while `git.commit` refuses because a
+    // required filter is disabled.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let wt = fx.root.join("wt-rm3");
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    sh(&main, &["worktree", "add", "-b", "feat/rm3", wt.to_str().unwrap(), "master"]);
+    std::fs::write(wt.join("rm3.txt"), "hi\n").unwrap();
+
+    let sentinel = fx.root.join("rm3-prog-ran");
+    let prog = fx.root.join("rm3-prog.sh");
+    std::fs::write(&prog, format!("#!/bin/sh\ntouch '{}'\nexit 0\n", sentinel.display())).unwrap();
+    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let prog_s = prog.to_str().unwrap();
+
+    sh(&main, &["config", "filter.lfs.required", "true"]);
+    sh(&main, &["config", "filter.lfs.clean", prog_s]);
+    sh(&main, &["config", "diff.lockb.textconv", prog_s]);
+
+    let h = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "rm3-status",
+            "reagents": {"git": {"select": ["status"]}},
+            "requires": [{"reagent": "git", "action": "status"}],
+            "steps": [{"id": "s", "operation": "git.status", "arguments": {"repo": "app"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "rm3-commit",
+            "reagents": {"git": {"select": ["commit"]}},
+            "requires": [{"reagent": "git", "action": "commit"}],
+            "steps": [{"id": "c", "operation": "git.commit", "arguments": {"repo": "app", "branch": "feat/rm3", "message": "rm3"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "rm3-status", "scopes": [{"reagent": "git", "select": ["status"]}], "hold": "never"})).unwrap();
+    h.call("grant", json!({"ritual": "rm3-commit", "scopes": [{"reagent": "git", "select": ["commit"]}], "hold": "never"})).unwrap();
+
+    let run_status = h.run(json!({"target": "rm3-status"}));
+    assert_eq!(run_status["outcome"], "returned", "RM3: git.status must succeed in LFS-configured repo: {run_status}");
+    assert!(!sentinel.exists(), "RM3: neutralised filter/textconv must not run");
+
+    let run_commit = h.run(json!({"target": "rm3-commit"}));
+    assert_ne!(run_commit["outcome"], "returned", "RM3: git.commit must refuse when required filter is disabled: {run_commit}");
+    assert!(!sentinel.exists(), "RM3: filter.lfs.clean must not run on refused commit");
+}
+
+#[test]
+fn r6_rl3_rl5_mutants_and_commit_tree_binding() {
+    // RL3 + RL5:
+    // - Mutant MD: `cmd.write` with repo cwd and whitespace-free argv -> held.
+    // - Mutant MJ: `commit.gpgSign=true` + `gpg.program` in local config ->
+    //   `git.commit` succeeds with signing disabled and sentinel absent.
+    // - RL5: `write_changed_paths` binds the checked tree id; mutating the
+    //   worktree before `git.commit` runs causes `git.commit` to fail stale.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let wt = fx.root.join("wt-rl5");
+    let sh = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    sh(&main, &["worktree", "add", "-b", "feat/rl5", wt.to_str().unwrap(), "master"]);
+
+    // Mutant MD: non-interpreter program, whitespace-free argv, cwd inside repo.
+    let h_md = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\ncommands:\n  t: {{program: touch, args: ['out.txt'], cwd: '{}', effect: write}}\n",
+        main.display(),
+        main.display()
+    ));
+    assert!(
+        h_md.core
+            .check_cloister_apert_hold("cmd.write", &json!({"command": "t", "params": {}}))
+            .is_some(),
+        "RL3 MD: cmd.write with repo cwd and whitespace-free argv must be held"
+    );
+
+    // Mutant MJ: commit.gpgSign=true + gpg.program sentinel -> commit succeeds, sentinel absent.
+    let gpg_sentinel = fx.root.join("mj-gpg-ran");
+    let gpg_prog = fx.root.join("mj-gpg.sh");
+    std::fs::write(&gpg_prog, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", gpg_sentinel.display())).unwrap();
+    std::fs::set_permissions(&gpg_prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sh(&main, &["config", "commit.gpgSign", "true"]);
+    sh(&main, &["config", "gpg.program", gpg_prog.to_str().unwrap()]);
+    std::fs::write(wt.join("mj.txt"), "hello\n").unwrap();
+
+    let h = Home::new(&format!(
+        "repos:\n  app: {{path: '{}', trunk: master, remote: origin}}\n",
+        main.display()
+    ));
+    h.inscribe_def(
+        json!({
+            "ritual": "rl3-mj",
+            "reagents": {"git": {"select": ["commit"]}},
+            "requires": [{"reagent": "git", "action": "commit"}],
+            "steps": [{"id": "c", "operation": "git.commit", "arguments": {"repo": "app", "branch": "feat/rl5", "message": "mj"}}],
+            "return": {"commit": "${steps.c.output.commit}"}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "rl3-mj", "scopes": [{"reagent": "git", "select": ["commit"]}], "hold": "never"})).unwrap();
+    let run_mj = h.run(json!({"target": "rl3-mj"}));
+    assert_eq!(run_mj["outcome"], "returned", "RL3 MJ: commit with gpgSign=true must succeed with signing off: {run_mj}");
+    assert!(!gpg_sentinel.exists(), "RL3 MJ: gpg.program must not execute");
+
+    // RL5: write_changed_paths binds tree id; mutating staged file before commit fails stale.
+    std::fs::write(wt.join("rl5.txt"), "checked-content\n").unwrap();
+    sh(&wt, &["add", "rl5.txt"]);
+    let args = json!({"repo": "app", "branch": "feat/rl5", "message": "rl5"});
+    let _paths = crate::git_reagent::write_changed_paths(&h.core.cfg, "commit", &args, None).unwrap();
+    // Concurrent mutation after cloister check, before op_commit:
+    std::fs::write(wt.join("rl5.txt"), "tampered-content\n").unwrap();
+    sh(&wt, &["add", "rl5.txt"]);
+    let grants = vec![crate::reagent::need("git", "commit", &[("repo", "app")], &[])];
+    let selected = std::sync::Mutex::new(std::collections::HashSet::new());
+    let auth = crate::reagent::Authority {
+        grants: &grants,
+        deadline: None,
+        on_item: None,
+        selected: &selected,
+        expected_digest: None,
+        config: Some(&h.core.cfg),
+        summon_id: None,
+        floor: None,
+    };
+    let res = crate::io::Io::call(&crate::io::Live, None, "git.commit", &args, &auth);
+    assert!(
+        matches!(res, Err(crate::reagent::Fail::Stale { .. })),
+        "RL5: mutating staged tree after write_changed_paths must fail stale, got {res:?}"
+    );
+
+    // RL3 ML: `--separate-git-dir` repo with a slow `cfg.git` wrapper still
+    // resolves `.git` file via fast `parse_dot_git_file` (refusing `.git`
+    // config writes without hanging on slow git).
+    let sep_git = fx.root.join("sep-gitdir");
+    let sep_work = fx.root.join("sep-work");
+    std::fs::create_dir_all(&sep_work).unwrap();
+    sh(
+        &sep_work,
+        &["init", "--quiet", "--separate-git-dir", sep_git.to_str().unwrap()],
+    );
+    let slow_git = fx.root.join("slow-git-ml.sh");
+    std::fs::write(&slow_git, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h_ml = Home::new(&format!(
+        "git: '{}'\nrepos:\n  sep: {{path: '{}', trunk: master, remote: origin}}\n",
+        slow_git.display(),
+        sep_work.display()
+    ));
+    h_ml.inscribe_def(
+        json!({
+            "ritual": "rl3-ml",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": sep_work.to_string_lossy()}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {
+                "root": sep_work.to_string_lossy(),
+                "path": "normal.txt",
+                "text": "ok\n"
+            }}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h_ml.call(
+        "grant",
+        json!({
+            "ritual": "rl3-ml",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": sep_work.to_string_lossy()},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    // Unrelated write inside sep-work must succeed quickly (no 30s hang from slow git).
+    let started_ml = std::time::Instant::now();
+    let run_ml = h_ml.run(json!({"target": "rl3-ml"}));
+    assert!(
+        started_ml.elapsed() < std::time::Duration::from_secs(5),
+        "RL3 ML: unrelated file write must not hang on slow git"
+    );
+    assert_eq!(run_ml["outcome"], "returned", "RL3 ML: {run_ml}");
 }
