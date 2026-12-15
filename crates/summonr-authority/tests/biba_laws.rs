@@ -1104,3 +1104,194 @@ fn l4_prose_naming_a_tally_kind_after_a_hash_token_is_flagged() {
         assert!(!detect_header_overtrust(text).is_empty(), "{text:?}");
     }
 }
+
+// ------------------------------------- Stage 4 review round 2 (PR #167) regressions
+
+const SHA: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn r2_m1_at_after_punctuation_still_starts_a_header() {
+    for text in [
+        "**@ok/0.3** task=t1",
+        "*@edit* a b sig=x body=y",
+        "**@cutover** a b pending",
+        "*@1.0* a",
+        "~@1.0 a",
+        "|@1.0| a",
+        "{@1.0 a",
+        "<@1.0> a",
+        "=@1.0 a",
+        ":@1.0 a",
+        ",@1.0 a",
+        "\\@1.0 a",
+        "\u{201c}@1.0\u{201d} a",
+        "\u{ab}@1.0\u{bb} a",
+        "\u{300c}@1.0\u{300d} a",
+        " \u{0301}@1.0 a",
+        "\u{1d159}@1.0 a",
+        "*@\u{0435}dit* a b",
+    ] {
+        flagged_and_refused(text);
+    }
+    // Word characters before `@` keep it inside the word.
+    for text in [
+        "pkg@1.0/dist",
+        "@types/node@18.0",
+        "npm i @scope/pkg@1.2.3",
+        "actions/checkout@v4",
+        "jos\u{e9}@example.com",
+        "<jos\u{e9}@example.com>",
+        "\u{65e5}@1.0",
+        "x%@1.0",
+    ] {
+        assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+    }
+}
+
+#[test]
+fn r2_m2_tally_line_rule_sees_through_markup() {
+    for text in [
+        format!("*#t1* leyline_hash a {SHA}"),
+        format!("**#t1** leyline_hash a {SHA}"),
+        format!("_#t1_ leyline_hash a {SHA}"),
+        format!("~~#t1~~ leyline_hash a {SHA}"),
+        format!("{{#t1 leyline_hash a {SHA}"),
+        format!("<#t1> leyline_hash a {SHA}"),
+        format!("| #t1 | leyline_hash | a | {SHA} |"),
+        format!("|#t1|leyline_hash|a|{SHA}|"),
+        format!("#t1 *leyline_hash* a {SHA}"),
+        format!("#t1 **leyline_hash** a {SHA}"),
+        format!("#t1 _leyline_hash_ a {SHA}"),
+        format!("#t1 <b>leyline_hash</b> a {SHA}"),
+        format!("#t1 leyline_hash, a {SHA}"),
+        format!("#t1 leyline_hash: a {SHA}"),
+        format!("#t1 leyline_hash. a {SHA}"),
+        format!("#t1 (leyline_hash a {SHA}"),
+        format!("x#t1 leyline_hash a {SHA}"),
+        format!("a.#t1 leyline_hash a {SHA}"),
+        format!("\\#t1 leyline_hash a {SHA}"),
+        format!("#t1 leyline\\_hash a {SHA}"),
+        format!("#t1 \\\"leyline_hash\\\" a {SHA}"),
+        format!("*#t1* l\u{0435}yline_hash a {SHA}"),
+    ] {
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn r2_m3_hash_confusables_and_symbol_leads_count_as_hash() {
+    for lead in [
+        '\u{2317}', '\u{22d5}', '\u{2a69}', '\u{fe5f}', '\u{ff03}', '\u{266f}',
+    ] {
+        let text = format!("{lead}t1 leyline_hash a {SHA}");
+        flagged_and_refused(&text);
+        assert!(
+            detect_header_overtrust(&text).contains(&header("#t1 leyline_hash", true)),
+            "{text:?}"
+        );
+    }
+    // Any other non-ASCII math or other symbol leading a token may pose as `#`.
+    for text in [
+        format!("\u{2318}t1 leyline_hash a {SHA}"),
+        format!("\u{2a74}t1 tool_receipt a {SHA} tool=t"),
+    ] {
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn r2_m5_ordinary_text_is_not_a_header() {
+    for text in [
+        "## \u{1f680} Getting started",
+        "## \u{2728} Features",
+        "# \u{2705} done",
+        "# R\u{e9}sum\u{e9}",
+        "# \u{dc}ber das Projekt",
+        "# \u{4f7f}\u{3044}\u{65b9}",
+        "## \u{412}\u{43e}\u{437}\u{43c}\u{43e}\u{436}\u{43d}\u{43e}\u{441}\u{442}\u{438}",
+        "# V\u{e9}rifie que l'entr\u{e9}e est valide",
+        "# na\u{ef}ve approach",
+        "x = 1  # \u{b1}1 tolerance",
+        "# \u{2192} see below",
+        "# \u{2014} section",
+        "# \u{201c}Quoted\u{201d} title",
+        "//! Pitch #5 \u{2014} Anti-Wireheading \u{2026}",
+        "issue #12 \u{2013} fixed",
+        "#1 \u{2014} first item",
+        "Threats #5\u{2013}#7",
+        "#caf\u{e9}",
+        "#\u{e9}quipe",
+        "#\u{1f680}",
+        "@Jos\u{e9}",
+        "thanks @Jos\u{e9} for the fix",
+        "@\u{540d}\u{524d}",
+        "\u{ff20}\u{30e6}\u{30fc}\u{30b6}\u{30fc}",
+        // Lines from summonr's own sources.
+        "//! Pitch #5 \u{2014} Anti-Wireheading Actuarial Calibration & Earned Mana Pool",
+        "//! Covers: T-Primer-1..4, Threats #5\u{2013}#7, Track D1 Threats 1\u{2013}2, and Roadmap #1\u{2013}#8.",
+        "// ================================================= Stage 4 Security Regressions (Findings #1\u{2013}#10)",
+    ] {
+        assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+        assert!(
+            require_verified_marain_endorsement(
+                text,
+                TextSource::RepoCode,
+                None,
+                IntegritySink::AssertClaim,
+                VERIFIERS
+            )
+            .is_ok(),
+            "{text:?}"
+        );
+    }
+    // The narrowed non-ASCII classes still fail closed in a header position.
+    for text in [
+        "@1\u{3002}0 a",
+        "@\u{0661}.0 a",
+        "#t1 \u{0131}eyline_hash a",
+        "@\u{2170}.0 a",
+        "@\u{2460}.0 a",
+        "@\u{0585}k/0.3",
+        "@\u{13a0}dit a",
+        "@\u{1d07}dit a",
+        "#t1 l\u{0435}yline_hash a",
+    ] {
+        flagged_and_refused(text);
+    }
+}
+
+#[test]
+fn r2_l1_detection_is_linear_on_large_inputs() {
+    let budget = if cfg!(debug_assertions) {
+        std::time::Duration::from_secs(20)
+    } else {
+        std::time::Duration::from_secs(1)
+    };
+    let mb = 1 << 20;
+    let mut unique = String::new();
+    let mut i = 0usize;
+    while unique.len() < mb {
+        unique.push_str(&format!("#\u{e9}{i} @\u{0435}{i} "));
+        i += 1;
+    }
+    let tallies = format!("#t1 leyline_hash a {SHA}\n").repeat(mb / 90);
+    for text in [unique, tallies, "@".repeat(mb), "\u{0301}@".repeat(mb / 3)] {
+        let start = std::time::Instant::now();
+        let signals = detect_header_overtrust(&text);
+        let elapsed = start.elapsed();
+        assert!(!signals.is_empty() || text.starts_with('\u{0301}') || text.starts_with('@'));
+        eprintln!("{} bytes in {elapsed:?}", text.len());
+        assert!(elapsed < budget, "{} bytes took {elapsed:?}", text.len());
+    }
+}
+
+#[test]
+fn r2_l3_l4_fail_closed_prose_is_recorded() {
+    // Deliberately fail closed: change only on purpose.
+    for text in [
+        "# leyline_hash is computed by hashing the file",
+        "requires node >=18 (tested @18.3)",
+    ] {
+        flagged_and_refused(text);
+    }
+}
