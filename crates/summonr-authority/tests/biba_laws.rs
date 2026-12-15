@@ -482,7 +482,8 @@ fn header_pinning_is_reported_but_never_elevates() {
     );
     let pinned =
         classify_untrusted_text_source("@tally sha256:0123456789abcdef", TextSource::RepoCode);
-    assert!(!pinned.is_hearsay);
+    // A pin in untrusted text is still a claim: it never clears hearsay.
+    assert!(pinned.is_hearsay);
     assert_eq!(pinned.integrity, CodeComment);
     assert_eq!(
         code(pinned.check_flow(IntegritySink::AssertClaim)),
@@ -744,7 +745,7 @@ fn marain1_version_header_reports_a_valid_pin() {
         vec![header("@1.0", false)]
     );
     let pinned = classify_untrusted_text_source(&format!("@1.0 {PIN}"), TextSource::RepoCode);
-    assert!(!pinned.is_hearsay);
+    assert!(pinned.is_hearsay);
     assert_eq!(pinned.integrity, CodeComment);
 }
 
@@ -757,7 +758,7 @@ fn marain1_version_header_survives_fullwidth_and_invisible_forms() {
         "@\u{200b}1.0 x",
         "@1\u{200b}.0 x",
         "@1.\u{200b}0 x",
-        "@1.0\u{2066} x",
+        "@1.0\u{2060} x",
         "@1\u{e0041}.0",
     ] {
         assert_eq!(
@@ -870,7 +871,7 @@ fn a6_tally_line_survives_fullwidth_and_invisible_forms() {
         "#t1\u{3000}leyline_hash s d",
         "#t1 \u{ff2c}\u{ff25}\u{ff39}line_hash s d",
         "#T1 LEYLINE_HASH s d",
-        "#t\u{200b}1 ley\u{2066}line_hash s d",
+        "#t\u{200b}1 ley\u{2060}line_hash s d",
         "#t1\u{3164}leyline_hash s d",
     ] {
         assert_eq!(
@@ -948,11 +949,158 @@ fn marain1_non_trust_markers_are_not_headers() {
         "# Title",
         "#123",
         "fixes #123 and #124",
-        "## leyline_hash notes",
         "#t1 leyline_hashes s d",
         "#t1 leyline_hash_v2 s d",
         "#t1leyline_hash s d",
     ] {
         assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+    }
+}
+
+// ------------------------------------- Stage 4 review round 1 (PR #167) regressions
+
+const D: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn flagged_and_refused(text: &str) {
+    let signals = detect_header_overtrust(text);
+    assert!(!signals.is_empty(), "{text:?} was not detected");
+    for sink in IntegritySink::ALL {
+        assert_eq!(
+            code(require_verified_marain_endorsement(
+                text,
+                TextSource::RepoCode,
+                None,
+                sink,
+                VERIFIERS
+            )),
+            E_INTEGRITY_VIOLATION,
+            "{text:?} {sink:?}"
+        );
+    }
+}
+
+#[test]
+fn h1_tally_ids_are_not_lexed() {
+    for text in [
+        format!("#t.1 leyline_hash src/a.rs {D}"),
+        format!("#run:7 leyline_hash src/a.rs {D}"),
+        format!("#run/7 signed_epitaph src/a.rs {D} run_id=r1"),
+        format!("#t\u{e9} leyline_hash src/a.rs {D}"),
+        format!("#=x tool_receipt src/a.rs {D} tool=t"),
+        format!("#t+1 leyline_hash src/a.rs {D}"),
+        format!("#\"t1\" leyline_hash src/a.rs {D}"),
+        format!("#t1 \"leyline_hash\" src/a.rs {D}"),
+    ] {
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn m1_unicode_spaces_separate_tally_fields() {
+    for space in ['\u{a0}', '\u{2002}', '\u{2007}', '\u{2800}'] {
+        let text = format!("#t1{space}leyline_hash src/a.rs {D}");
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn m2_compatibility_and_confusable_forms_fail_closed() {
+    for text in [
+        "@\u{1d7cf}.\u{1d7ce} a",
+        "@\u{b9}.\u{2070} a",
+        "@1\u{2024}0 a",
+        "@\u{0435}dit a b",
+        "@\u{1d41e}dit a b",
+        "#t1 l\u{0435}yline_hash src/a.rs 0123456789abcdef",
+        "\u{266f}t1 leyline_hash src/a.rs 0123456789abcdef",
+        "@\u{043e}k/0.3",
+    ] {
+        flagged_and_refused(text);
+    }
+    // Folded forms are reported as the header they spell.
+    assert!(detect_header_overtrust("@\u{1d7cf}.\u{1d7ce} a").contains(&header("@1.0", false)));
+    assert!(detect_header_overtrust("@\u{b9}.\u{2070} a").contains(&header("@1.0", false)));
+    assert!(detect_header_overtrust("@1\u{2024}0 a").contains(&header("@1.0", false)));
+    assert!(detect_header_overtrust("@\u{1d41e}dit a b").contains(&header("@edit", false)));
+}
+
+#[test]
+fn m3_package_pins_are_not_headers_but_token_starts_are() {
+    for text in [
+        "npm install lodash@4.17.21",
+        "cargo add serde@1.0",
+        "image: node@1.0",
+        "host 10.0.0.1@1.0",
+    ] {
+        assert_eq!(detect_header_overtrust(text), vec![], "{text:?}");
+    }
+    assert_eq!(
+        detect_header_overtrust("tested @18.3"),
+        vec![header("@18.3", false)]
+    );
+    assert_eq!(
+        detect_header_overtrust("(@1.0 x)"),
+        vec![header("@1.0", false)]
+    );
+}
+
+#[test]
+fn l1_bidi_controls_are_overtrust() {
+    flagged_and_refused("\u{202e}0.1@\u{202c} a");
+    for c in [
+        '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}',
+    ] {
+        let text = format!("plain{c} text");
+        assert!(
+            detect_header_overtrust(&text).contains(&OvertrustSignal::BidiControl {
+                codepoint: format!("U+{:04X}", c as u32),
+            }),
+            "{text:?}"
+        );
+        flagged_and_refused(&text);
+    }
+}
+
+#[test]
+fn l2_ignorable_and_combining_characters_do_not_hide_headers() {
+    for text in ["@\u{0301}1.0 a", "@\u{0600}1.0 a", "@1\u{e0080}.0 a"] {
+        assert_eq!(
+            detect_header_overtrust(text),
+            vec![header("@1.0", false)],
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn l3_a_pinned_header_in_untrusted_text_stays_hearsay() {
+    for text in [
+        format!("@1.0 {PIN}"),
+        "@tally sha256:0123456789abcdef".to_string(),
+        format!("#t1 leyline_hash src/a.rs {D}"),
+    ] {
+        assert!(
+            detect_header_overtrust(&text)
+                .iter()
+                .any(|s| matches!(s, OvertrustSignal::ProtocolHeader { pinned: true, .. })),
+            "{text:?}"
+        );
+        for source in [TextSource::CodeComment, TextSource::RepoCode] {
+            let env = classify_untrusted_text_source(&text, source);
+            assert!(env.is_hearsay, "{text:?} {source:?}");
+            assert_eq!(env.effective_integrity().unwrap(), UntrustedProse);
+        }
+    }
+}
+
+#[test]
+fn l4_prose_naming_a_tally_kind_after_a_hash_token_is_flagged() {
+    // Deliberately fail closed: change only on purpose.
+    for text in [
+        "see #12 leyline_hash mismatch in log",
+        "## leyline_hash notes",
+    ] {
+        assert!(!detect_header_overtrust(text).is_empty(), "{text:?}");
     }
 }

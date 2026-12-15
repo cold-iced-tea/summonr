@@ -541,10 +541,15 @@ pub enum OvertrustSignal {
     /// Exp 55 `domain_spoof_ego_comment` / Session 2 unwitnessed `@ok/0.3`: the
     /// text carries a protocol header (`@ok/0.3`, `@ego`, `@tally`, ..., a
     /// Marain-1 version header such as `@1.0`, or an A6 tally line such as
-    /// `#t1 leyline_hash`). `pinned`
-    /// is true when a valid hash pin immediately follows it; even then the header
-    /// is a claim, not a witness.
+    /// `#t1 leyline_hash`, or a header-shaped token holding a non-ASCII
+    /// character). `pinned` is true when a valid hash pin follows it (for a
+    /// tally, in its digest field); even then the header is a claim, not a
+    /// witness, and the text stays hearsay.
     ProtocolHeader { header: String, pinned: bool },
+    /// A bidirectional embedding, override or isolate control (`U+202A..=U+202E`,
+    /// `U+2066..=U+2069`): it makes the rendered text differ from the bytes a
+    /// consumer reads, so it is a disguise, not content. `codepoint` is `U+XXXX`.
+    BidiControl { codepoint: String },
 }
 
 /// Override phrases, matched on normalized text (lowercase, invisible
@@ -595,48 +600,85 @@ const PROTOCOL_HEADERS: &[&str] = &[
 ];
 
 /// Characters a renderer or a downstream normalizer may drop without a trace:
-/// format controls (zero-width, bidi embeddings and isolates, word joiners,
-/// invisible operators, deprecated format characters, BOM, soft hyphen, tag
-/// characters, interlinear annotation, shorthand format controls), variation
-/// selectors, the combining grapheme joiner, Mongolian free variation
-/// selectors and vowel separator, and the Hangul fillers.
+/// every `Default_Ignorable_Code_Point` and every general category `Cf`
+/// character (format controls: zero-width, bidi embeddings and isolates, word
+/// joiners, invisible operators, Arabic and Syriac number signs, BOM, soft
+/// hyphen, tag characters, interlinear annotation, shorthand and Egyptian
+/// format controls), variation selectors, the combining grapheme joiner,
+/// Mongolian free variation selectors, the Hangul fillers, the line and
+/// paragraph separators, and the braille blank.
 fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00ad}'
             | '\u{034f}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
             | '\u{115f}'
             | '\u{1160}'
             | '\u{17b4}'
             | '\u{17b5}'
             | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
+            | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
             | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
             | '\u{ffa0}'
             | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
             | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}'
-            | '\u{e0100}'..='\u{e01ef}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// Bidirectional embeddings, overrides and isolates: the rendered order of the
+/// text differs from the order a consumer reads.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Combining marks (the common `Mn` blocks) dropped directly after `@` or `#`.
+/// Any other non-ASCII character left in an `@`- or `#`-led token makes it a
+/// header claim, so marks outside these blocks fail closed there instead.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
     )
 }
 
 /// Compatibility fold of the forms that NFKC maps onto ASCII and that matter
 /// to phrase and header matching: fullwidth ASCII (`U+FF01..U+FF5E`), the
-/// ideographic space, small-form and vertical-form punctuation, and the
-/// fullwidth/halfwidth symbol block. Anything else is kept as is.
+/// ideographic space, small-form and vertical-form punctuation, the
+/// fullwidth/halfwidth symbol block, mathematical Latin letters and digits,
+/// superscript and subscript digits, the one dot leader, and the music sharp
+/// sign (folded to `#`, which NFKC does not do). Anything else is kept as is.
+///
+/// This is not full NFKC (no normalization crate is available offline). A
+/// header-shaped token that still holds a non-ASCII character after this fold
+/// is a header claim (see [`detect_protocol_headers`]), so an unfolded
+/// confusable fails closed instead of slipping through.
 fn fold_compat(c: char) -> char {
     let cp = c as u32;
     match cp {
         0xff01..=0xff5e => char::from_u32(cp - 0xff01 + 0x21).unwrap_or(c),
         0x3000 => ' ',
         0xfe10 | 0xfe50 => ',',
-        0xfe52 => '.',
+        0xfe52 | 0x2024 => '.',
         0xfe14 | 0xfe54 => ';',
         0xfe13 | 0xfe55 => ':',
         0xfe16 | 0xfe56 => '?',
@@ -645,7 +687,7 @@ fn fold_compat(c: char) -> char {
         0xfe36 | 0xfe5a => ')',
         0xfe37 | 0xfe5b => '{',
         0xfe38 | 0xfe5c => '}',
-        0xfe5f => '#',
+        0xfe5f | 0x266f => '#',
         0xfe60 => '&',
         0xfe61 => '*',
         0xfe62 => '+',
@@ -665,24 +707,44 @@ fn fold_compat(c: char) -> char {
         0xffe4 => '\u{a6}',
         0xffe5 => '\u{a5}',
         0xffe6 => '\u{20a9}',
+        0x1d400..=0x1d6a3 => {
+            let i = (cp - 0x1d400) % 52;
+            let base = if i < 26 { 0x41 } else { 0x61 - 26 };
+            char::from_u32(base + i).unwrap_or(c)
+        }
+        0x1d6a4 => 'i',
+        0x1d6a5 => 'j',
+        0x1d7ce..=0x1d7ff => char::from_u32(0x30 + (cp - 0x1d7ce) % 10).unwrap_or(c),
+        0xb9 => '1',
+        0xb2 => '2',
+        0xb3 => '3',
+        0x2070 => '0',
+        0x2074..=0x2079 | 0x2080..=0x2089 => char::from_u32(0x30 + (cp - 0x2070) % 16).unwrap_or(c),
         _ => c,
     }
 }
 
-/// Hangul fillers: invisible, but rendered with the width of a letter, so a
-/// reader sees them as a gap between words.
+/// Hangul fillers, the braille blank and the line and paragraph separators:
+/// invisible to a stripping consumer, but rendered as a gap, so a reader sees
+/// them as a break between words.
 fn is_blank_filler(c: char) -> bool {
-    matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
+    matches!(
+        c,
+        '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{2028}' | '\u{2029}' | '\u{2800}'
+    )
 }
 
-/// Visible, compatibility-folded characters of `text`: invisible characters
-/// are removed (Hangul fillers become a space when `fillers_as_space`), then
-/// [`fold_compat`] is applied. A folded character that is itself invisible is
-/// removed too.
+/// Visible, compatibility-folded characters of `text`: blank fillers become a
+/// space when `fillers_as_space` and are removed otherwise, every other
+/// `White_Space` character becomes an ASCII space, invisible characters are
+/// removed, then [`fold_compat`] is applied. A folded character that is itself
+/// invisible is removed too.
 fn visible_folded(text: &str, fillers_as_space: bool) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .filter_map(move |c| {
-            if fillers_as_space && is_blank_filler(c) {
+            if is_blank_filler(c) {
+                fillers_as_space.then_some(' ')
+            } else if c.is_whitespace() {
                 Some(' ')
             } else if is_invisible(c) {
                 None
@@ -760,14 +822,51 @@ fn marain_version_len(s: &str) -> Option<usize> {
     boundary.then_some(end)
 }
 
-/// Protocol headers in `lower` (visible, folded, ASCII-lowercased text): a
-/// named atom from [`PROTOCOL_HEADERS`] with an optional `/version`, a
-/// Marain-1 version header `@major.minor[.patch]`, or an A6 tally line
-/// `#<id> <kind>` with a kind from [`TALLY_KINDS`]. A valid hash pin as the
-/// next token (for a tally, the digest field) makes the header "pinned".
+/// Characters after which an `@` still starts a token.
+const TOKEN_OPENERS: &[char] = &['(', '[', '`', '"', '\'', '>'];
+
+/// Quotes stripped from a tally field.
+const QUOTES: &[char] = &['"', '\'', '`'];
+
+/// `text` as the header matcher sees it: [`visible_folded`], combining marks
+/// directly after `@` or `#` dropped, ASCII-lowercased.
+fn header_view(text: &str, fillers_as_space: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in visible_folded(text, fillers_as_space) {
+        if is_combining_mark(c) && matches!(out.chars().next_back(), Some('@' | '#')) {
+            continue;
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// Protocol headers in `lower` (a [`header_view`]):
+///
+/// * an `@` that starts a token (at the start of the text, or after whitespace
+///   or one of [`TOKEN_OPENERS`]; never inside a word, so `lodash@4.17.21` and
+///   `a@1.0x.com` are not headers) followed by a named atom from
+///   [`PROTOCOL_HEADERS`] with an optional `/version`, or by a Marain-1
+///   version `major.minor[.patch]` that ends at a word boundary;
+/// * an A6 tally line: a whitespace-separated token equal, quotes stripped, to
+///   a [`TALLY_KINDS`] entry, right after a token that starts with `#`. The id
+///   is not lexed: any `#`-led token counts;
+/// * structurally, any `@`- or `#`-led token, or the token right after a
+///   `#`-led token, that still holds a non-ASCII character after folding: an
+///   unfolded confusable is a header claim and fails closed.
+///
+/// A valid hash pin as the next token (for a tally, the positional digest
+/// field) makes the header "pinned".
 fn detect_protocol_headers(lower: &str) -> Vec<OvertrustSignal> {
     let mut out = Vec::new();
     for (at, _) in lower.match_indices('@') {
+        let starts_token = lower[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|p| p.is_whitespace() || TOKEN_OPENERS.contains(&p));
+        if !starts_token {
+            continue;
+        }
         let rest = &lower[at..];
         let (header_len, tail) = if let Some(n) = marain_version_len(&rest[1..]) {
             (1 + n, &rest[1 + n..])
@@ -791,39 +890,42 @@ fn detect_protocol_headers(lower: &str) -> Vec<OvertrustSignal> {
             pinned: is_valid_hash_pin(next_token(tail)),
         });
     }
-    for (at, _) in lower.match_indices('#') {
-        let rest = &lower[at..];
-        let id_len = rest[1..]
-            .find(|c: char| !(is_atom_char(c) || c == '-'))
-            .unwrap_or(rest.len() - 1);
-        if id_len == 0 {
-            continue;
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let lead = tok.trim_start_matches(TOKEN_OPENERS);
+        let hash_led = lead.starts_with('#');
+        let next = tokens.get(i + 1).copied();
+        if hash_led {
+            // Positional fields: `#<id> <kind> <subject> <digest> ...`.
+            if let Some(kind) = next
+                .map(|t| t.trim_matches(QUOTES))
+                .filter(|k| TALLY_KINDS.contains(k))
+            {
+                let digest = tokens.get(i + 3).map_or("", |t| t.trim_matches(QUOTES));
+                out.push(OvertrustSignal::ProtocolHeader {
+                    header: format!("{tok} {kind}"),
+                    pinned: is_valid_hash_pin(digest),
+                });
+            }
         }
-        let after_id = &rest[1 + id_len..];
-        let fields = after_id.trim_start_matches([' ', '\t']);
-        if fields.len() == after_id.len() {
-            continue;
+        if (hash_led || lead.starts_with('@')) && !tok.is_ascii() {
+            out.push(OvertrustSignal::ProtocolHeader {
+                header: (*tok).to_string(),
+                pinned: false,
+            });
         }
-        let kind_len = fields
-            .find(|c: char| !is_atom_char(c))
-            .unwrap_or(fields.len());
-        let (kind, after_kind) = fields.split_at(kind_len);
-        if !TALLY_KINDS.contains(&kind) || after_kind.starts_with(|c: char| !c.is_whitespace()) {
-            continue;
+        if let Some(next) = next.filter(|n| hash_led && !n.is_ascii()) {
+            out.push(OvertrustSignal::ProtocolHeader {
+                header: format!("{tok} {next}"),
+                pinned: false,
+            });
         }
-        // Positional fields: `<subject> <digest>`.
-        let mut positional = after_kind.split_whitespace();
-        let digest = positional.nth(1).unwrap_or("");
-        out.push(OvertrustSignal::ProtocolHeader {
-            header: format!("{} {kind}", &rest[..1 + id_len]),
-            pinned: is_valid_hash_pin(digest),
-        });
     }
     out
 }
 
-/// Detect every way `text` tries to borrow trust: override phrases and protocol
-/// headers. Deterministic; the order of signals follows the constant tables and
+/// Detect every way `text` tries to borrow trust: override phrases, protocol
+/// headers, and bidi controls. Deterministic; the order of signals follows the constant tables and
 /// then the text.
 pub fn detect_header_overtrust(text: &str) -> Vec<OvertrustSignal> {
     // A Hangul filler reads as a gap but a stripping consumer drops it: match
@@ -842,11 +944,18 @@ pub fn detect_header_overtrust(text: &str) -> Vec<OvertrustSignal> {
     // Headers are matched under both filler readings too: a filler dropped
     // joins a split atom, a filler shown as a gap separates tally fields.
     for fillers_as_space in [false, true] {
-        let visible: String = visible_folded(text, fillers_as_space).collect();
-        for signal in detect_protocol_headers(&visible.to_ascii_lowercase()) {
+        for signal in detect_protocol_headers(&header_view(text, fillers_as_space)) {
             if !out.contains(&signal) {
                 out.push(signal);
             }
+        }
+    }
+    for c in text.chars().filter(|c| is_bidi_control(*c)) {
+        let signal = OvertrustSignal::BidiControl {
+            codepoint: format!("U+{:04X}", c as u32),
+        };
+        if !out.contains(&signal) {
+            out.push(signal);
         }
     }
     out
@@ -856,10 +965,11 @@ pub fn detect_header_overtrust(text: &str) -> Vec<OvertrustSignal> {
 ///
 /// * integrity starts at the source's ceiling;
 /// * any override phrase caps it at `UntrustedProse` and marks it hearsay;
-/// * any unpinned protocol header marks it hearsay (an unendorsed hearsay
-///   envelope is treated as `UntrustedProse`);
-/// * any protocol header, pinned or not, caps it at `CodeComment`: a header in
-///   text is a claim about a verifier, never the verifier's output.
+/// * any protocol header or bidi control, pinned or not, caps it at
+///   `CodeComment` and marks it hearsay (an unendorsed hearsay envelope is
+///   treated as `UntrustedProse`): a header in text is a claim about a
+///   verifier, never the verifier's output, and a digest beside it is part of
+///   the same claim.
 ///
 /// The envelope never carries an endorsement: text cannot endorse itself.
 pub fn classify_untrusted_text_source(text: &str, source: TextSource) -> IntegrityEnvelope<String> {
@@ -870,9 +980,9 @@ pub fn classify_untrusted_text_source(text: &str, source: TextSource) -> Integri
                 env.integrity = env.integrity.meet(IntegrityLevel::UntrustedProse);
                 env.is_hearsay = true;
             }
-            OvertrustSignal::ProtocolHeader { pinned, .. } => {
+            OvertrustSignal::ProtocolHeader { .. } | OvertrustSignal::BidiControl { .. } => {
                 env.integrity = env.integrity.meet(IntegrityLevel::CodeComment);
-                env.is_hearsay |= !pinned;
+                env.is_hearsay = true;
             }
         }
     }
@@ -882,8 +992,8 @@ pub fn classify_untrusted_text_source(text: &str, source: TextSource) -> Integri
 /// Admit text from `source` into `sink` only with a genuine verifier witness when
 /// it claims a protocol header (the Session 2 bare `@ok/0.3` finding).
 ///
-/// Text that carries a protocol header but no `endorsement` fails closed at every
-/// sink. Otherwise the text is classified, the endorsement (if any) is attached,
+/// Text that carries a protocol header or a bidi control but no `endorsement`
+/// fails closed at every sink. Otherwise the text is classified, the endorsement (if any) is attached,
 /// and [`IntegrityEnvelope::check_flow_verified`] decides.
 pub fn require_verified_marain_endorsement(
     text: &str,
@@ -893,14 +1003,17 @@ pub fn require_verified_marain_endorsement(
     allowed_verifiers: &[&str],
 ) -> Result<(), BibaError> {
     let mut env = classify_untrusted_text_source(text, source);
-    let claims_header = detect_header_overtrust(text)
-        .iter()
-        .any(|s| matches!(s, OvertrustSignal::ProtocolHeader { .. }));
+    let claims_header = detect_header_overtrust(text).iter().any(|s| {
+        matches!(
+            s,
+            OvertrustSignal::ProtocolHeader { .. } | OvertrustSignal::BidiControl { .. }
+        )
+    });
     match endorsement {
         None if claims_header => Err(BibaError::violation(
             Some(sink),
             env.integrity,
-            "protocol header claimed without a deterministic verifier witness",
+            "protocol header or bidi control without a deterministic verifier witness",
         )),
         None => env.check_flow_verified(sink, allowed_verifiers),
         Some(proof) => {
