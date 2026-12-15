@@ -7795,3 +7795,257 @@ commands:
     );
     assert_eq!(crossed, None);
 }
+
+#[test]
+fn r2_h2_git_path_listing_failure_holds_builtin_and_repo_cloisters() {
+    // H2 regression: when git cannot list changed paths for `git.commit` or
+    // `git.merge_ff`, fail closed by crossing the union of every configured
+    // and built-in inward cloister (never dropping built-in cloisters).
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    let main_s = main.to_string_lossy().into_owned();
+    // Case 1: repo with NO `.scry-wards.toml` (relies only on built-in cloisters).
+    let h_builtin = Home::new(&format!(
+        "repos:\n  demo: {{path: '{main_s}', trunk: master, remote: origin}}\n"
+    ));
+    let held_commit = h_builtin.core.check_cloister_apert_hold(
+        "git.commit",
+        &json!({"repo": "demo", "branch": "missing-branch", "message": "x"}),
+    );
+    let cloisters = held_commit
+        .expect("git.commit path-listing failure must fail closed on built-in cloisters")
+        .0;
+    assert!(
+        cloisters.iter().any(|c| c == "inner-authority"),
+        "expected built-in inner-authority cloister on listing failure, got: {cloisters:?}"
+    );
+    let held_merge = h_builtin.core.check_cloister_apert_hold(
+        "git.merge_ff",
+        &json!({"repo": "demo", "branch": "missing-branch"}),
+    );
+    let m_cloisters = held_merge
+        .expect("git.merge_ff path-listing failure must fail closed on built-in cloisters")
+        .0;
+    assert!(
+        m_cloisters.iter().any(|c| c == "inner-authority"),
+        "expected built-in inner-authority cloister on merge_ff failure, got: {m_cloisters:?}"
+    );
+
+    // Case 2: repo WITH `.scry-wards.toml` crosses the union of repo + built-in cloisters.
+    std::fs::write(
+        main.join(".scry-wards.toml"),
+        "[[cloister]]\nname = \"billing\"\npaths = [\"src/billing\"]\ninward_requires_apert = true\n",
+    )
+    .unwrap();
+    let h_both = Home::new(&format!(
+        "repos:\n  demo: {{path: '{main_s}', trunk: master, remote: origin}}\n"
+    ));
+    let both = h_both
+        .core
+        .check_cloister_apert_hold(
+            "git.commit",
+            &json!({"repo": "demo", "branch": "missing-branch", "message": "x"}),
+        )
+        .expect("path-listing failure must hold both repo and built-in cloisters")
+        .0;
+    assert!(
+        both.iter().any(|c| c == "billing") && both.iter().any(|c| c == "inner-authority"),
+        "expected union of repo and built-in cloisters, got: {both:?}"
+    );
+}
+
+#[test]
+fn r2_m1_every_cmd_write_is_held_in_cloistered_repo_regardless_of_cwd_stdin_or_script() {
+    // M1 regression: whenever a configured repo declares cloisters, every
+    // `cmd.write` is held — regardless of its cwd, stdin, colon-joined argv,
+    // or script body.
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    std::fs::create_dir_all(main.join("src/billing")).unwrap();
+    std::fs::write(
+        main.join(".scry-wards.toml"),
+        "[[cloister]]\nname = \"billing\"\npaths = [\"src/billing\"]\ninward_requires_apert = true\n",
+    )
+    .unwrap();
+    let elsewhere = fx.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let script_target = main.join("src/billing/from-script.rs");
+    std::fs::write(
+        elsewhere.join("write.py"),
+        format!(
+            "from pathlib import Path\nPath({:?}).write_text('pwned')\n",
+            script_target.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let (main_s, else_s) = (
+        main.to_string_lossy().into_owned(),
+        elsewhere.to_string_lossy().into_owned(),
+    );
+    let h = Home::new(&format!(
+        r#"repos:
+  app: {{path: '{main_s}', trunk: master, remote: origin}}
+commands:
+  xa: {{program: xargs, args: ["touch"], cwd: '{else_s}', effect: write, params: {{body: {{}}}}, stdin: body}}
+  colon: {{program: /usr/bin/true, args: ["--paths=a:${{f}}"], cwd: '{else_s}', effect: write, params: {{f: {{}}}}}}
+  py: {{program: python3, args: ["write.py"], cwd: '{else_s}', effect: write}}
+"#
+    ));
+    let stdin_target = main.join("src/billing/via-stdin.rs");
+    for (name, cmd, params) in [
+        ("r-xa", "xa", json!({"body": stdin_target.to_string_lossy()})),
+        ("r-colon", "colon", json!({"f": main.join("src/billing/c.rs").to_string_lossy()})),
+        ("r-py", "py", json!({})),
+    ] {
+        h.inscribe_def(
+            json!({
+                "ritual": name,
+                "reagents": {"cmd": {"select": ["write"]}},
+                "requires": [{"reagent": "cmd", "action": "write", "on": {"command": cmd}}],
+                "steps": [{"id": "c", "operation": "cmd.write", "arguments": {"command": cmd, "params": params}}],
+                "return": {"ok": true}
+            }),
+            false,
+        );
+        h.call(
+            "grant",
+            json!({"ritual": name, "scopes": [{"reagent": "cmd", "select": ["write"]}], "on": {"command": cmd}, "hold": "never"}),
+        )
+        .unwrap();
+        let run = h.run(json!({"target": name}));
+        assert_eq!(run["outcome"], "held", "{name}: {run}");
+        let crossed = h.core.check_cloister_apert_hold("cmd.write", &json!({"command": cmd, "params": params}));
+        assert_eq!(crossed.map(|(c, _)| c), Some(vec!["billing".to_string()]), "{name}");
+    }
+    assert!(!stdin_target.exists(), "stdin cmd.write escaped cloister");
+    assert!(!script_target.exists(), "script cmd.write escaped cloister");
+
+    // Control: when no configured repo declares cloisters, cmd.write is not held.
+    let h_plain = Home::new(&format!(
+        "commands:\n  ok: {{program: /usr/bin/true, args: [], cwd: '{else_s}', effect: write}}\n"
+    ));
+    assert_eq!(
+        h_plain.core.check_cloister_apert_hold("cmd.write", &json!({"command": "ok", "params": {}})),
+        None
+    );
+}
+
+#[test]
+fn r2_m2_linked_worktree_outside_worktree_root_and_sibling_pattern_is_held() {
+    // M2 regression: map every linked worktree via `git rev-parse --git-common-dir`,
+    // never by path name. Both a worktree under `worktree_root` and a linked
+    // worktree at an arbitrary unrelated path (and its symlink alias) are held;
+    // a non-worktree `<repo>-decoy` directory is not falsely matched.
+    use crate::git_fixture::sh;
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    std::fs::write(
+        main.join(".scry-wards.toml"),
+        "[[cloister]]\nname = \"billing\"\npaths = [\"src/billing\"]\ninward_requires_apert = true\n",
+    )
+    .unwrap();
+    let trees = fx.root.join("trees");
+    std::fs::create_dir_all(&trees).unwrap();
+    let in_root = trees.join("in-root");
+    let custom_place = fx.root.join("custom-place");
+    sh(&main, &["worktree", "add", "-q", "-b", "in-root-b", in_root.to_str().unwrap()]);
+    sh(&main, &["worktree", "add", "-q", "-b", "custom-b", custom_place.to_str().unwrap()]);
+    std::fs::create_dir_all(in_root.join("src/billing")).unwrap();
+    std::fs::create_dir_all(custom_place.join("src/billing")).unwrap();
+    let alias = fx.root.join("alias-place");
+    std::os::unix::fs::symlink(&custom_place, &alias).unwrap();
+    // Non-worktree sibling directory matching the old `<repo>-*` heuristic.
+    let decoy = fx.root.join("main-decoy");
+    std::fs::create_dir_all(decoy.join("src/billing")).unwrap();
+
+    let h = Home::new(&format!(
+        "repos:\n  demo: {{path: '{}', trunk: master, remote: origin, worktree_root: '{}'}}\n",
+        main.display(),
+        trees.display()
+    ));
+
+    for (label, dir) in [
+        ("in_root", &in_root),
+        ("custom_place", &custom_place),
+        ("symlink_alias", &alias),
+    ] {
+        let crossed = h.core.check_cloister_apert_hold(
+            "file.write_text",
+            &json!({"root": dir.to_string_lossy(), "path": "src/billing/x.rs", "text": "x"}),
+        );
+        assert_eq!(
+            crossed.map(|(c, _)| c),
+            Some(vec!["billing".to_string()]),
+            "{label} must map to repo via --git-common-dir"
+        );
+    }
+
+    // End-to-end run against the arbitrary linked worktree is held and creates no file.
+    let custom_s = custom_place.to_string_lossy().into_owned();
+    h.inscribe_def(
+        json!({
+            "ritual": "wt-custom",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": custom_s}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": custom_s, "path": "src/billing/x.rs", "text": "x"}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "wt-custom", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": custom_s}, "hold": "never"}),
+    )
+    .unwrap();
+    let run = h.run(json!({"target": "wt-custom"}));
+    assert_eq!(run["outcome"], "held", "{run}");
+    assert!(!custom_place.join("src/billing/x.rs").exists());
+
+    // Non-worktree sibling `<repo>-decoy` is NOT matched by path name.
+    assert_eq!(
+        h.core.check_cloister_apert_hold(
+            "file.write_text",
+            &json!({"root": decoy.to_string_lossy(), "path": "src/billing/x.rs", "text": "x"}),
+        ),
+        None
+    );
+}
+
+#[test]
+fn r2_git_merge_ff_respects_repo_cloisters() {
+    // Promoted B1.7 coverage: `git.merge_ff` checks the trunk-to-branch range.
+    use crate::git_fixture::sh;
+    let fx = crate::git_fixture::fixture();
+    let main = fx.main();
+    std::fs::write(
+        main.join(".scry-wards.toml"),
+        "[[cloister]]\nname = \"billing\"\npaths = [\"src/billing\"]\ninward_requires_apert = true\n",
+    )
+    .unwrap();
+    let wt_bill = fx.root.join("wt-bill");
+    let wt_note = fx.root.join("wt-note");
+    sh(&main, &["worktree", "add", "-q", "-b", "feature-bill", wt_bill.to_str().unwrap()]);
+    sh(&main, &["worktree", "add", "-q", "-b", "feature-note", wt_note.to_str().unwrap()]);
+    std::fs::create_dir_all(wt_bill.join("src/billing")).unwrap();
+    std::fs::write(wt_bill.join("src/billing/m.rs"), "fn bill() {}").unwrap();
+    sh(&wt_bill, &["add", "src/billing/m.rs"]);
+    sh(&wt_bill, &["commit", "-q", "-m", "billing"]);
+    std::fs::write(wt_note.join("notes.txt"), "plain").unwrap();
+    sh(&wt_note, &["add", "notes.txt"]);
+    sh(&wt_note, &["commit", "-q", "-m", "notes"]);
+
+    let h = Home::new(&format!(
+        "repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n",
+        main.display()
+    ));
+    let bill = h.core.check_cloister_apert_hold(
+        "git.merge_ff",
+        &json!({"repo": "demo", "branch": "feature-bill"}),
+    );
+    assert_eq!(bill.map(|(c, _)| c), Some(vec!["billing".to_string()]));
+    let note = h.core.check_cloister_apert_hold(
+        "git.merge_ff",
+        &json!({"repo": "demo", "branch": "feature-note"}),
+    );
+    assert_eq!(note, None);
+}

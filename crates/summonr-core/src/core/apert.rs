@@ -373,14 +373,12 @@ impl Core {
     /// What one write may change and the cloister policy that applies to
     /// it, or the hold to file when that cannot be worked out (fail closed).
     ///
-    /// Target paths come from the arguments. Some writes say more than their
-    /// arguments: a `cmd.write` runs its configured program in its configured
-    /// `cwd` with its rendered argv, and a program's writes cannot be bounded
-    /// by its argv, so a `cmd.write` whose `cwd` (or any path token) lies in a
-    /// configured repo crosses every cloister that repo's own wards declare.
-    /// A `git.commit` changes its staged paths and a `git.merge_ff` the
-    /// trunk-to-branch range; when those cannot be listed, the write crosses
-    /// every cloister of the repo it names.
+    /// Target paths come from the arguments. A `cmd.write` cannot be bounded
+    /// by its arguments, `cwd`, `stdin`, or script, so whenever any configured
+    /// repo declares cloisters, every `cmd.write` crosses every cloister those
+    /// repos declare. A `git.commit` changes its staged paths and a
+    /// `git.merge_ff` the trunk-to-branch range; when those cannot be listed,
+    /// the write crosses every configured and built-in cloister (fail closed).
     fn write_scope(&self, op: &str, args: &Value) -> Result<WriteScope, (Vec<String>, Vec<String>)> {
         let mut targets = match extract_write_target_paths_checked(op, args) {
             Ok(paths) => paths,
@@ -391,55 +389,6 @@ impl Core {
                 ));
             }
         };
-        let mut extra_places: Vec<PathBuf> = Vec::new();
-        let mut unbounded = false;
-        let push = |targets: &mut Vec<String>, p: &Path| {
-            let n = crate::apert::normalize_cloister_path(&p.to_string_lossy());
-            if !n.is_empty() && !targets.contains(&n) {
-                targets.push(n);
-            }
-        };
-        match op {
-            "cmd.write" => {
-                unbounded = true;
-                match crate::reagents::cmd_reagent::rendered_write(&self.cfg, args) {
-                    Ok((cwd, argv)) => {
-                        let cwd = PathBuf::from(cwd);
-                        for tok in &argv {
-                            let mut values = vec![tok.as_str()];
-                            if let Some((_, v)) = tok.split_once('=') {
-                                values.push(v);
-                            }
-                            if tok.len() > 2 && tok.starts_with('-') && tok.is_char_boundary(2) {
-                                values.push(&tok[2..]);
-                            }
-                            for v in values.into_iter().filter(|v| !v.is_empty()) {
-                                push(&mut targets, &cwd.join(v));
-                            }
-                        }
-                        extra_places.push(cwd);
-                    }
-                    Err(_) => {
-                        // Not runnable as given; still check where it would run.
-                        if let Some(c) = args
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .and_then(|c| self.cfg.commands.get(c))
-                        {
-                            extra_places.push(PathBuf::from(&c.cwd));
-                        }
-                    }
-                }
-            }
-            "git.commit" | "git.merge_ff" => {
-                let tool = &op["git.".len()..];
-                match crate::git_reagent::write_changed_paths(&self.cfg, tool, args, None) {
-                    Ok(paths) => paths.iter().for_each(|p| push(&mut targets, p)),
-                    Err(_) => unbounded = true,
-                }
-            }
-            _ => {}
-        }
         // Fail closed: if the write names an unknown repo, or a touched repo's
         // `.scry-wards.toml` is symlinked, oversized, or malformed, escalate
         // immediately to a `cloister_apert` hold.
@@ -451,21 +400,24 @@ impl Core {
             };
             (vec!["cloister-policy-invalid".to_string()], targets)
         };
-        let Ok(touched) = self.touched_repos(args, &targets, &extra_places) else {
-            return Err(invalid(&targets));
-        };
-        let Ok(policy) = load_cloister_policy_union(&touched) else {
-            return Err(invalid(&targets));
-        };
-        let mut whole_repo_cloisters = BTreeSet::new();
-        let mut whole_repos = Vec::new();
-        if unbounded {
+        if op == "cmd.write" {
+            let all_repos: Vec<PathBuf> = self
+                .cfg
+                .repos
+                .values()
+                .map(|r| PathBuf::from(&r.path))
+                .collect();
+            let Ok(policy) = load_cloister_policy_union(&all_repos) else {
+                return Err(invalid(&targets));
+            };
             let builtin: BTreeSet<String> = crate::apert::CloisterPolicy::default_policy()
                 .cloisters
                 .into_iter()
                 .map(|c| c.name)
                 .collect();
-            for root in &touched {
+            let mut whole_repo_cloisters = BTreeSet::new();
+            let mut whole_repos = Vec::new();
+            for root in &all_repos {
                 let Ok(own) = crate::apert::load_cloister_policy_checked(Some(root)) else {
                     return Err(invalid(&targets));
                 };
@@ -477,9 +429,47 @@ impl Core {
                     .collect();
                 if !names.is_empty() {
                     whole_repos.push(root.clone());
+                    whole_repo_cloisters.extend(names);
                 }
-                whole_repo_cloisters.extend(names);
             }
+            return Ok(WriteScope {
+                targets,
+                policy,
+                whole_repo_cloisters,
+                whole_repos,
+            });
+        }
+        let mut git_paths_unknown = false;
+        let push = |targets: &mut Vec<String>, p: &Path| {
+            let n = crate::apert::normalize_cloister_path(&p.to_string_lossy());
+            if !n.is_empty() && !targets.contains(&n) {
+                targets.push(n);
+            }
+        };
+        if matches!(op, "git.commit" | "git.merge_ff") {
+            let tool = &op["git.".len()..];
+            match crate::git_reagent::write_changed_paths(&self.cfg, tool, args, None) {
+                Ok(paths) => paths.iter().for_each(|p| push(&mut targets, p)),
+                Err(_) => git_paths_unknown = true,
+            }
+        }
+        let Ok(touched) = self.touched_repos(args, &targets) else {
+            return Err(invalid(&targets));
+        };
+        let Ok(policy) = load_cloister_policy_union(&touched) else {
+            return Err(invalid(&targets));
+        };
+        let mut whole_repo_cloisters = BTreeSet::new();
+        let mut whole_repos = Vec::new();
+        if git_paths_unknown {
+            // Fail closed: when git cannot list changed paths, cross the union
+            // of every configured and built-in inward cloister.
+            for c in &policy.cloisters {
+                if c.inward_requires_apert {
+                    whole_repo_cloisters.insert(c.name.clone());
+                }
+            }
+            whole_repos.extend(touched.iter().cloned());
         }
         Ok(WriteScope {
             targets,
@@ -492,18 +482,16 @@ impl Core {
     /// The configured repos one write touches. Wards come ONLY from
     /// configured `self.cfg.repos` roots, never from a caller's `root`.
     ///
-    /// A repo is touched when the write names it (`repo`), or when its `root`,
-    /// `cwd`, `extra_places`, or any target path lies inside the repo's path
-    /// or one of its branch worktrees (under its `worktree_root`, or a
-    /// sibling `<repo-dir>-<branch>` directory, as `git.worktree_add` makes
-    /// them), compared both lexically and after resolving symlinks. A write
-    /// with no `repo` argument is therefore still checked against the repo it
-    /// writes into. An unknown `repo` name is an error (fail closed).
+    /// A repo is touched when the write names it (`repo`), when its `root`,
+    /// `cwd`, or any target path lies inside the repo's path (lexically or
+    /// after resolving symlinks), or when `git rev-parse --git-common-dir`
+    /// maps the target's existing directory to the same common git directory
+    /// as the configured repo (covering every linked worktree regardless of
+    /// its path name). An unknown `repo` name is an error (fail closed).
     fn touched_repos(
         &self,
         args: &Value,
         target_paths: &[String],
-        extra_places: &[PathBuf],
     ) -> Result<Vec<PathBuf>, RpcErr> {
         let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
         match args.get("repo") {
@@ -516,9 +504,11 @@ impl Core {
             }
             Some(_) => return Err(RpcErr::invalid("write `repo` must be a repo name")),
         }
+        if self.cfg.repos.is_empty() {
+            return Ok(touched.into_iter().collect());
+        }
         let mut places: Vec<PathBuf> = target_paths.iter().map(|t| Path::new("/").join(t)).collect();
         collect_root_args(args, 0, &mut places);
-        places.extend(extra_places.iter().map(|p| Path::new("/").join(p)));
         let mut place_forms: Vec<PathBuf> = Vec::new();
         for place in &places {
             place_forms.push(lexical_abs(place));
@@ -533,29 +523,38 @@ impl Core {
             }
             v
         };
-        for repo in self.cfg.repos.values() {
-            let repo_path = Path::new(&repo.path);
-            let repo_forms = forms(repo_path);
-            let wt_forms = repo.worktree_root.as_deref().map(|w| forms(Path::new(w))).unwrap_or_default();
-            // A sibling worktree `<parent>/<dir>-<branch>`.
-            let sibling = |p: &Path, r: &Path| {
-                let (Some(parent), Some(dir)) = (r.parent(), r.file_name()) else {
-                    return false;
-                };
-                let Ok(rest) = p.strip_prefix(parent) else {
-                    return false;
-                };
-                let prefix = format!("{}-", dir.to_string_lossy());
-                rest.components().next().is_some_and(|c| {
-                    let c = c.as_os_str().to_string_lossy();
-                    c.len() > prefix.len() && c.starts_with(&prefix)
-                })
-            };
-            let hit = place_forms.iter().any(|p| {
-                repo_forms.iter().any(|r| p.starts_with(r) || sibling(p, r))
-                    || wt_forms.iter().any(|w| p.starts_with(w))
-            });
-            if hit {
+        let repo_entries: Vec<(&Path, Vec<PathBuf>, Option<PathBuf>)> = self
+            .cfg
+            .repos
+            .values()
+            .map(|repo| {
+                let p = Path::new(&repo.path);
+                (p, forms(p), git_common_dir(p))
+            })
+            .collect();
+        let has_git_repo = repo_entries.iter().any(|(_, _, c)| c.is_some());
+        let mut place_common_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        if has_git_repo {
+            let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+            for p in &place_forms {
+                if let Some(d) = existing_dir_ancestor(p) {
+                    dirs.insert(d);
+                }
+            }
+            for d in dirs {
+                if let Some(common) = git_common_dir(&d) {
+                    place_common_dirs.insert(common);
+                }
+            }
+        }
+        for (repo_path, repo_forms, repo_common) in repo_entries {
+            let direct = place_forms
+                .iter()
+                .any(|p| repo_forms.iter().any(|r| p.starts_with(r)));
+            let via_git = repo_common
+                .as_ref()
+                .is_some_and(|c| place_common_dirs.contains(c));
+            if direct || via_git {
                 touched.insert(repo_path.to_path_buf());
             }
         }
@@ -685,4 +684,43 @@ fn resolve_through_existing(path: &Path) -> Option<PathBuf> {
         rest.push(base.file_name()?);
         base = base.parent()?;
     }
+}
+
+/// Longest existing directory ancestor of `path` (canonicalized).
+fn existing_dir_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    loop {
+        if cur.is_dir() {
+            return Some(std::fs::canonicalize(cur).unwrap_or_else(|_| lexical_abs(cur)));
+        }
+        cur = cur.parent()?;
+    }
+}
+
+/// Canonical common git directory (`git rev-parse --git-common-dir`) for `dir`,
+/// mapping both the main checkout and every linked worktree to the same path.
+fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let out = crate::git_reagent::command("git", true, None)
+        .args(["--no-optional-locks", "rev-parse", "--git-common-dir"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(out.stdout).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        dir.join(p)
+    };
+    Some(std::fs::canonicalize(&abs).unwrap_or_else(|_| lexical_abs(&abs)))
 }
