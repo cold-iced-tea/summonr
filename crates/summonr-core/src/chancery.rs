@@ -1246,6 +1246,10 @@ pub fn petition_aspect_digest(ritual: &str, operation: &str, effect: &str, args:
 }
 
 /// Helper to create a `Writ` from an owner petition decision.
+///
+/// Validates `aspect_digest` with [`has_disallowed_aspect_char`] before S7
+/// redaction so control or invisible/BiDi characters are refused with
+/// `invalid_input` rather than silently stripped (Finding L2-r3).
 pub fn build_writ(
     writ_id: String,
     ruling: WritRuling,
@@ -1253,8 +1257,13 @@ pub fn build_writ(
     threshold: String,
     rationale_summary: String,
     petition_id: String,
-) -> Writ {
-    Writ {
+) -> Result<Writ, RpcErr> {
+    if has_disallowed_aspect_char(&aspect_digest) {
+        return Err(RpcErr::invalid(
+            "aspect_digest must not contain control or invisible/BiDi characters",
+        ));
+    }
+    Ok(Writ {
         writ_id,
         ruling,
         aspect_digest: redact_s7_text(&aspect_digest),
@@ -1262,7 +1271,7 @@ pub fn build_writ(
         rationale_summary: redact_s7_text(&rationale_summary),
         petition_id: redact_s7_text(&petition_id),
         decided_at: now_ms(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1417,7 +1426,8 @@ mod tests {
             "r:op".into(),
             "ok".into(),
             "pet-1".into(),
-        );
+        )
+        .expect("build valid writ");
         let w_bad = build_writ(
             "writ-bad".into(),
             WritRuling::Deny,
@@ -1425,7 +1435,8 @@ mod tests {
             "r:op".into(),
             "bad".into(),
             "pet-2".into(),
-        );
+        )
+        .expect("build bad writ");
         save_writ(&dir, &w_valid).expect("save valid writ");
         save_writ(&dir, &w_bad).expect("save bad writ");
 
@@ -1472,7 +1483,8 @@ mod tests {
             "r:op".into(),
             "ok".into(),
             "pet-1".into(),
-        );
+        )
+        .expect("build valid writ");
         save_writ(&dir, &w_valid).expect("save valid writ");
 
         let hits = match_writs(&dir, Some(&huge), None, 10).expect("match huge");
@@ -1512,7 +1524,8 @@ mod tests {
                 "r:a".into(),
                 "stored v0.3".into(),
                 "pet-a".into(),
-            ),
+            )
+            .expect("build writ-a-v03"),
         )
         .expect("save writ-a-v03");
         save_writ(
@@ -1524,7 +1537,8 @@ mod tests {
                 "r:b".into(),
                 "stored v1".into(),
                 "pet-b".into(),
-            ),
+            )
+            .expect("build writ-b-v1"),
         )
         .expect("save writ-b-v1");
         save_writ(
@@ -1536,7 +1550,8 @@ mod tests {
                 "r:c".into(),
                 "other".into(),
                 "pet-c".into(),
-            ),
+            )
+            .expect("build writ-c-v03"),
         )
         .expect("save writ-c-v03");
         save_writ(
@@ -1548,7 +1563,8 @@ mod tests {
                 "r:hex".into(),
                 "petition sha256".into(),
                 "pet-hex".into(),
-            ),
+            )
+            .expect("build writ-hex"),
         )
         .expect("save writ-hex");
 
@@ -1597,7 +1613,8 @@ mod tests {
             "r:h1-aspect".into(),
             "aspect secret".into(),
             "pet-h1-1".into(),
-        );
+        )
+        .expect("build writ-h1-aspect");
         assert!(writ_aspect.aspect_digest.contains("[REDACTED:S7]"));
         assert!(!writ_aspect.aspect_digest.contains("sk-live-secret9876543210"));
         save_writ(&dir, &writ_aspect).expect("save writ-h1-aspect");
@@ -1619,7 +1636,8 @@ mod tests {
             "r:h1-raw".into(),
             "raw secret".into(),
             "pet-h1-2".into(),
-        );
+        )
+        .expect("build writ-h1-raw");
         assert!(writ_raw.aspect_digest.contains("[REDACTED:S7]"));
         assert!(!writ_raw.aspect_digest.contains("sk-live-secret1234567890"));
         save_writ(&dir, &writ_raw).expect("save writ-h1-raw");
@@ -1680,7 +1698,8 @@ mod tests {
                 "r:h2-a".into(),
                 "a".into(),
                 "pet-h2-a".into(),
-            ),
+            )
+            .expect("build a"),
         )
         .expect("save a");
         save_writ(
@@ -1692,7 +1711,8 @@ mod tests {
                 "r:h2-c".into(),
                 "c".into(),
                 "pet-h2-c".into(),
-            ),
+            )
+            .expect("build c"),
         )
         .expect("save c");
 
@@ -1755,7 +1775,8 @@ mod tests {
                 "r:m1".into(),
                 "ok".into(),
                 "pet-m1-a".into(),
-            ),
+            )
+            .expect("build valid A"),
         )
         .expect("save valid A");
 
@@ -1872,7 +1893,8 @@ mod tests {
                 "r:m1r2".into(),
                 "clean".into(),
                 "pet-m1r2-a".into(),
-            ),
+            )
+            .expect("build clean A"),
         )
         .expect("save clean A");
 
@@ -1927,5 +1949,30 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    /// L2-r3 regression test: `build_writ` must refuse disallowed control and
+    /// invisible/BiDi characters BEFORE running `redact_s7_text` so NUL and
+    /// C0/C1 controls cannot be silently stripped into a clean writ.
+    #[test]
+    fn l2_r3_build_writ_refuses_disallowed_chars_before_redaction() {
+        for bad in [
+            "@aspect [a] [] []\0",
+            "@aspect [a] [] []\u{0001}",
+            "@aspect [a] [] []\u{007F}",
+            "@aspect [a] [] [] \u{2028}",
+            "\u{FEFF}@aspect [a] [] []",
+        ] {
+            let err = build_writ(
+                "writ-l2r3-bad".into(),
+                WritRuling::Permit,
+                bad.into(),
+                "r:op".into(),
+                "probe".into(),
+                "pet-l2r3".into(),
+            )
+            .expect_err("build_writ must refuse disallowed chars before S7 redaction");
+            assert_eq!(err.code, "invalid_input", "input `{bad:?}`");
+        }
     }
 }

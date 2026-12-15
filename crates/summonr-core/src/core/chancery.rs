@@ -159,7 +159,7 @@ impl Core {
             threshold,
             rationale_summary.to_string(),
             pet.id.clone(),
-        );
+        )?;
         save_writ(&self.paths.state, &writ)?;
         Ok(())
     }
@@ -213,7 +213,7 @@ impl Core {
             req.threshold,
             req.rationale_summary,
             req.petition_id,
-        )
+        )?
         .sanitized_for_storage();
         save_writ(&self.paths.state, &writ)?;
         self.record_audit(
