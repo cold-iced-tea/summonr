@@ -462,6 +462,62 @@ fn vetted_global_config_args(
     out_args
 }
 
+/// Invariant guard (Round 8): every `git push` invocation MUST pass an explicit
+/// refspec (`<non-empty-src>:refs/heads/<branch>` or `--delete refs/heads/<branch>`)
+/// and MUST NOT pass `--mirror` or `--all`.
+fn validate_push_args(args: &[&str]) -> Result<(), Fail> {
+    if args.first() != Some(&"push") {
+        return Ok(());
+    }
+    let mut is_delete = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    for &a in &args[1..] {
+        if a == "--delete" {
+            is_delete = true;
+            continue;
+        }
+        if a == "--quiet"
+            || a == "--no-follow-tags"
+            || a == "--recurse-submodules=no"
+            || a.starts_with("--force-with-lease=")
+        {
+            continue;
+        }
+        if a.starts_with('-') {
+            return Err(Fail::Invalid(format!(
+                "git push option `{a}` is not allowlisted; an explicit refspec is required"
+            )));
+        }
+        positionals.push(a);
+    }
+    if positionals.len() < 2 {
+        return Err(Fail::Invalid(
+            "git push requires a remote and an explicit refspec".into(),
+        ));
+    }
+    if is_delete {
+        if positionals.len() != 2 || !positionals[1].starts_with("refs/heads/") {
+            return Err(Fail::Invalid(
+                "git push --delete requires an explicit refs/heads/<branch> ref".into(),
+            ));
+        }
+        return Ok(());
+    }
+    for &spec in &positionals[1..] {
+        let Some((src, dst)) = spec.split_once(':') else {
+            return Err(Fail::Invalid(format!(
+                "git push refspec `{spec}` must be an explicit <src>:refs/heads/<branch>"
+            )));
+        };
+        if src.is_empty() || src.starts_with('-') || !dst.starts_with("refs/heads/") {
+            return Err(Fail::Invalid(format!(
+                "git push refspec `{spec}` must be an explicit <src>:refs/heads/<branch>"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn run_git_proc(
     cfg: &Config,
     args: &[&str],
@@ -471,6 +527,7 @@ fn run_git_proc(
     stdin: Option<&[u8]>,
     index: Option<&Path>,
 ) -> Result<(i32, String, String), Fail> {
+    validate_push_args(args)?;
     // TH1: check the config allowlist for the EXACT `cwd` of every git call
     // (cached per op by canonical cwd), covering `config.worktree`,
     // `includeIf onbranch:` / `gitdir:`, and every worktree.

@@ -1181,3 +1181,116 @@
         );
     }
 
+    #[test]
+    fn r8_push_validate_explicit_refspec() {
+        // Explicit refspecs and --delete refs/heads/* are allowed.
+        assert!(validate_push_args(&[
+            "push",
+            "--quiet",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "origin",
+            "0123456789abcdef0123456789abcdef01234567:refs/heads/feat",
+        ])
+        .is_ok());
+        assert!(validate_push_args(&[
+            "push",
+            "--quiet",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--force-with-lease=refs/heads/feat:0123456789abcdef0123456789abcdef01234567",
+            "origin",
+            "--delete",
+            "refs/heads/feat",
+        ])
+        .is_ok());
+
+        // Missing refspec, implicit refspec, --mirror, --all, --force, and empty-source delete are refused.
+        for bad in [
+            &["push", "origin"][..],
+            &["push", "origin", "feat"][..],
+            &["push", "--mirror", "origin"][..],
+            &["push", "--all", "origin"][..],
+            &["push", "--force", "origin", "HEAD:refs/heads/feat"][..],
+            &["push", "origin", ":refs/heads/feat"][..],
+            &["push", "origin", "--delete", "feat"][..],
+        ] {
+            assert!(
+                validate_push_args(bad).is_err(),
+                "push args {bad:?} without valid explicit refspec must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn r8_tl2_mu_leading_dash_remote_url_refused() {
+        // Kills MU: leading `-` URL guard in `is_https_or_ssh_url`.
+        assert!(!is_https_or_ssh_url("-oProxyCommand=id:repo", true));
+        assert!(!is_https_or_ssh_url("--upload-pack=id:repo", true));
+        assert!(is_https_or_ssh_url("git@example.com:org/repo.git", true));
+        assert!(is_https_or_ssh_url("https://example.com/org/repo.git", false));
+        // Also verifies MV2 helper predicate: owner ~/.gitconfig vs non-owner include path.
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            assert!(is_owner_global_config_file(&home.join(".gitconfig")));
+            assert!(!is_owner_global_config_file(&home.join("included-not-owner.cfg")));
+        }
+    }
+
+    #[test]
+    fn r8_tl2_mdl_commit_digest_honors_deadline() {
+        if !git_available() {
+            return;
+        }
+        let f = fixture();
+        let expired = Some(Instant::now() - std::time::Duration::from_secs(1));
+        let err = commit_digest(
+            Some(&f.cfg),
+            &json!({"repo": "demo", "branch": "feature"}),
+            expired,
+        )
+        .expect_err("commit_digest with expired deadline must fail closed");
+        assert!(
+            matches!(err, Fail::Exhausted(_)),
+            "expected Exhausted on expired deadline, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn r8_tl2_mc_digest_and_admission_inspect_repo_config() {
+        if !git_available() {
+            return;
+        }
+        // Kills MC2, MC3, MC5, MC6, MC7: direct digest and admission calls must
+        // refuse disallowed repo/worktree config keys.
+        let f = fixture();
+        sh(&f.main(), &["config", "hook.mc.event", "post-index-change"]);
+        sh(&f.main(), &["config", "hook.mc.command", "true"]);
+
+        assert!(
+            commit_digest(Some(&f.cfg), &json!({"repo": "demo", "branch": "feature"}), None).is_err(),
+            "MC2: commit_digest must refuse disallowed main config"
+        );
+        assert!(
+            write_changed_paths(&f.cfg, "merge_ff", &json!({"repo": "demo", "branch": "feature"}), None).is_err(),
+            "MC5: merge_ff admission must refuse disallowed main config"
+        );
+        assert!(
+            target_digest(Some(&f.cfg), &json!({"repo": "demo", "branch": "feature"}), None).is_err(),
+            "MC6: target_digest must refuse disallowed main config"
+        );
+        assert!(
+            merge_digest(Some(&f.cfg), &json!({"repo": "demo", "branch": "feature"}), None).is_err(),
+            "MC7: merge_digest must refuse disallowed main config"
+        );
+
+        // MC3: clean main config, disallowed worktree config -> commit_digest refuses.
+        sh(&f.main(), &["config", "--remove-section", "hook.mc"]);
+        sh(&f.main(), &["config", "extensions.worktreeConfig", "true"]);
+        sh(&f.feature(), &["config", "--worktree", "hook.wt.event", "post-index-change"]);
+        sh(&f.feature(), &["config", "--worktree", "hook.wt.command", "true"]);
+        assert!(
+            commit_digest(Some(&f.cfg), &json!({"repo": "demo", "branch": "feature"}), None).is_err(),
+            "MC3: commit_digest must refuse disallowed worktree config"
+        );
+    }
+

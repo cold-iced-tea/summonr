@@ -892,4 +892,36 @@ mod tests {
         let err = path_utf8(bad_path).unwrap_err();
         assert!(err.message.contains("UTF-8"));
     }
+
+    #[test]
+    fn r8_tl2_msb_sandbox_build_honors_expired_deadline() {
+        // Kills MSB: Sandbox::build_with_deadline must propagate the caller's deadline
+        // into its git calls and fail immediately when already expired.
+        let fx = crate::git_fixture::fixture();
+        let mut cfg = Config::default();
+        cfg.repos.insert(
+            "demo".into(),
+            summonr_proto::config::RepoConfig {
+                path: fx.main().to_string_lossy().into_owned(),
+                trunk: "master".into(),
+                remote: "origin".into(),
+                worktree_root: None,
+                test: None,
+                test_env: Default::default(),
+                disposable: Vec::new(),
+            },
+        );
+        let expired = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let err = Sandbox::build_with_deadline(&cfg, &["demo".into()], &[], expired)
+            .err()
+            .expect("MSB: Sandbox::build_with_deadline must fail on expired deadline");
+        assert!(
+            err.message.to_ascii_lowercase().contains("time")
+                || err.message.to_ascii_lowercase().contains("deadline")
+                || err.message.to_ascii_lowercase().contains("exhausted")
+                || err.message.to_ascii_lowercase().contains("failed"),
+            "MSB: unexpected error: {}",
+            err.message
+        );
+    }
 }

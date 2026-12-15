@@ -1850,4 +1850,55 @@ mod tests {
             "raced"
         );
     }
+
+    #[test]
+    fn r8_tl2_mi_home_gitconfig_write_refused() {
+        // Kills MI: `refuse_git_admin_write` must refuse writes targeting `$HOME/.gitconfig`
+        // (tested directly without touching disk).
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        let home_str = home.to_string_lossy();
+        let err = refuse_git_admin_write(&home_str, ".gitconfig", None, None)
+            .expect_err("MI: writing $HOME/.gitconfig must be refused");
+        assert!(
+            matches!(err, Fail::Denied(_)),
+            "MI: expected Denied for $HOME/.gitconfig, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn r8_tl2_ml_file_reagent_honors_deadline() {
+        // Kills ML: `refuse_git_admin_write` must bound its git include probe by `deadline`.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = summonr_test_support::TempDir::new("summonr-ml");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        let slow_git = dir.join("slow-git.sh");
+        std::fs::write(&slow_git, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = crate::util::Config::default();
+        cfg.git = Some(slow_git.to_string_lossy().into_owned());
+        cfg.repos.insert(
+            "app".into(),
+            summonr_proto::config::RepoConfig {
+                path: repo.to_string_lossy().into_owned(),
+                trunk: "master".into(),
+                remote: "origin".into(),
+                worktree_root: None,
+                test: None,
+                test_env: Default::default(),
+                disposable: Vec::new(),
+            },
+        );
+        let expired = Some(Instant::now() - std::time::Duration::from_secs(1));
+        let err = refuse_git_admin_write(repo.to_str().unwrap(), "README.md", Some(&cfg), expired)
+            .expect_err("ML: expired deadline must fail closed");
+        assert!(
+            matches!(err, Fail::Exhausted(_)),
+            "ML: expected Exhausted, got {err:?}"
+        );
+    }
 }

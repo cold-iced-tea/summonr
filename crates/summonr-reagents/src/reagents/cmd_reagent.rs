@@ -1243,4 +1243,70 @@ commands:
             u64::MAX.to_string()
         );
     }
+
+    #[test]
+    fn r8_tl2_ms3_allowlisted_env_scrubbed() {
+        // Kills MS3: allowlisted token-binding programs must strip loader/locale/shell
+        // env vars and force PATH=/usr/bin:/bin, LANG=C, LC_ALL=C.
+        let scrubbed = scrub_allowlisted_env(Some(vec![
+            ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+            ("LD_LIBRARY_PATH".into(), "/tmp/evil".into()),
+            ("BASH_ENV".into(), "/tmp/evil.sh".into()),
+            ("PYTHONPATH".into(), "/tmp/py".into()),
+            ("NODE_OPTIONS".into(), "--require=/tmp/e.js".into()),
+            ("PATH".into(), "/tmp/evil-bin".into()),
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("LC_ALL".into(), "en_US.UTF-8".into()),
+            ("SAFE_VAR".into(), "ok".into()),
+        ]));
+        let map: std::collections::BTreeMap<String, String> = scrubbed.into_iter().collect();
+        for forbidden in ["LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "PYTHONPATH", "NODE_OPTIONS"] {
+            assert!(!map.contains_key(forbidden), "MS3: {forbidden} must be stripped");
+        }
+        assert_eq!(map.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(map.get("LANG").map(String::as_str), Some("C"));
+        assert_eq!(map.get("LC_ALL").map(String::as_str), Some("C"));
+        assert_eq!(map.get("SAFE_VAR").map(String::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn r8_tl2_ms2_runtime_cmd_write_refuses_symlink_token() {
+        // Kills MS2: runtime `Cmd::call("write", ...)` refuses symlink tokens even
+        // if admission was bypassed.
+        let tmp = summonr_test_support::TempDir::new("summonr-ms2-rt");
+        let plain = tmp.join("plain");
+        let target = tmp.join("target.txt");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(&target, "orig\n").unwrap();
+        std::os::unix::fs::symlink(&target, plain.join("lnk.txt")).unwrap();
+        let yaml = format!(
+            "commands:\n  tp:\n    program: touch\n    args: ['${{f}}']\n    params:\n      f:\n        max_length: 128\n    cwd: '{}'\n    effect: write\n",
+            plain.display()
+        );
+        let cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+        let grants = vec![reagent::need("cmd", "write", &[("command", "tp")], &[])];
+        let selected = Mutex::new(HashSet::new());
+        let auth = Authority {
+            grants: &grants,
+            deadline: None,
+            on_item: None,
+            selected: &selected,
+            expected_digest: None,
+            config: Some(&cfg),
+            summon_id: None,
+            floor: None,
+        };
+        let err = Cmd
+            .call(
+                None,
+                "write",
+                &json!({"command": "tp", "params": {"f": "lnk.txt"}}),
+                &auth,
+            )
+            .expect_err("MS2: runtime cmd.write must refuse symlink token");
+        assert!(
+            format!("{err:?}").to_ascii_lowercase().contains("symlink"),
+            "MS2: expected symlink refusal, got {err:?}"
+        );
+    }
 }
