@@ -4,7 +4,8 @@ description: >-
   unsafe, narrowing casts, range indexing), returning file, line number and pattern for each hit, never the
   source text. Clear only when every listed file was read and judged: a directory or file that could not be
   read, a walk that was truncated, stopped at max_depth or skipped a symlink, a file over 10000 lines, more files than max_files, or
-  no file scanned at all makes the verdict unknown. Needs a file grant over the checkout; for a change,
+  no file scanned at all makes the verdict unknown. Every line is scanned; hits from the first
+  #[cfg(test)] line on may be test code, so they make the verdict unknown (never clear) rather than flag. Needs a file grant over the checkout; for a change,
   prefer bug-scan with diff_patch, which needs none.
 inputs:
   root: {type: string}
@@ -19,8 +20,6 @@ inputs:
     type: list
     default: [".unwrap(", ".expect(", "unsafe {", "unsafe fn", " as u8", " as u16", " as u32", " as i32", " as usize", " as isize", "[.."]
     schema: {type: array, minItems: 1, items: {type: string, minLength: 1}}
-  # Matched at the start of a trimmed line, so a marker in a comment or string does not end the scan.
-  stop_at: {type: string, default: "mod tests {"}
 reagents:
   data:
     select: [any, clamp, coalesce, compare, count, filter, flatten, get, index_of, lines, map, parse_json, slice, split, sum_integers, switch, trim, unique, value]
@@ -33,7 +32,7 @@ mana: {items: 2000, requests: 0, time: 5m, tool_calls: 5000}
 output_schema:
   type: object
   additionalProperties: false
-  required: [verdict, dirs_failed, files_failed, files_listed, files_scanned, incomplete, hit_count, hits]
+  required: [verdict, dirs_failed, files_failed, files_listed, files_scanned, incomplete, hit_count, test_hit_count, hits]
   properties:
     verdict: {type: string, enum: [flag, clear, unknown]}
     dirs_failed: {type: integer}
@@ -42,6 +41,7 @@ output_schema:
     files_scanned: {type: integer}
     incomplete: {type: boolean}
     hit_count: {type: integer}
+    test_hit_count: {type: integer}
     hits:
       type: array
       items:
@@ -102,13 +102,10 @@ steps:
   - id: target_paths
     operation: data.slice
     arguments: {values: "${steps.unique_paths.output}", start: 0, end: "${steps.slice_end.output}"}
-  - id: has_stop
-    operation: data.compare
-    arguments: {left: "${inputs.stop_at}", operator: ne, right: ""}
   - id: per_file
     each: file_path in steps.target_paths.output
     on_failure: continue
-    keep: [file_hits, too_long]
+    keep: [file_hits, file_test_hits, too_long]
     steps:
       - id: source
         operation: file.read_text
@@ -126,11 +123,12 @@ steps:
       - id: too_long
         operation: data.compare
         arguments: {left: "${steps.line_count.output}", operator: ge, right: 10001}
-      - if: steps.has_stop.output
-        then:
-          - id: stop_idx
-            operation: data.index_of
-            arguments: {values: "${steps.trimmed.output}", needle: "${inputs.stop_at}", match: prefix}
+      # Every line is scanned. Hits from the first `#[cfg(test)]` line on may
+      # be test code; this sweep cannot lex Rust to tell, so they make the
+      # verdict unknown instead of flag, and never clear.
+      - id: stop_idx
+        operation: data.index_of
+        arguments: {values: "${steps.trimmed.output}", needle: "#[cfg(test)]", match: prefix}
       - id: scan_end
         operation: data.coalesce
         arguments: {values: ["${steps.stop_idx.output}", "${steps.line_count.output}"]}
@@ -140,13 +138,22 @@ steps:
       - id: code_lines
         operation: data.slice
         arguments: {values: "${steps.numbered.output}", start: 0, end: "${steps.scan_end.output}"}
+      - id: test_lines
+        operation: data.slice
+        arguments: {values: "${steps.numbered.output}", start: "${steps.scan_end.output}", end: "${steps.line_count.output}"}
       - id: per_pattern
         each: pat in inputs.patterns
-        keep: [pat_hits]
+        keep: [pat_hits, test_count]
         steps:
           - id: matched
             operation: data.filter
             arguments: {params: {pat: "${pat}"}, predicate: "contains(item, params.pat)", values: "${steps.code_lines.output}"}
+          - id: matched_test
+            operation: data.filter
+            arguments: {params: {pat: "${pat}"}, predicate: "contains(item, params.pat)", values: "${steps.test_lines.output}"}
+          - id: test_count
+            operation: data.count
+            arguments: {value: "${steps.matched_test.output}"}
           - id: pat_hits_loop
             each: matched_line in steps.matched.output
             keep: [hit]
@@ -174,12 +181,24 @@ steps:
       - id: file_hits
         operation: data.flatten
         arguments: {values: "${steps.pat_lists.output}"}
+      - id: test_counts
+        operation: data.map
+        arguments: {operation: data.get, arguments: {path: /outputs/test_count, value: "${item}"}, values: "${steps.per_pattern.output}"}
+      - id: file_test_hits
+        operation: data.sum_integers
+        arguments: {values: "${steps.test_counts.output}"}
   - id: files_ok
     operation: data.filter
     arguments: {predicate: 'item.status == "returned"', values: "${steps.per_file.output}"}
   - id: hit_lists
     operation: data.map
     arguments: {operation: data.get, arguments: {path: /outputs/file_hits, value: "${item}"}, values: "${steps.files_ok.output}"}
+  - id: test_hit_lists
+    operation: data.map
+    arguments: {operation: data.get, arguments: {path: /outputs/file_test_hits, value: "${item}"}, values: "${steps.files_ok.output}"}
+  - id: test_hit_count
+    operation: data.sum_integers
+    arguments: {values: "${steps.test_hit_lists.output}"}
   - id: long_flags
     operation: data.map
     arguments: {operation: data.get, arguments: {path: /outputs/too_long, value: "${item}"}, values: "${steps.files_ok.output}"}
@@ -217,6 +236,7 @@ steps:
         - {when: steps.over_limit.output, then: unknown}
         - {when: steps.files_scanned.output == 0, then: unknown}
         - {when: steps.hit_count.output > 0, then: flag}
+        - {when: steps.test_hit_count.output > 0, then: unknown}
       else: clear
 return:
   verdict: ${steps.verdict.output}
@@ -226,4 +246,5 @@ return:
   files_scanned: ${steps.files_scanned.output}
   incomplete: ${steps.not_whole.output}
   hit_count: ${steps.hit_count.output}
+  test_hit_count: ${steps.test_hit_count.output}
   hits: ${steps.all_hits.output}

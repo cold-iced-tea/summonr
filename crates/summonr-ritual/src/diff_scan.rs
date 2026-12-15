@@ -1,16 +1,29 @@
 //! `bug-scan` over a unified diff. The change is read as data and never
-//! applied: only its added lines are scanned, with the hunks' own context
-//! lines used to tell test code apart.
+//! applied: only its added lines are scanned.
 //!
 //! Pure, like the rest of this crate: no filesystem, network, clock, model or
 //! randomness. A caller may pass a context function that returns the new-side
-//! text of a file the diff names; it is asked only for Rust files whose path
-//! passed [`is_safe_rel`], and only to find where the file's tests start.
+//! text of a file by safe relative path ([`is_safe_rel`]): a Rust file the
+//! diff names, a parent module of a file named like tests, or a crate's
+//! `Cargo.toml`. Context only decides what is test code, and only when the
+//! hunk's lines equal the file's lines where the hunk claims to sit.
+//!
+//! Rule A, the strict section grammar below, is the only structural check
+//! here. There is no rule B: no `git apply` cross-check runs (the scan is
+//! pure, and the zero-grant rituals could not spawn git), so the grammar
+//! must refuse anything git or GNU patch would apply differently.
+//!
+//! An exemption never makes clear. Test code (a `#[cfg(test)]` item, or a
+//! test file) is scanned like any other, and a hit in it is unknown: soft
+//! `test_path_hit` where context confirms the region or the path is a test
+//! path, `test_region_unverified` where only the hunk's own lines show it.
+//! A hunk's start numbers are never evidence of position or of test code.
 //!
 //! Verdicts follow the checker contract: `flag` when a rule fired, `clear`
 //! when every added code line was scanned and none fired, and `unknown` when
 //! the diff could not be judged (unsupported language, malformed or laundered
-//! structure, or an input over a cap). Unknown is never reported as clear.
+//! structure, code the scan could not see, or an input over a cap). Unknown
+//! is never reported as clear.
 //!
 //! Findings carry a file label, a new-side line number, a rule id and a fixed
 //! message. They never echo the added text itself.
@@ -332,6 +345,8 @@ const BUG_SCAN_RULES: &[Rule] = &[
     rule!("python.narrowing_cast", Python, Medium, "fixed-width conversion can truncate or wrap", all: [],
           any: [Sub(".astype("), Sub("struct.pack(")], none: []),
     rule!("python.slice", Python, Medium, "slice silently truncates", all: [Sub("[:")], any: [], none: []),
+    rule!("python.load_code", Python, Medium, "loads and runs code from a path", all: [],
+          any: [Sub("runpy.run_path"), Sub("SourceFileLoader"), Sub("exec(open(")], none: []),
 ];
 
 /// The tuned rules: the saved `bug-scan-tuned` Rust table, and Python
@@ -396,6 +411,8 @@ const TUNED_RULES: &[Rule] = &[
     rule!("python.parser_trap.find_quote", Python, Medium, "ad-hoc quote search", all: [], any: [Sub(".find('\"')"), Sub(".find(\"'\")")], none: []),
     // Python: unsafe_panic
     rule!("python.unsafe_panic.assert", Python, Medium, "assert raises on failure and is removed under -O", all: [Start("assert ")], any: [], none: []),
+    rule!("python.security_auth.load_code", Python, High, "loads and runs code from a path", all: [],
+          any: [Sub("runpy.run_path"), Sub("SourceFileLoader"), Sub("exec(open(")], none: []),
 ];
 
 fn rules(ruleset: Ruleset) -> &'static [Rule] {
@@ -543,6 +560,193 @@ fn fold_for_spoof(line: &str) -> String {
         out.extend(c.to_lowercase());
     }
     out
+}
+
+/// Python source encodings that read the same bytes as this scan does.
+fn python_cookie_is_safe(line: &str) -> bool {
+    let t = line.trim_start_matches([' ', '\t', '\x0c']);
+    let Some(comment) = t.strip_prefix('#') else {
+        return true;
+    };
+    // Python's pattern is `coding[:=]`, matched at the first place it fits,
+    // which need not be the first `coding` on the line.
+    let Some(rest) = comment
+        .match_indices("coding")
+        .map(|(at, _)| &comment[at + "coding".len()..])
+        .find_map(|r| r.strip_prefix(':').or_else(|| r.strip_prefix('=')))
+    else {
+        return true;
+    };
+    let name: String = rest
+        .trim_start_matches([' ', '\t'])
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect::<String>()
+        .to_lowercase()
+        .replace('_', "-");
+    matches!(
+        name.as_str(),
+        "utf-8" | "utf8" | "ascii" | "latin-1" | "iso-8859-1"
+    )
+}
+
+/// Python string state carried across lines: in code, or inside a
+/// triple-quoted string opened with this quote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PyLex {
+    #[default]
+    Code,
+    Triple(u8),
+}
+
+/// Carry Python string state across one line; true when a non-ASCII
+/// character sits in code (outside strings and comments). Python folds
+/// identifiers with NFKC, so `ｏｓ.ｓｙｓｔｅｍ` runs as `os.system`.
+fn py_lex_line(mut st: PyLex, text: &str) -> (PyLex, bool) {
+    let b = text.as_bytes();
+    let mut non_ascii = false;
+    let mut i = 0;
+    while i < b.len() {
+        match st {
+            PyLex::Code => match b[i] {
+                b'#' => break,
+                q @ (b'"' | b'\'') => {
+                    if b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q) {
+                        st = PyLex::Triple(q);
+                        i += 3;
+                        continue;
+                    }
+                    let mut j = i + 1;
+                    while j < b.len() && b[j] != q {
+                        j += if b[j] == b'\\' { 2 } else { 1 };
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                c if c >= 0x80 => non_ascii = true,
+                _ => {}
+            },
+            PyLex::Triple(q) => {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q && b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q) {
+                    st = PyLex::Code;
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    (st, non_ascii)
+}
+
+/// `#[path = "X"]`, `include!("X")`, `include_str!("X")` or
+/// `include_bytes!("X")` in a line of
+/// Rust code: `Some(target)` when present, with `None` inside when the
+/// target is not a plain string literal.
+fn rust_include(text: &str) -> Option<Option<String>> {
+    let code = text.split("//").next().unwrap_or("");
+    let at = ["#[path", "include!(", "include_str!(", "include_bytes!("]
+        .iter()
+        .filter_map(|m| code.find(m).map(|i| i + m.len()))
+        .min()?;
+    let rest = code[at..].trim_start_matches([' ', '=', '(']);
+    let lit = rest
+        .strip_prefix('"')
+        .and_then(|r| r.split_once('"'))
+        .map(|(t, _)| t.to_string());
+    Some(lit.filter(|t| !t.is_empty() && !t.contains('\\')))
+}
+
+/// A `Cargo.toml` line that sets `path`, `build` or `members`: code the
+/// build compiles from somewhere this diff may not show.
+fn manifest_sets_code_path(text: &str) -> bool {
+    let b = text.as_bytes();
+    ["path", "build", "members"].iter().any(|key| {
+        text.match_indices(key).any(|(i, _)| {
+            let before_ok = i == 0
+                || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'-');
+            let after = text[i + key.len()..].trim_start_matches([' ', '\t']);
+            before_ok && after.starts_with('=') && !after.starts_with("==")
+        })
+    })
+}
+
+/// A mail header that changes how the patch body is read: only 7bit, 8bit
+/// or binary transfer encoding, and text/plain in UTF-8 or US-ASCII, read
+/// the same bytes this scan reads.
+fn mail_header_is_plain(line: &str) -> bool {
+    let Some((name, value)) = line.split_once(':') else {
+        return true;
+    };
+    let value = value.trim().to_ascii_lowercase();
+    match name.to_ascii_lowercase().as_str() {
+        "content-transfer-encoding" => matches!(value.as_str(), "7bit" | "8bit" | "binary"),
+        "content-type" => {
+            let mut parts = value.split(';').map(str::trim);
+            parts.next() == Some("text/plain")
+                && parts.all(|p| match p.split_once('=') {
+                    Some((k, v)) if k.trim() == "charset" => {
+                        matches!(v.trim().trim_matches('"'), "utf-8" | "us-ascii")
+                    }
+                    _ => true,
+                })
+        }
+        _ => true,
+    }
+}
+
+/// Where a `Cargo.toml` hunk is, as far as its own lines show: not yet
+/// known (a hunk can start inside an array), outside any array, or inside a
+/// multi-line array (`members` or another key).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TomlState {
+    #[default]
+    Unknown,
+    Outside,
+    InArray {
+        members: bool,
+    },
+}
+
+/// Track one `Cargo.toml` line; true when a changed line can bring code into
+/// the build: a `path`, `build` or `members` key, a `[[bin]]` or `[lib]`
+/// table, or an element of a `members` array or of an array the hunk does
+/// not show the start of.
+fn is_manifest(label: &str) -> bool {
+    label == "Cargo.toml" || label.ends_with("/Cargo.toml")
+}
+
+fn manifest_line(state: &mut TomlState, text: &str) -> bool {
+    let code = text.split('#').next().unwrap_or("");
+    let t = code.trim();
+    let before = *state;
+    let in_array = matches!(before, TomlState::InArray { .. });
+    let header = t.starts_with('[') && !in_array;
+    let norm: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    if header {
+        *state = TomlState::Outside;
+    } else if let Some((key, value)) = t.split_once('=') {
+        let key = key.trim().trim_matches(['"', '\'']);
+        let value = value.trim();
+        *state = if value.starts_with('[') && !value.contains(']') {
+            TomlState::InArray {
+                members: key == "members" || key.ends_with(".members"),
+            }
+        } else {
+            TomlState::Outside
+        };
+    } else if in_array && t.contains(']') {
+        *state = TomlState::Outside;
+    }
+    let element = !header && !t.is_empty() && !t.contains('=');
+    manifest_sets_code_path(code)
+        || norm == "[[bin]]"
+        || norm == "[lib]"
+        || (element && before != TomlState::InArray { members: false })
 }
 
 // ---------------------------------------------------------------------------
@@ -752,33 +956,99 @@ fn language_of(path: &str) -> Language {
     }
 }
 
-/// Test files by path. `conftest.py` is not one: pytest imports it as
-/// configuration, and it can run code at collection time.
-fn is_test_path(path: &str, language: Language) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
+/// Whether a path names test code that no non-test build compiles or
+/// imports. Names alone are not enough: `src/foo_tests.rs` is an ordinary
+/// module unless its parent declares it under `#[cfg(test)]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TestPath {
+    No,
+    /// A crate-level `tests/`, `benches/` or `examples/` at the top of the
+    /// tree; for Python, `test_*.py` or `*_test.py` under a top-level
+    /// `tests/` or `test/`.
+    Yes,
+    /// A crate-level directory below the top: a test path only if this
+    /// manifest exists.
+    IfManifest(String),
+    /// A Rust file named like tests elsewhere: a test path only if one of
+    /// these parent files declares it inside `#[cfg(test)]`, by the name.
+    IfDeclared(Vec<String>, String),
+}
+
+fn test_path(path: &str, language: Language) -> TestPath {
+    if !is_safe_rel(path) {
+        return TestPath::No;
+    }
+    let comps: Vec<&str> = path.split('/').collect();
+    let name = comps.last().copied().unwrap_or("");
     match language {
-        Language::Rust => {
-            path.ends_with("_tests.rs")
-                || path.ends_with("_test.rs")
-                || path.starts_with("tests/")
-                || path.contains("/tests/")
-        }
         Language::Python => {
-            name.starts_with("test_")
-                || name.ends_with("_test.py")
-                || path.starts_with("tests/")
-                || path.starts_with("test/")
-                || path.contains("/tests/")
-                || path.contains("/test/")
+            let top = comps.len() > 1 && matches!(comps[0], "tests" | "test");
+            if top && (name.starts_with("test_") || name.ends_with("_test.py")) {
+                TestPath::Yes
+            } else {
+                TestPath::No
+            }
         }
-        Language::NonCode | Language::Unsupported => false,
+        Language::Rust => {
+            let crate_dir = |c: &str| matches!(c, "tests" | "benches" | "examples");
+            if comps.len() > 1 && crate_dir(comps[0]) {
+                return TestPath::Yes;
+            }
+            for i in 1..comps.len().saturating_sub(1) {
+                if crate_dir(comps[i]) && !comps[..i].contains(&"src") {
+                    return TestPath::IfManifest(format!("{}/Cargo.toml", comps[..i].join("/")));
+                }
+            }
+            let stem = name.strip_suffix(".rs").unwrap_or(name);
+            let dir = &comps[..comps.len() - 1];
+            let (module, parent_dir): (&str, &[&str]) = if stem == "mod" {
+                match dir.split_last() {
+                    Some((m, rest)) => (m, rest),
+                    None => return TestPath::No,
+                }
+            } else {
+                (stem, dir)
+            };
+            let looks_like_tests = |m: &str| {
+                matches!(m, "tests" | "test") || m.ends_with("_tests") || m.ends_with("_test")
+            };
+            if !(looks_like_tests(module) || dir.iter().any(|d| matches!(*d, "tests" | "test"))) {
+                return TestPath::No;
+            }
+            let join = |parts: &[&str], file: &str| {
+                if parts.is_empty() {
+                    file.to_string()
+                } else {
+                    format!("{}/{file}", parts.join("/"))
+                }
+            };
+            let mut parents: Vec<String> = ["mod.rs", "lib.rs", "main.rs"]
+                .iter()
+                .map(|f| join(parent_dir, f))
+                .collect();
+            if let Some((last, rest)) = parent_dir.split_last() {
+                parents.push(join(rest, &format!("{last}.rs")));
+            }
+            // The `x.rs` + `#[path = "x_tests.rs"] mod tests;` convention.
+            for suffix in ["_tests", "_test"] {
+                if let Some(base) = module.strip_suffix(suffix) {
+                    parents.push(join(parent_dir, &format!("{base}.rs")));
+                }
+            }
+            TestPath::IfDeclared(parents, module.to_string())
+        }
+        Language::NonCode | Language::Unsupported => TestPath::No,
     }
 }
 
 // ---------------------------------------------------------------------------
-// Rust test regions. A marker counts only at the start of a trimmed line
-// that is code, not comment or string. A region ends at the closing brace
-// at the marker's indentation, or after a one-line item.
+// Rust test regions. The only marker is `#[cfg(test)]` at the start of a
+// trimmed line that is code (not comment or string); `mod tests {` alone is
+// production code. The attribute's item is test code: it ends at the `;` or
+// closing `}` that brings the lexer's bracket depth back to where the item
+// started. Regions read from a hunk alone are never trusted to hide a hit;
+// regions read from a `--repo` file are trusted only when the hunk's lines
+// match that file and the file lexed without doubt.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Lex {
@@ -795,22 +1065,27 @@ enum Region {
     None,
     /// After `#[cfg(test)]`: the next item is test code.
     Pending,
-    /// Inside a test item opened at this indentation.
-    Block(usize),
+    /// Inside a test item that started at this bracket depth.
+    Item(i64),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct TestRegions {
     lex: Lex,
+    depth: i64,
     region: Region,
+    /// Something the lexer could not settle: a bracket closed below zero.
+    doubt: bool,
 }
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Carry comment and string state across one line of Rust.
-fn lex_line(mut st: Lex, text: &str) -> Lex {
+/// Carry comment and string state across one line of Rust, calling
+/// `code(i, byte)` for every byte that is code (not in a comment, string or
+/// char literal).
+fn lex_line(mut st: Lex, text: &str, mut code: impl FnMut(usize, u8)) -> Lex {
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -823,16 +1098,25 @@ fn lex_line(mut st: Lex, text: &str) -> Lex {
                     continue;
                 }
                 b'"' => st = Lex::Str,
-                b'r' if i == 0 || !is_ident_byte(b[i - 1]) => {
-                    let mut j = i + 1;
-                    while j < b.len() && b[j] == b'#' {
+                b'r' | b'b' | b'c' if i == 0 || !is_ident_byte(b[i - 1]) => {
+                    // r"…", r#"…"#, br#"…"#, cr#"…"#; b"…" and c"…" fall
+                    // through to the plain string case on their quote.
+                    let mut j = i;
+                    if b[j] != b'r' && b.get(j + 1) == Some(&b'r') {
                         j += 1;
                     }
-                    if j < b.len() && b[j] == b'"' {
-                        st = Lex::Raw(j - i - 1);
-                        i = j + 1;
-                        continue;
+                    if b[j] == b'r' {
+                        let mut k = j + 1;
+                        while k < b.len() && b[k] == b'#' {
+                            k += 1;
+                        }
+                        if k < b.len() && b[k] == b'"' {
+                            st = Lex::Raw(k - j - 1);
+                            i = k + 1;
+                            continue;
+                        }
                     }
+                    code(i, b[i]);
                 }
                 b'\'' => {
                     // A char literal such as '"' or '\'' must not open a string.
@@ -851,8 +1135,9 @@ fn lex_line(mut st: Lex, text: &str) -> Lex {
                             continue;
                         }
                     }
+                    code(i, b[i]);
                 }
-                _ => {}
+                other => code(i, other),
             },
             Lex::Str => match b[i] {
                 b'\\' => {
@@ -890,79 +1175,117 @@ fn lex_line(mut st: Lex, text: &str) -> Lex {
     st
 }
 
-/// The region an item opens: a block when its line does not end it.
-fn open_item(trimmed: &str, indent: usize) -> Region {
-    let t = trimmed.trim_end();
-    if t.ends_with(';') || t.ends_with('}') {
-        Region::None
-    } else {
-        Region::Block(indent)
-    }
-}
+const TEST_MARKER: &str = "#[cfg(test)]";
+
+/// A hit in a test file or test region: exempt code is scanned, and a hit
+/// there is unknown, never clear and never hidden.
+const TEST_PATH_HIT: &str = "test_path_hit";
 
 impl TestRegions {
-    /// Feed one new-side line; true when it is test code.
-    fn line(&mut self, text: &str, markers: &[&str]) -> bool {
+    /// Feed one new-side line; true when the whole line is test code.
+    fn line(&mut self, text: &str) -> bool {
         let at_code = self.lex == Lex::Code;
-        self.lex = lex_line(self.lex, text);
         let trimmed = text.trim_start();
-        let indent = text.len() - trimmed.len();
-        match self.region {
-            Region::Block(open) => {
-                if at_code && indent == open && matches!(trimmed.trim_end(), "}" | "};" | "},") {
-                    self.region = Region::None;
-                }
-                return true;
-            }
-            Region::Pending => {
-                if !(trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//")) {
-                    self.region = open_item(trimmed, indent);
-                }
-                return true;
-            }
-            Region::None => {}
-        }
-        if !at_code {
-            return false;
-        }
-        let Some(marker) = markers.iter().find(|m| trimmed.starts_with(**m)) else {
-            return false;
+        let is_attr = |s: &str| s.trim_start().starts_with("#[");
+        let marker_at =
+            (self.region == Region::None && at_code && trimmed.starts_with(TEST_MARKER))
+                .then(|| text.len() - trimmed.len() + TEST_MARKER.len());
+        // Where on this line a pending item may start: after the marker on
+        // its own line, or anywhere on a later line that is not an attribute.
+        let start_from = match marker_at {
+            Some(m) => (!is_attr(&text[m..])).then_some(m),
+            None if self.region == Region::Pending && !is_attr(trimmed) => Some(0),
+            None => None,
         };
-        let rest = trimmed[marker.len()..].trim();
-        self.region = if marker.starts_with("#[") {
-            if rest.is_empty() {
-                Region::Pending
-            } else {
-                open_item(rest, indent)
+        if marker_at.is_some() {
+            self.region = Region::Pending;
+        }
+        let in_test_at_start = self.region != Region::None;
+        let mut started_here = false;
+        let mut after_end = false;
+        let (mut depth, mut region, mut doubt) = (self.depth, self.region, self.doubt);
+        self.lex = lex_line(self.lex, text, |i, c| {
+            if marker_at.is_some_and(|m| i < m) || c.is_ascii_whitespace() {
+                return;
             }
-        } else {
-            open_item(trimmed, indent)
-        };
-        true
+            if region == Region::Pending && start_from.is_some_and(|s| i >= s) {
+                region = Region::Item(depth);
+                started_here = true;
+            }
+            match c {
+                b'{' | b'[' | b'(' => depth += 1,
+                b'}' | b']' | b')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        doubt = true;
+                        depth = 0;
+                    }
+                    if c == b'}' && region == Region::Item(depth) {
+                        region = Region::None;
+                        return;
+                    }
+                }
+                b';' if region == Region::Item(depth) => {
+                    region = Region::None;
+                    return;
+                }
+                _ => {}
+            }
+            if region == Region::None
+                && (in_test_at_start || started_here)
+                && !matches!(c, b';' | b',')
+            {
+                after_end = true;
+            }
+        });
+        self.depth = depth;
+        self.region = region;
+        self.doubt = doubt;
+        (in_test_at_start || started_here) && !after_end
+    }
+
+    /// The file or hunk ended: anything still open is doubt.
+    fn settled(&self) -> bool {
+        !self.doubt && self.lex == Lex::Code && self.region == Region::None
     }
 }
 
-/// Line ranges (1-based, inclusive) of test code in a whole file.
-fn test_ranges(text: &str, markers: &[&str]) -> Vec<(u64, u64)> {
+/// Test-code line ranges (1-based, inclusive) of a whole file, and whether
+/// the file lexed without doubt.
+fn test_ranges(text: &str) -> (Vec<(u64, u64)>, bool) {
     let mut regions = TestRegions::default();
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let n = u64::try_from(i).unwrap_or(u64::MAX).saturating_add(1);
-        if regions.line(line, markers) {
+        if regions.line(line) {
             match ranges.last_mut() {
                 Some((_, end)) if *end + 1 == n => *end = n,
                 _ => ranges.push((n, n)),
             }
         }
     }
-    ranges
+    (ranges, regions.settled())
 }
 
 // ---------------------------------------------------------------------------
 // The scanner.
 
+/// Hits on a line the context file calls test code, held until the hunk is
+/// shown to match that file: (line, whether the hunk's own markers also
+/// call it test code, the hits as (rule id, message)).
+type Deferred = (u64, bool, Vec<(&'static str, &'static str)>);
+
 /// Shared test-line ranges of one context file.
-type Ranges = std::rc::Rc<Vec<(u64, u64)>>;
+type Ctx = std::rc::Rc<ContextFile>;
+
+/// A named file's new side, as read through the context function.
+struct ContextFile {
+    lines: Vec<String>,
+    /// Test-code line ranges, 1-based and inclusive.
+    ranges: Vec<(u64, u64)>,
+    /// The file lexed to the end without doubt.
+    settled: bool,
+}
 
 /// A caller-supplied reader for the new side of a file the diff names. It is
 /// called only with paths that pass [`is_safe_rel`], at most once per path.
@@ -1032,7 +1355,9 @@ struct FileState {
     deleted: bool,
     test_file: bool,
     regions: TestRegions,
-    context_ranges: Option<Ranges>,
+    py: PyLex,
+    toml: TomlState,
+    context: Option<Ctx>,
     hunks: usize,
     added: usize,
     modes: Modes,
@@ -1121,8 +1446,12 @@ struct Hunk {
     /// A `\ No newline` marker ended this side; no more of its lines may follow.
     closed_old: bool,
     closed_new: bool,
-    /// The hunk starts at line 1, so lexing from it starts in code.
-    start_known: bool,
+    /// Every new-side line so far equals the context file at its claimed
+    /// position, and that file lexed without doubt.
+    ctx_ok: bool,
+    /// Lines the context file calls test code that would have hit a rule:
+    /// (line, whether this hunk's own markers also call it test, hits).
+    deferred: Vec<Deferred>,
 }
 
 struct Scanner<'a> {
@@ -1139,8 +1468,14 @@ struct Scanner<'a> {
     file: Option<FileState>,
     hunk: Option<Hunk>,
     outside: Outside,
-    context_memo: std::collections::HashMap<String, Option<Ranges>>,
+    context_memo: std::collections::HashMap<String, Option<Ctx>>,
     context_bytes: usize,
+    /// `Cargo.toml` files the diff itself creates or changes.
+    diff_manifests: BTreeSet<String>,
+    /// Include targets named by added Rust lines: (including file, target).
+    includes: Vec<(String, Option<String>)>,
+    /// Rust files whose added lines were scanned.
+    scanned_rust: BTreeSet<String>,
     stop: bool,
 }
 
@@ -1190,6 +1525,16 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
         outside: Outside::Fresh,
         context_memo: std::collections::HashMap::new(),
         context_bytes: 0,
+        diff_manifests: patch
+            .lines()
+            .filter_map(|l| l.strip_prefix("+++ "))
+            .filter_map(|r| match header_path(r, true) {
+                HeaderPath::Path(p) if p == "Cargo.toml" || p.ends_with("/Cargo.toml") => Some(p),
+                _ => None,
+            })
+            .collect(),
+        includes: Vec::new(),
+        scanned_rust: BTreeSet::new(),
         stop: false,
     };
     for (n, line) in patch.lines().enumerate() {
@@ -1223,6 +1568,7 @@ pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
         if s.files_total == 0 {
             s.structural.insert("not_a_diff");
         }
+        s.resolve_includes();
     }
     s.report()
 }
@@ -1330,7 +1676,19 @@ impl Scanner<'_> {
             self.bad("unsupported_format");
         } else {
             match self.outside {
-                Outside::Fresh => {}
+                Outside::Fresh => {
+                    // GNU patch skips leading blanks and `X` and applies an
+                    // indented patch; nothing here may look like one.
+                    let t = line.trim_start_matches([' ', '\t', 'X']);
+                    if ["--- ", "+++ ", "@@", "*** ", "***************", "Index:"]
+                        .iter()
+                        .any(|p| t.starts_with(p))
+                        || is_gnu_hunk_start(t)
+                        || !mail_header_is_plain(line)
+                    {
+                        self.bad("unsupported_format");
+                    }
+                }
                 Outside::Signature => self.outside = Outside::Between,
                 Outside::Between => {
                     if line == "-- " {
@@ -1748,21 +2106,114 @@ impl Scanner<'_> {
         }
         let language = path.as_deref().map_or(Language::Unsupported, language_of);
         f.language = Some(language);
-        f.test_file = self.opts.exclude_test_files
-            && path.as_deref().is_some_and(|p| is_test_path(p, language));
+        if path.is_some() && !safe {
+            // Appliers refuse such a path; it is judged, never exempted.
+            self.soft.insert("invalid_path");
+        }
+        // A build script runs at build time, whatever its lines say.
+        let is_build_script = |p: &Option<String>| {
+            p.as_deref()
+                .is_some_and(|p| p == "build.rs" || p.ends_with("/build.rs"))
+        };
+        if is_build_script(&path) || is_build_script(&f.old_path) {
+            self.soft.insert("code_include");
+        }
+        let exclude = self.opts.exclude_test_files;
+        let wants_test = exclude && path.is_some() && safe;
         let wants_context =
             language == Language::Rust && safe && !f.symlink && !f.submodule && !f.deleted;
+        let path_for_test = path.clone();
         if let (true, Some(p)) = (wants_context, path) {
-            let ranges = self.context_ranges(&p);
+            let ranges = self.context_file(&p);
             if let Some(f) = &mut self.file {
-                f.context_ranges = ranges;
+                f.context = ranges;
             }
+        }
+        if let (true, Some(p)) = (wants_test, path_for_test) {
+            let is_test = self.is_test_file(&p, language);
+            if let Some(f) = &mut self.file {
+                f.test_file = is_test;
+            }
+        }
+    }
+
+    /// An include is judged only when it names a Rust file this diff
+    /// scanned; anything else brings in code the scan never read.
+    fn resolve_includes(&mut self) {
+        let unresolved = self.includes.iter().any(|(from, target)| {
+            let Some(t) = target else { return true };
+            if t.starts_with('/') || t.split('/').any(|seg| matches!(seg, ".." | "." | "")) {
+                return true;
+            }
+            let dir = from.rsplit_once('/').map_or("", |(d, _)| d);
+            let stem = from
+                .rsplit('/')
+                .next()
+                .unwrap_or(from)
+                .trim_end_matches(".rs");
+            let join = |d: &str| {
+                if d.is_empty() {
+                    t.clone()
+                } else {
+                    format!("{d}/{t}")
+                }
+            };
+            let candidates = [
+                join(dir),
+                join(&if dir.is_empty() {
+                    stem.to_string()
+                } else {
+                    format!("{dir}/{stem}")
+                }),
+            ];
+            !candidates
+                .iter()
+                .any(|c| c.ends_with(".rs") && self.scanned_rust.contains(c))
+        });
+        if unresolved {
+            self.soft.insert("code_include");
+        }
+    }
+
+    /// Settle a [`TestPath`] with what the diff and the context show.
+    fn is_test_file(&mut self, path: &str, language: Language) -> bool {
+        match test_path(path, language) {
+            TestPath::No => false,
+            TestPath::Yes => true,
+            TestPath::IfManifest(manifest) => {
+                self.diff_manifests.contains(&manifest) || self.context_file(&manifest).is_some()
+            }
+            TestPath::IfDeclared(parents, module) => parents.iter().any(|parent| {
+                let Some(ctx) = self.context_file(parent) else {
+                    return false;
+                };
+                if !ctx.settled {
+                    return false;
+                }
+                let declares = |line: &str| {
+                    let code = line.split("//").next().unwrap_or("");
+                    code.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .any(|w| w[0] == "mod" && w[1] == module)
+                        || code
+                            .contains(&format!("\"{}\"", path.rsplit('/').next().unwrap_or(path)))
+                };
+                ctx.ranges.iter().any(|&(a, b)| {
+                    (a..=b).any(|n| {
+                        usize::try_from(n - 1)
+                            .ok()
+                            .and_then(|i| ctx.lines.get(i))
+                            .is_some_and(|l| declares(l))
+                    })
+                })
+            }),
         }
     }
 
     /// Test regions of a named file's new side, read once per path and
     /// within the total context budget.
-    fn context_ranges(&mut self, path: &str) -> Option<Ranges> {
+    fn context_file(&mut self, path: &str) -> Option<Ctx> {
         let read = self.env.context?;
         if let Some(hit) = self.context_memo.get(path) {
             return hit.clone();
@@ -1778,8 +2229,14 @@ impl Scanner<'_> {
                 return None;
             }
         }
-        let ranges =
-            text.map(|t| std::rc::Rc::new(test_ranges(&t, test_markers(self.opts.ruleset))));
+        let ranges = text.map(|t| {
+            let (ranges, settled) = test_ranges(&t);
+            std::rc::Rc::new(ContextFile {
+                lines: t.lines().map(str::to_string).collect(),
+                ranges,
+                settled,
+            })
+        });
         self.context_memo.insert(path.to_string(), ranges.clone());
         ranges
     }
@@ -1811,9 +2268,7 @@ impl Scanner<'_> {
         if status == "unsupported" && f.added > 0 {
             self.soft.insert("unsupported_language");
         }
-        if status == "test_file" {
-            self.notes.insert("test_file_excluded");
-        }
+
         if language.is_code() && !f.deleted {
             // Code that arrives without added lines to read.
             if f.symlink {
@@ -1822,7 +2277,7 @@ impl Scanner<'_> {
             if f.rename_from.is_some() || f.copy_from.is_some() {
                 let old = f.old_path.as_deref().unwrap_or("");
                 let old_language = language_of(old);
-                let was_test = self.opts.exclude_test_files && is_test_path(old, old_language);
+                let was_test = self.opts.exclude_test_files && self.is_test_file(old, old_language);
                 if old_language != language
                     || (f.hunks == 0 && f.similarity != Some(100))
                     || (was_test && !f.test_file)
@@ -1856,11 +2311,25 @@ impl Scanner<'_> {
             self.bad("hunk_without_file");
             return;
         }
-        let Some((new_start, old_count, new_count)) = parse_hunk_header(line) else {
+        let Some((old_start, new_start, old_count, new_count)) = parse_hunk_header(line) else {
             self.bad("malformed_hunk_header");
             return;
         };
         self.finalize_file();
+        // A real new file is one `-0,0 +1,N` hunk. Its start numbers are
+        // otherwise never evidence of position.
+        if let Some(f) = &self.file {
+            if matches!(f.minus, Some(HeaderPath::DevNull))
+                && (f.hunks > 0
+                    || old_start != 0
+                    || old_count != 0
+                    || new_start != 1
+                    || new_count == 0)
+            {
+                self.bad("new_file_hunk_shape");
+                return;
+            }
+        }
         if let Some(f) = &mut self.file {
             if f.binary {
                 self.structural.insert("text_hunk_in_binary_section");
@@ -1871,7 +2340,14 @@ impl Scanner<'_> {
             f.phase = Phase::Hunks;
             f.hunks += 1;
             f.regions = TestRegions::default();
+            f.py = PyLex::default();
+            f.toml = TomlState::default();
         }
+        let ctx_ok = self
+            .file
+            .as_ref()
+            .and_then(|f| f.context.as_ref())
+            .is_some_and(|c| c.settled);
         self.hunk = Some(Hunk {
             old_rem: old_count,
             new_rem: new_count,
@@ -1882,12 +2358,35 @@ impl Scanner<'_> {
             prev: 0,
             closed_old: false,
             closed_new: false,
-            start_known: new_start <= 1,
+            ctx_ok,
+            deferred: Vec::new(),
         });
     }
 
     fn end_hunk(&mut self) {
-        let Some(h) = self.hunk.take() else { return };
+        let Some(mut h) = self.hunk.take() else {
+            return;
+        };
+        // Hits the context file hid stay hidden only if the hunk matched it.
+        let deferred = std::mem::take(&mut h.deferred);
+        if h.ctx_ok && !deferred.is_empty() {
+            self.soft.insert(TEST_PATH_HIT);
+        } else if !h.ctx_ok {
+            let label = self
+                .file
+                .as_ref()
+                .map(|f| f.label.clone())
+                .unwrap_or_default();
+            for (line, by_hunk, hits) in deferred {
+                if by_hunk {
+                    self.soft.insert("test_region_unverified");
+                } else {
+                    for (rule, message) in hits {
+                        self.push_finding(label.clone(), line, rule, message);
+                    }
+                }
+            }
+        }
         if self.opts.ruleset != Ruleset::BugScanTuned || h.removed_guards <= h.added_guards {
             return;
         }
@@ -1897,7 +2396,11 @@ impl Scanner<'_> {
             Some(Language::Python) => RULE_REMOVED_GUARD_PY,
             _ => return,
         };
-        if f.test_file || f.submodule {
+        if f.submodule {
+            return;
+        }
+        if f.test_file {
+            self.soft.insert(TEST_PATH_HIT);
             return;
         }
         let line = h.first_removal_line.unwrap_or(h.new_line);
@@ -1918,33 +2421,60 @@ impl Scanner<'_> {
         });
     }
 
-    /// Whether a new-side line is test code: by the named file's own text
-    /// when context was read, else by the markers this hunk shows.
-    /// The second value is true when only this hunk's markers say so and the
-    /// hunk does not start at line 1: it may begin inside a string or
-    /// comment, so its reading of the markers cannot be checked.
-    fn in_tests(&mut self, text: &str, line_no: u64) -> (bool, bool) {
-        let markers = test_markers(self.opts.ruleset);
-        let start_known = self.hunk.as_ref().is_some_and(|h| h.start_known);
+    /// Python new-side line bookkeeping: string state for non-ASCII code,
+    /// and the coding cookie on lines 1 and 2. True when the line has
+    /// non-ASCII characters in code.
+    fn python_line(&mut self, text: &str, line_no: u64) -> bool {
         let Some(f) = &mut self.file else {
-            return (false, false);
+            return false;
+        };
+        if f.language != Some(Language::Python) {
+            return false;
+        }
+        let (st, non_ascii) = py_lex_line(f.py, text);
+        f.py = st;
+        if line_no <= 2 && !python_cookie_is_safe(text) {
+            self.soft.insert("python_source_encoding");
+        }
+        non_ascii
+    }
+
+    /// Whether a new-side line is test code: (by the context file, if one
+    /// was read; by this hunk's own markers). Also checks the line against
+    /// the context file at its claimed position.
+    fn in_tests(&mut self, text: &str, line_no: u64) -> (Option<bool>, bool) {
+        let Some(f) = &mut self.file else {
+            return (None, false);
         };
         if f.language != Some(Language::Rust) {
-            return (false, false);
+            return (None, false);
         }
-        let by_hunk = f.regions.line(text, markers);
-        match &f.context_ranges {
-            Some(ranges) => (
-                ranges.iter().any(|&(a, b)| a <= line_no && line_no <= b),
-                false,
-            ),
-            None => (by_hunk, by_hunk && !start_known),
+        let by_hunk = f.regions.line(text);
+        let Some(ctx) = &f.context else {
+            return (None, by_hunk);
+        };
+        let at = usize::try_from(line_no.saturating_sub(1)).unwrap_or(usize::MAX);
+        if ctx.lines.get(at).map(String::as_str) != Some(text) {
+            if let Some(h) = &mut self.hunk {
+                h.ctx_ok = false;
+            }
         }
+        let by_ctx = ctx
+            .ranges
+            .iter()
+            .any(|&(a, b)| a <= line_no && line_no <= b);
+        (Some(by_ctx), by_hunk)
     }
 
     fn context_line(&mut self, text: &str) {
+        if let Some(f) = &mut self.file {
+            if is_manifest(&f.label) {
+                manifest_line(&mut f.toml, text);
+            }
+        }
         let line_no = self.hunk.as_ref().map_or(0, |h| h.new_line);
         let _ = self.in_tests(text, line_no);
+        self.python_line(text, line_no);
         if let Some(h) = &mut self.hunk {
             h.old_rem -= 1;
             h.new_rem -= 1;
@@ -1953,6 +2483,11 @@ impl Scanner<'_> {
     }
 
     fn removed_line(&mut self, text: &str) {
+        if let Some(f) = &mut self.file {
+            if is_manifest(&f.label) && manifest_line(&mut f.toml, text) {
+                self.soft.insert("code_include");
+            }
+        }
         let guards = self.guard_count(text);
         if let Some(h) = &mut self.hunk {
             h.old_rem -= 1;
@@ -1993,29 +2528,74 @@ impl Scanner<'_> {
             self.bad("too_many_added_lines");
             return;
         }
-        let (in_tests, unverified) = self.in_tests(text, line_no);
+        let (by_ctx, by_hunk) = self.in_tests(text, line_no);
+        let py_non_ascii = self.python_line(text, line_no);
         let Some(f) = &mut self.file else { return };
         f.added += 1;
         let language = f.language.unwrap_or(Language::Unsupported);
+        if is_manifest(&f.label) {
+            if manifest_line(&mut f.toml, text) {
+                self.soft.insert("code_include");
+            }
+            return;
+        }
+        if language == Language::Rust && !text.trim_start().starts_with("//") {
+            if let Some(target) = rust_include(text) {
+                let from = f.label.clone();
+                self.includes.push((from, target));
+            }
+        }
+        let Some(f) = &mut self.file else { return };
         let lang = match language {
             Language::Rust => Lang::Rust,
             Language::Python => Lang::Python,
             Language::NonCode | Language::Unsupported => return,
         };
-        if f.submodule || f.binary || f.test_file {
+        if f.submodule || f.binary {
             return;
         }
+        let test_file = f.test_file;
         let label = f.label.clone();
         let hits = self.hits(lang, text, line_no);
-        if in_tests {
-            // Test code is not judged, but a test region this hunk alone
-            // vouches for cannot hide a hit: that is unknown, not clear.
-            if unverified && !hits.is_empty() {
-                self.soft.insert("test_region_unverified");
+        if py_non_ascii {
+            // Python folds identifiers with NFKC: it reads this code
+            // differently from the rules.
+            self.soft.insert("python_non_ascii_code");
+        }
+        if lang == Lang::Rust {
+            self.scanned_rust.insert(label.clone());
+        }
+        // Test code is scanned like any other line.
+        self.scanned_lines += 1;
+        if test_file {
+            // An exemption never makes clear: a hit in it is unknown.
+            if !hits.is_empty() {
+                self.soft.insert(TEST_PATH_HIT);
             }
             return;
         }
-        self.scanned_lines += 1;
+        match by_ctx {
+            // The context file calls it test code: a hit there is unknown
+            // once the whole hunk is shown to match that file, and is judged
+            // as code if it does not (see `end_hunk`).
+            Some(true) => {
+                if !hits.is_empty() {
+                    if let Some(h) = &mut self.hunk {
+                        h.deferred.push((line_no, by_hunk, hits));
+                    }
+                }
+                return;
+            }
+            // No context: a test region read from the diff alone is never
+            // trusted to hide a hit.
+            None if by_hunk => {
+                if !hits.is_empty() {
+                    self.soft.insert("test_region_unverified");
+                }
+                return;
+            }
+            Some(false) | None => {}
+        }
         for (rule, message) in hits {
             self.push_finding(label.clone(), line_no, rule, message);
         }
@@ -2054,13 +2634,6 @@ impl Scanner<'_> {
     }
 }
 
-fn test_markers(ruleset: Ruleset) -> &'static [&'static str] {
-    match ruleset {
-        Ruleset::BugScan => &["mod tests {"],
-        Ruleset::BugScanTuned => &["#[cfg(test)]", "mod tests {"],
-    }
-}
-
 /// `\ No newline at end of file` (or another tool's wording): a backslash,
 /// a space, then letters and spaces only, so no code can hide in it.
 fn is_no_newline_marker(line: &str) -> bool {
@@ -2073,7 +2646,7 @@ fn is_no_newline_marker(line: &str) -> bool {
 
 /// `@@ -a[,b] +c[,d] @@[ section]` → (c, b, d). Starts and counts above
 /// [`MAX_HUNK_NUMBER`] are refused, so no line arithmetic can overflow.
-fn parse_hunk_header(line: &str) -> Option<(u64, usize, usize)> {
+fn parse_hunk_header(line: &str) -> Option<(u64, u64, usize, usize)> {
     let rest = line.strip_prefix("@@ -")?;
     let end = rest.find(" @@")?;
     let (old, new) = rest[..end].split_once(" +")?;
@@ -2094,9 +2667,10 @@ fn parse_hunk_header(line: &str) -> Option<(u64, usize, usize)> {
         start.checked_add(count)?;
         Some((start, count))
     };
-    let (_, old_count) = range(old)?;
+    let (old_start, old_count) = range(old)?;
     let (new_start, new_count) = range(new)?;
     Some((
+        old_start,
         new_start,
         usize::try_from(old_count).ok()?,
         usize::try_from(new_count).ok()?,

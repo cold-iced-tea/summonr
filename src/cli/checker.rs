@@ -15,8 +15,10 @@
 //! No core, grant, network or model is involved. The diff is never applied.
 //! `--repo DIR` is optional context and must be the post-change tree (the
 //! checkout with the diff applied): the checker may read, read-only, only
-//! the Rust files the diff names, once each, and only through safe relative
-//! paths with no symlink anywhere along them.
+//! the Rust files the diff names, the parent modules of Rust files named
+//! like tests, and crate `Cargo.toml` files, once each, and only through
+//! safe relative paths with no symlink anywhere along them. A context file
+//! counts only where the hunks match it line for line.
 
 use crate::grammar::Op;
 use serde_json::{json, Value};

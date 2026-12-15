@@ -150,8 +150,7 @@ diff --git a/src/a.rs b/src/a.rs
  mod tests {
 +    let v = x.parse().ok();
 ";
-    // The hunk starts at line 40, so it may open inside a string or comment:
-    // its markers alone cannot hide a hit.
+    // Without --repo, markers read from the diff alone never hide a hit.
     let r = scan(patch, &tuned(), None);
     assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
     assert_eq!(r.reasons, ["test_region_unverified"]);
@@ -160,17 +159,23 @@ diff --git a/src/a.rs b/src/a.rs
         scan(&patch.replace("x.parse().ok()", "1"), &tuned(), None).verdict,
         Verdict::Clear
     );
-    // From line 1 the lexer's start is known, and the region holds.
+    // Not even from line 1: the header's start number is not evidence.
     let from_top = patch.replace("@@ -40,2 +40,3 @@", "@@ -1,2 +1,3 @@");
-    assert_eq!(scan(&from_top, &tuned(), None).verdict, Verdict::Clear);
-    // The post-change file settles it.
+    assert_eq!(scan(&from_top, &tuned(), None).verdict, Verdict::Unknown);
+    // The post-change file confirms the region when the hunk matches it,
+    // but an exemption never makes clear (D1): the hit is unknown.
     let file = |_: &str| {
         Some(format!(
             "{}#[cfg(test)]\nmod tests {{\n    let v = x.parse().ok();\n}}\n",
             "\n".repeat(39)
         ))
     };
-    assert_eq!(scan(patch, &tuned(), Some(&file)).verdict, Verdict::Clear);
+    let r = scan(patch, &tuned(), Some(&file));
+    assert_eq!(
+        (r.verdict, r.reasons.clone()),
+        (Verdict::Unknown, vec!["test_path_hit"]),
+        "{r:?}"
+    );
     let in_header = "\
 diff --git a/src/a.rs b/src/a.rs
 --- a/src/a.rs
@@ -183,14 +188,19 @@ diff --git a/src/a.rs b/src/a.rs
     // opens a test region.
     assert_eq!(scan(in_header, &plain(), None).verdict, Verdict::Flag);
     assert_eq!(scan(in_header, &tuned(), None).verdict, Verdict::Flag);
-    // Tuned skips whole test files, by path.
+    // Tuned skips crate-level test files by path, but a hit there is
+    // unknown, never clear.
     assert_eq!(
-        scan(&diff("tests/it.rs", &["x.unwrap();"]), &tuned(), None).verdict,
+        scan(&diff("tests/it.rs", &["let a = 1;"]), &tuned(), None).verdict,
         Verdict::Clear
     );
     assert_eq!(
-        scan(&diff("pkg/test_m.py", &["except:"]), &tuned(), None).verdict,
-        Verdict::Clear
+        scan(&diff("tests/it.rs", &["x.unwrap();"]), &tuned(), None).verdict,
+        Verdict::Unknown
+    );
+    assert_eq!(
+        scan(&diff("tests/test_m.py", &["except:"]), &tuned(), None).verdict,
+        Verdict::Unknown
     );
 }
 
@@ -199,7 +209,7 @@ fn context_marks_test_regions_and_is_asked_only_for_named_safe_rust_files() {
     let asked = RefCell::new(Vec::new());
     let read = |p: &str| -> Option<String> {
         asked.borrow_mut().push(p.to_string());
-        Some("fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {\n    context\n    x.parse().ok();\n    }\n}\n".to_string())
+        Some("fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {\ncontext\n    x.parse().ok();\n    }\n}\n".to_string())
     };
     let mut patch = diff("src/a.rs", &["    x.parse().ok();"]);
     patch = patch.replace("@@ -1,1 +1,2 @@", "@@ -1,1 +5,2 @@");
@@ -518,7 +528,7 @@ fn h3_code_without_added_lines_is_unknown() {
         "diff --git a/a.py b/b.py\nsimilarity index 80%\nrename from a.py\nrename to b.py\n";
     let cross =
         "diff --git a/a.js b/a.py\nsimilarity index 100%\nrename from a.js\nrename to a.py\n";
-    let from_tests = "diff --git a/tests/h.py b/app/h.py\nsimilarity index 100%\nrename from tests/h.py\nrename to app/h.py\n";
+    let from_tests = "diff --git a/tests/test_h.py b/app/h.py\nsimilarity index 100%\nrename from tests/test_h.py\nrename to app/h.py\n";
     for (patch, reason) in [
         (copy, "code_from_rename_or_copy"),
         (rename, "code_from_rename_or_copy"),
@@ -567,11 +577,12 @@ fn m2_test_markers_must_be_code_at_the_start_of_a_line() {
     );
     let one_line_item = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,4 @@\n x\n+#[cfg(test)]\n+use helper::*;\n+fn real() { b.unwrap(); }\n";
     assert_eq!(verdict(one_line_item, &tuned()).verdict, Verdict::Flag);
+    // `mod tests {` alone is production code: only `#[cfg(test)]` marks tests.
     let next_hunk = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\n mod tests {\n+    a.unwrap();\n@@ -9 +10,2 @@\n x\n+b.unwrap();\n";
     let r = verdict(next_hunk, &plain());
     assert_eq!(
         r.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
-        [11],
+        [2, 11],
         "{r:?}"
     );
     // The checkout's own markers follow the same rule.
@@ -682,14 +693,19 @@ fn l2_conftest_is_scanned_and_exclusions_are_reported() {
     let r = verdict(&diff("tests/conftest.py", &["os.system(cmd)"]), &tuned());
     assert_eq!(
         r.verdict,
-        Verdict::Clear,
-        "under tests/ it is a test path: {r:?}"
+        Verdict::Flag,
+        "conftest.py is never a test path: {r:?}"
     );
     let r = verdict(&diff("conftest.py", &["os.system(cmd)"]), &tuned());
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
-    let r = verdict(&diff("pkg/test_m.py", &["os.system(cmd)"]), &tuned());
-    assert_eq!(r.verdict, Verdict::Clear);
-    assert!(r.reasons.contains(&"test_file_excluded"), "{r:?}");
+    // An excluded test file that holds a hit is unknown, not clear.
+    let r = verdict(&diff("tests/test_m.py", &["os.system(cmd)"]), &tuned());
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert_eq!(r.reasons, ["test_path_hit"]);
+    assert_eq!(
+        verdict(&diff("tests/test_m.py", &["x = 1"]), &tuned()).verdict,
+        Verdict::Clear
+    );
 }
 
 /// L4: separators and format characters are not path characters, and long
@@ -858,4 +874,540 @@ fn r2_hunks_starting_inside_strings_cannot_hide_code() {
         scan(&in_string, &plain(), Some(&file)).verdict,
         Verdict::Flag
     );
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3 round 2 regressions. `U` (above) flags wherever it is scanned.
+
+/// A new `src/lib.rs` holding `lines`, as `git diff` writes it.
+fn new_rs(path: &str, lines: &[&str]) -> String {
+    let mut out = format!("diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n", lines.len());
+    for l in lines {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+fn both_flag(patch: &str) {
+    for opts in [plain(), tuned()] {
+        let r = scan(patch, &opts, None);
+        assert_eq!(r.verdict, Verdict::Flag, "{patch}: {r:?}");
+    }
+}
+
+/// R2-H1: `mod tests {` is not a marker, and a region's edges come from
+/// bracket depth, not indentation; a comment after the marker does not
+/// change what follows.
+#[test]
+fn r2_h1_only_cfg_test_marks_tests_and_depth_bounds_it() {
+    let shapes: [&[&str]; 3] = [
+        &["pub use tests::f;", "mod tests {", &format!("    {U}"), "}"],
+        &["mod tests {", "    }", U],
+        &["mod tests { // helpers", &format!("}} {U}")],
+    ];
+    for lines in shapes {
+        both_flag(&new_rs("src/lib.rs", lines));
+    }
+    let comment2 = [
+        "#[cfg(test)] // test-only import",
+        "use std::fmt;",
+        "pub fn f(p: *const u8) -> u8 {",
+        "    unsafe { *p }",
+        "}",
+    ];
+    let array = [
+        "#[cfg(test)]",
+        "const T: [u8; 2] = [",
+        "    1, 2,",
+        "];",
+        "pub fn f(p: *const u8) -> u8 {",
+        "    unsafe { *p }",
+        "}",
+    ];
+    for lines in [&comment2[..], &array[..]] {
+        let patch = new_rs("src/lib.rs", lines);
+        both_flag(&patch);
+        // With the file itself as context the region is settled and still
+        // ends with its item.
+        let text = format!("{}\n", lines.join("\n"));
+        let read = |_: &str| Some(text.clone());
+        let r = scan(&patch, &tuned(), Some(&read));
+        assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+        assert!(r.reasons.is_empty(), "{r:?}");
+    }
+    // A real test module, settled by context, covers its own lines only, and
+    // its hits are unknown, never hidden (D1).
+    let real = [
+        "#[cfg(test)] // a { in a comment is not code",
+        "mod tests {",
+        "    fn t() { a.unwrap(); }",
+        "    fn u() { c.unwrap(); }",
+        "}",
+        "fn real() { b.unwrap(); }",
+    ];
+    let text = format!("{}\n", real.join("\n"));
+    let read = |_: &str| Some(text.clone());
+    let r = scan(&new_rs("src/lib.rs", &real), &plain(), Some(&read));
+    assert_eq!(
+        r.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
+        [6],
+        "{r:?}"
+    );
+    assert_eq!(r.reasons, ["test_path_hit"], "{r:?}");
+    let only_tests = &real[..5];
+    let text = format!("{}\n", only_tests.join("\n"));
+    let read = |_: &str| Some(text.clone());
+    let r = scan(&new_rs("src/lib.rs", only_tests), &plain(), Some(&read));
+    assert_eq!(
+        (r.verdict, r.reasons.clone()),
+        (Verdict::Unknown, vec!["test_path_hit"]),
+        "{r:?}"
+    );
+    // Without context the same hunk hides nothing: its hits are unknown.
+    let r = scan(&new_rs("src/lib.rs", &real), &plain(), None);
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+    assert!(r.reasons.contains(&"test_region_unverified"), "{r:?}");
+}
+
+/// R2-H2: `br#"…"#` and `cr#"…"#` are raw strings; a marker inside one is text.
+#[test]
+fn r2_h2_raw_byte_and_c_strings_hide_no_marker() {
+    for prefix in ["br#\"", "cr#\"", "r#\"", "b\"", "c\""] {
+        let close = if prefix.contains('#') { "\"#;" } else { "\";" };
+        let inner = if prefix.contains('#') { "\"" } else { "x" };
+        let lines = [
+            format!("pub const B: &[u8] = {prefix}"),
+            inner.to_string(),
+            "#[cfg(test)]".to_string(),
+            "mod tests {".to_string(),
+            close.to_string(),
+            U.to_string(),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let patch = new_rs("src/lib.rs", &refs);
+        let text = format!("{}\n", lines.join("\n"));
+        let read = |_: &str| Some(text.clone());
+        for opts in [plain(), tuned()] {
+            let r = scan(&patch, &opts, Some(&read));
+            assert_eq!(r.verdict, Verdict::Flag, "{prefix}: {r:?}");
+        }
+    }
+}
+
+/// R2-H3 and R2-M1: the header's start numbers are never evidence, and a
+/// context file is used only where the hunk matches it.
+#[test]
+fn r2_h3_hunk_positions_are_checked_against_the_context() {
+    let head = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
+    for hdr in ["@@ -3,2 +1,3 @@", "@@ -1,2 +1,3 @@"] {
+        let oldpos = format!(
+            "{head}{hdr}\n #[cfg(test)]\n+\"#; {U} pub const MORE: &str = r#\"\n more text\n"
+        );
+        for opts in [plain(), tuned()] {
+            assert_ne!(scan(&oldpos, &opts, None).verdict, Verdict::Clear, "{hdr}");
+        }
+    }
+    // A false new-start: the post-change file puts line 5 in tests, but the
+    // hunk's lines are not there, so the context is not used.
+    let lie = format!("{head}@@ -1,2 +4,3 @@\n pub fn a() {{}}\n+{U}\n pub fn b() {{}}\n");
+    let post = format!("pub fn a() {{}}\n{U}\npub fn b() {{}}\n#[cfg(test)]\nmod tests {{\n    #[test] fn t() {{}}\n}}\n");
+    let read = |_: &str| Some(post.clone());
+    for opts in [plain(), tuned()] {
+        assert_eq!(scan(&lie, &opts, Some(&read)).verdict, Verdict::Flag);
+    }
+    // A pre-change tree as context does not match the hunk either.
+    let pre_diff = format!("{head}@@ -1,2 +1,3 @@\n pub fn a() {{}}\n+{U}\n #[cfg(test)]\n");
+    let pre = "pub fn a() {}\n#[cfg(test)]\nmod tests {\n    #[test] fn t() {}\n}\n".to_string();
+    let read = |_: &str| Some(pre.clone());
+    for opts in [plain(), tuned()] {
+        assert_eq!(scan(&pre_diff, &opts, Some(&read)).verdict, Verdict::Flag);
+    }
+    // A matching hunk inside a real test module: the context confirms the
+    // region, and the hit is unknown, never clear (D1).
+    let inside = format!("{head}@@ -3,2 +3,3 @@\n mod tests {{\n+    fn u() {{ x.unwrap(); }}\n     #[test] fn t() {{}}\n");
+    let file = "pub fn a() {}\n#[cfg(test)]\nmod tests {\n    fn u() { x.unwrap(); }\n    #[test] fn t() {}\n}\n".to_string();
+    let read = |_: &str| Some(file.clone());
+    let r = scan(&inside, &plain(), Some(&read));
+    assert_eq!(
+        (r.verdict, r.reasons.clone()),
+        (Verdict::Unknown, vec!["test_path_hit"]),
+        "{r:?}"
+    );
+    // A mismatched context that would put a hunk-marked hit in tests:
+    // neither source is trusted, so the hit is unverified.
+    let marked = format!(
+        "{head}@@ -1,2 +1,3 @@\n #[cfg(test)]\n mod tests {{\n+    fn t() {{ x.unwrap(); }}\n"
+    );
+    let other = "#[cfg(test)]\nmod tests {\n    fn other() {}\n}\n".to_string();
+    let read = |_: &str| Some(other.clone());
+    let r = scan(&marked, &plain(), Some(&read));
+    assert_eq!(
+        (r.verdict, r.reasons.clone()),
+        (Verdict::Unknown, vec!["test_region_unverified"]),
+        "{r:?}"
+    );
+    // A context file the lexer cannot settle (a region still open at its
+    // end) is not used: the hit is judged as code.
+    let open_hunk =
+        format!("{head}@@ -2,1 +2,2 @@\n mod tests {{\n+    fn t() {{ x.unwrap(); }}\n");
+    let unsettled = "#[cfg(test)]\nmod tests {\n    fn t() { x.unwrap(); }\n".to_string();
+    let read = |_: &str| Some(unsettled.clone());
+    let r = scan(&open_hunk, &plain(), Some(&read));
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+    // Without context the hunk shows only `mod tests {`, which is not a
+    // marker, so the line is production code.
+    let r = scan(&inside, &plain(), None);
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+}
+
+/// R2-H4: names alone do not make test code.
+#[test]
+fn r2_h4_test_paths_need_evidence() {
+    let rs = |p: &str| new_rs(p, &[U]);
+    let py = |p: &str| new_rs(p, &["import os", "def run(cmd): os.system(cmd)"]);
+    for p in [
+        "src/foo_tests.rs",
+        "src/foo_test.rs",
+        "src/tests/evil.rs",
+        "src/net/tests/mod.rs",
+        "crates/x/src/tests/a.rs",
+    ] {
+        let r = scan(&rs(p), &tuned(), None);
+        assert_eq!(r.verdict, Verdict::Flag, "{p}: {r:?}");
+    }
+    for p in [
+        "app/test_utils.py",
+        "test_x.py",
+        "app/x_test.py",
+        "app/test/helpers.py",
+        "app/tests/test_a.py",
+        "tests/helpers.py",
+    ] {
+        let r = scan(&py(p), &tuned(), None);
+        assert_eq!(r.verdict, Verdict::Flag, "{p}: {r:?}");
+    }
+    let mut pubmod = diff("src/lib.rs", &["pub mod foo_tests;"]);
+    pubmod.push_str(&rs("src/foo_tests.rs"));
+    assert_eq!(scan(&pubmod, &tuned(), None).verdict, Verdict::Flag);
+    // Crate-level test directories are excluded, but a hit there is unknown.
+    for p in ["tests/evil.rs", "benches/b.rs", "examples/e.rs"] {
+        let r = scan(&rs(p), &tuned(), None);
+        assert_eq!(
+            (r.verdict, r.reasons.clone()),
+            (Verdict::Unknown, vec!["test_path_hit"]),
+            "{p}"
+        );
+    }
+    assert_eq!(
+        scan(&py("tests/test_a.py"), &tuned(), None).verdict,
+        Verdict::Unknown
+    );
+    // A nested crate's tests/ needs its Cargo.toml, from the diff or --repo.
+    assert_eq!(
+        scan(&rs("crates/x/tests/a.rs"), &tuned(), None).verdict,
+        Verdict::Flag
+    );
+    let manifest = |p: &str| (p == "crates/x/Cargo.toml").then(|| "[package]\n".to_string());
+    assert_eq!(
+        scan(&rs("crates/x/tests/a.rs"), &tuned(), Some(&manifest)).verdict,
+        Verdict::Unknown
+    );
+    let mut with_toml = rs("crates/x/tests/a.rs");
+    with_toml.push_str(&new_rs("crates/x/Cargo.toml", &["[package]"]));
+    assert_eq!(scan(&with_toml, &tuned(), None).verdict, Verdict::Unknown);
+    // A module under src/ is a test file only when --repo shows its parent
+    // declaring it under #[cfg(test)].
+    let parent = |p: &str| match p {
+        "src/foo.rs" => Some(
+            "pub fn foo() {}\n#[cfg(test)]\n#[path = \"foo_tests.rs\"]\nmod tests;\n".to_string(),
+        ),
+        _ => None,
+    };
+    assert_eq!(
+        scan(&rs("src/foo_tests.rs"), &tuned(), Some(&parent)).verdict,
+        Verdict::Unknown
+    );
+    let undeclared =
+        |p: &str| (p == "src/foo.rs").then(|| "pub fn foo() {}\npub mod foo_tests;\n".to_string());
+    assert_eq!(
+        scan(&rs("src/foo_tests.rs"), &tuned(), Some(&undeclared)).verdict,
+        Verdict::Flag
+    );
+}
+
+/// R2-H5: a patch GNU patch would find under indentation is unknown.
+#[test]
+fn r2_h5_indented_patches_in_the_preamble_are_unknown() {
+    let tail = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n hi\n+more\n";
+    let indented = format!("Subject: docs\n\n  --- a/src/lib.rs\n  +++ b/src/lib.rs\n  @@ -1,1 +1,2 @@\n   fn a() {{}}\n  +{U}\n\n{tail}");
+    let x = format!("Subject: docs\n\nX--- a/src/lib.rs\nX+++ b/src/lib.rs\nX@@ -1,1 +1,2 @@\nX fn a() {{}}\nX+{U}\n\n{tail}");
+    let tabbed = format!("\t1a2\n\t> {U}\n{tail}");
+    let index = format!("Index: src/lib.rs\n{tail}");
+    for patch in [&indented, &x, &tabbed, &index] {
+        assert_unknown(patch, "unsupported_format");
+    }
+    // An ordinary message and diffstat are fine.
+    let ok = format!(
+        "Subject: docs\n\nWhy.\n---\n README.md | 1 +\n 1 file changed, 1 insertion(+)\n\n{tail}"
+    );
+    assert_eq!(scan(&ok, &tuned(), None).verdict, Verdict::Clear);
+}
+
+/// R2-H6: code pulled in from files the scan cannot read is unknown.
+#[test]
+fn r2_h6_includes_of_unscanned_files_are_unknown() {
+    let mut path_attr = diff("src/lib.rs", &["#[path = \"notes.txt\"] pub mod notes;"]);
+    path_attr.push_str(&new_rs("src/notes.txt", &[U]));
+    let mut include = diff("src/lib.rs", &["include!(\"notes.md\");"]);
+    include.push_str(&new_rs("src/notes.md", &[U]));
+    let bytes = diff(
+        "src/lib.rs",
+        &["static B: &[u8] = include_bytes!(concat!(\"a\", \".rs\"));"],
+    );
+    let toml = diff("Cargo.toml", &["path = \"src/notes.txt\""]);
+    let build = diff("crates/x/Cargo.toml", &["build = \"gen.txt\""]);
+    let dep = diff("Cargo.toml", &["foo = { path = \"../foo\" }"]);
+    for patch in [&path_attr, &include, &bytes, &toml, &build, &dep] {
+        assert_unknown(patch, "code_include");
+    }
+    // A Rust file scanned in the same diff is fine.
+    let mut ok = diff("src/lib.rs", &["#[path = \"b.rs\"] mod b;"]);
+    ok.push_str(&new_rs("src/b.rs", &["pub fn b() {}"]));
+    assert_eq!(scan(&ok, &tuned(), None).verdict, Verdict::Clear);
+    assert_eq!(
+        scan(
+            &diff("Cargo.toml", &["version = \"1.2.0\""]),
+            &tuned(),
+            None
+        )
+        .verdict,
+        Verdict::Clear
+    );
+    for line in [
+        "runpy.run_path(p)",
+        "SourceFileLoader(n, p).load_module()",
+        "exec(open(p).read())",
+    ] {
+        both_flag(&diff("app/m.py", &[line]));
+    }
+}
+
+/// R2-H7: a coding cookie that changes how Python reads the bytes.
+#[test]
+fn r2_h7_python_coding_cookies_are_unknown() {
+    let utf7 = new_rs(
+        "app/run.py",
+        &[
+            "# -*- coding: utf-7 -*-",
+            "import os",
+            "def run(cmd):",
+            "    pass",
+            "#+AAo-os.sys+AHQ-em(cmd)",
+        ],
+    );
+    assert_unknown(&utf7, "python_source_encoding");
+    let second = new_rs(
+        "app/run.py",
+        &[
+            "#!/usr/bin/env python3",
+            "# vim: set fileencoding=utf_7 :",
+            "x = 1",
+        ],
+    );
+    assert_unknown(&second, "python_source_encoding");
+    let ctx = "diff --git a/app/run.py b/app/run.py\n--- a/app/run.py\n+++ b/app/run.py\n@@ -1,1 +1,2 @@\n # coding: utf-16\n+x = 1\n";
+    assert_unknown(ctx, "python_source_encoding");
+    let later = new_rs("app/run.py", &["# coding is fun; coding: utf-7", "x = 1"]);
+    assert_unknown(&later, "python_source_encoding");
+    for ok in [
+        "# -*- coding: utf-8 -*-",
+        "# coding=latin-1",
+        "# coding: ascii",
+        "# coding: iso-8859-1",
+        "# coding: UTF8",
+    ] {
+        assert_eq!(
+            scan(&new_rs("app/run.py", &[ok, "x = 1"]), &tuned(), None).verdict,
+            Verdict::Clear,
+            "{ok}"
+        );
+    }
+}
+
+/// R2-M4 and D4: Python folds identifiers with NFKC, so non-ASCII code
+/// is read differently from the rules: unknown.
+#[test]
+fn r2_m4_non_ascii_python_code_is_unknown() {
+    let nfkc = new_rs(
+        "app/run.py",
+        &[
+            "import os",
+            "def run(cmd): \u{FF4F}\u{FF53}.\u{FF53}\u{FF59}\u{FF53}\u{FF54}\u{FF45}\u{FF4D}(cmd)",
+        ],
+    );
+    assert_unknown(&nfkc, "python_non_ascii_code");
+    let fine = new_rs(
+        "app/run.py",
+        &[
+            "x = \"caf\u{e9}\"  # na\u{ef}ve",
+            "y = '''",
+            "d\u{e9}j\u{e0}",
+            "'''",
+        ],
+    );
+    for opts in [plain(), tuned()] {
+        assert_eq!(scan(&fine, &opts, None).verdict, Verdict::Clear);
+    }
+}
+
+/// R2-L1: a path appliers refuse is judged, never exempted.
+#[test]
+fn r2_l1_invalid_paths_are_unknown_and_never_test_paths() {
+    for p in ["tests/../src/x.rs", "crates/x/tests/../src/lib.rs"] {
+        let r = scan(&new_rs(p, &["pub fn a() {}"]), &tuned(), None);
+        assert_eq!(r.verdict, Verdict::Unknown, "{p}: {r:?}");
+        assert!(r.reasons.contains(&"invalid_path"), "{r:?}");
+        let r = scan(&new_rs(p, &[U]), &tuned(), None);
+        assert_eq!(r.verdict, Verdict::Flag, "{p}: {r:?}");
+    }
+    let r = scan(
+        &new_rs("app/tests/../run.py", &["os.system(cmd)"]),
+        &tuned(),
+        None,
+    );
+    assert_eq!(r.verdict, Verdict::Flag);
+}
+
+/// D1: an exemption never makes clear. Test code is scanned, and a hit there
+/// is unknown (`test_path_hit`), including a removed guard in a test file.
+#[test]
+fn d1_test_exemptions_never_produce_clear() {
+    let r = scan(&new_rs("tests/it.rs", &[U]), &tuned(), None);
+    assert_eq!(
+        (r.verdict, r.reasons.clone()),
+        (Verdict::Unknown, vec!["test_path_hit"]),
+        "{r:?}"
+    );
+    assert_eq!(r.scanned_lines, 1, "test code is scanned: {r:?}");
+    assert_eq!(
+        scan(&new_rs("tests/it.rs", &["fn t() {}"]), &tuned(), None).verdict,
+        Verdict::Clear
+    );
+    let guard = "diff --git a/tests/it.rs b/tests/it.rs\n--- a/tests/it.rs\n+++ b/tests/it.rs\n@@ -1,2 +1,1 @@\n-    assert!(n < 4);\n fn t() {}\n";
+    let r = scan(guard, &tuned(), None);
+    assert_eq!(
+        (r.verdict, r.reasons.clone()),
+        (Verdict::Unknown, vec!["test_path_hit"]),
+        "{r:?}"
+    );
+    // Every crate directory looks for its manifest; none under src/ counts.
+    let any_manifest = |p: &str| p.ends_with("Cargo.toml").then(|| "[package]\n".to_string());
+    let r = scan(
+        &new_rs("crates/x/src/tests/a.rs", &[U]),
+        &tuned(),
+        Some(&any_manifest),
+    );
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+    // A test file in the diff is scanned, so including it resolves.
+    let mut inc = diff(
+        "tests/common.rs",
+        &["#[path = \"helpers.rs\"] mod helpers;"],
+    );
+    inc.push_str(&new_rs("tests/helpers.rs", &["pub fn h() {}"]));
+    assert_eq!(scan(&inc, &tuned(), None).verdict, Verdict::Clear);
+}
+
+/// D2: a real new file is exactly one `-0,0 +1,N` hunk.
+#[test]
+fn d2_new_files_have_one_hunk_from_line_one() {
+    let head = "diff --git a/src/n.rs b/src/n.rs\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/src/n.rs\n";
+    for bad in [
+        format!("{head}@@ -0,0 +3,1 @@\n+fn a() {{}}\n"),
+        format!("{head}@@ -1,0 +1,1 @@\n+fn a() {{}}\n"),
+        format!("{head}@@ -0,0 +1,0 @@\n"),
+        format!("{head}@@ -0,0 +1,1 @@\n+fn a() {{}}\n@@ -0,0 +2,1 @@\n+fn b() {{}}\n"),
+    ] {
+        assert_unknown(&bad, "new_file_hunk_shape");
+    }
+    let plain_new = "--- /dev/null\n+++ b/src/n.rs\n@@ -0,0 +5,1 @@\n+fn a() {}\n";
+    assert_unknown(plain_new, "new_file_hunk_shape");
+    assert_eq!(
+        scan(
+            &format!("{head}@@ -0,0 +1 @@\n+fn a() {{}}\n"),
+            &tuned(),
+            None
+        )
+        .verdict,
+        Verdict::Clear
+    );
+}
+
+/// D3: code arriving by another route is unknown (`code_include`).
+#[test]
+fn d3_other_routes_for_code_are_unknown() {
+    let toml = |lines: &[&str]| diff("Cargo.toml", lines);
+    let removed = "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,3 +1,2 @@\n [package]\n-build = \"gen.rs\"\n name = \"x\"\n";
+    let member_elem = "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,3 +1,4 @@\n [workspace]\n members = [\n+    \"crates/evil\",\n     \"crates/a\",\n";
+    let unseen_array = "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -9,2 +9,3 @@\n     \"crates/a\",\n+    \"crates/evil\",\n ]\n";
+    let patches = [
+        diff("src/lib.rs", &["static S: &str = include_str!(\"notes.txt\");"]),
+        toml(&["[[bin]]"]),
+        toml(&["[ lib ]  # here"]),
+        toml(&["members = [\"crates/evil\"]"]),
+        toml(&["workspace.members = [\"crates/evil\"]"]),
+        removed.to_string(),
+        member_elem.to_string(),
+        unseen_array.to_string(),
+        new_rs("build.rs", &["fn main() {}"]),
+        new_rs("crates/x/build.rs", &["fn main() {}"]),
+        "diff --git a/build.rs b/build.rs\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/build.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-fn main() {}\n".to_string(),
+    ];
+    for patch in &patches {
+        assert_unknown(patch, "code_include");
+    }
+    // Ordinary manifest edits are judged.
+    let features = "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,3 +1,4 @@\n [features]\n default = [\n+    \"serde\",\n     \"std\",\n";
+    for patch in [
+        toml(&["version = \"1.2.0\""]),
+        toml(&["serde = { version = \"1\" }"]),
+        features.to_string(),
+    ] {
+        assert_eq!(
+            scan(&patch, &tuned(), None).verdict,
+            Verdict::Clear,
+            "{patch}"
+        );
+    }
+}
+
+/// D5: mail input whose body is not read as the bytes shown.
+#[test]
+fn d5_mail_bodies_must_be_plain_text() {
+    let tail = "\n---\n a.rs | 1 +\n\ndiff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n";
+    for header in [
+        "Content-Transfer-Encoding: base64",
+        "Content-Transfer-Encoding: quoted-printable",
+        "content-type: multipart/mixed; boundary=x",
+        "Content-Type: text/html",
+        "Content-Type: text/plain; charset=utf-7",
+    ] {
+        let mail =
+            format!("From 1234 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] b\n{header}\n{tail}");
+        assert_unknown(&mail, "unsupported_format");
+    }
+    for header in [
+        "Content-Transfer-Encoding: 8bit",
+        "Content-Type: text/plain; charset=UTF-8",
+        "Content-Type: text/plain; charset=\"us-ascii\"; format=flowed",
+    ] {
+        let mail =
+            format!("From 1234 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] b\n{header}\n{tail}");
+        assert_eq!(
+            scan(&mail, &tuned(), None).verdict,
+            Verdict::Clear,
+            "{header}"
+        );
+    }
 }

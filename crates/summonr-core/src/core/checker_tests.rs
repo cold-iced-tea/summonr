@@ -195,10 +195,91 @@ fn bug_scan_tree_is_clear_only_with_full_coverage() {
         json!([{"file": "src/s.rs", "line_no": 2, "pattern": ".unwrap("}]),
         "{r}"
     );
-    std::fs::write(
-        root_dir.join("src/s.rs"),
-        "fn g() {}\n    mod tests {\nfn f() { x.unwrap(); }\n",
-    )
-    .unwrap();
-    assert_eq!(verdict(json!({}))["verdict"], "clear");
+    std::fs::remove_file(root_dir.join("src/s.rs")).unwrap();
+
+    // R2-M2: every line is scanned. `mod tests {` is not a marker, and a hit
+    // after a `#[cfg(test)]` line keeps the verdict unknown, never clear.
+    let unwrap = "pub fn f() { x.unwrap(); }";
+    let cases = [
+        (
+            "blockcmt",
+            format!("/*\nmod tests {{\n*/\n{unwrap}\n"),
+            "flag",
+            0,
+        ),
+        (
+            "rawstr",
+            format!("pub const H: &str = r#\"\nmod tests {{\n\"#;\n{unwrap}\n"),
+            "flag",
+            0,
+        ),
+        (
+            "after_mod",
+            format!("mod tests {{\n}}\n{unwrap}\n"),
+            "flag",
+            0,
+        ),
+        (
+            "not_cfg",
+            format!("pub use tests::f;\nmod tests {{\n    {unwrap}\n}}\n"),
+            "flag",
+            0,
+        ),
+        (
+            "cr_only",
+            format!("mod tests {{\r}}\r{unwrap}\r"),
+            "flag",
+            0,
+        ),
+        (
+            "cfg_blockcmt",
+            format!("/*\n#[cfg(test)]\n*/\n{unwrap}\n"),
+            "unknown",
+            1,
+        ),
+        (
+            "cfg_rawstr",
+            format!("pub const H: &str = r#\"\n#[cfg(test)]\n\"#;\n{unwrap}\n"),
+            "unknown",
+            1,
+        ),
+        (
+            "cfg_after_mod",
+            format!("#[cfg(test)]\nmod tests {{\n}}\n{unwrap}\n"),
+            "unknown",
+            1,
+        ),
+        (
+            "cfg_cr_only",
+            format!("#[cfg(test)]\r}}\r{unwrap}\r"),
+            "unknown",
+            1,
+        ),
+        (
+            "cfg_clean",
+            "pub fn g() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n".to_string(),
+            "clear",
+            0,
+        ),
+        (
+            "cfg_and_code",
+            format!("{unwrap}\n#[cfg(test)]\nmod tests {{\n    {unwrap}\n}}\n"),
+            "flag",
+            1,
+        ),
+    ];
+    for (dir, text, want, test_hits) in cases {
+        std::fs::create_dir_all(root_dir.join(dir)).unwrap();
+        std::fs::write(root_dir.join(dir).join("lib.rs"), text).unwrap();
+        let r = verdict(json!({"dirs": [dir]}));
+        assert_eq!(
+            (
+                r["verdict"].as_str(),
+                r["files_scanned"].as_i64(),
+                r["test_hit_count"].as_i64()
+            ),
+            (Some(want), Some(1), Some(test_hits)),
+            "{dir}: {r}"
+        );
+    }
 }
