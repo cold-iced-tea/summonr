@@ -23,6 +23,10 @@ use std::time::{Duration, Instant};
 pub const MAX_HEARSAY_DEPTH: usize = 32;
 pub const MAX_WRITS_LIST: usize = 512;
 pub const MAX_WRITS_RETURNED: usize = 16;
+/// Maximum byte length of an `@aspect` digest string passed to
+/// `marain::decode_aspect_line`. Over-cap inputs bypass the decoder and fall
+/// back to raw string comparison (Threat T3).
+pub const MAX_ASPECT_DECODE_BYTES: usize = marain::limits::MAX_ASPECT_COMPACT_BYTES;
 pub const DEFAULT_INQUEST_BUDGET: usize = 4;
 pub const MAX_INQUEST_BUDGET: usize = 8;
 pub const DEFAULT_INQUEST_TIMEOUT_MS: u64 = 5_000;
@@ -470,6 +474,34 @@ pub fn list_writs(state_dir: &Path) -> Result<Vec<Writ>, RpcErr> {
     Ok(items.into_iter().map(Writ::sanitized_for_read).collect())
 }
 
+/// Canonical value-comparison key for an `@aspect` digest (change-surface
+/// fingerprint).
+///
+/// Strings accepted by `marain::decode_aspect_line` (v0.3 or Marain-1) compare
+/// by full [`marain::AspectDigest`] value equality. Undecodable or over-cap
+/// strings fall back to trimmed raw text and never equal a decoded key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AspectKey {
+    Decoded(marain::AspectDigest),
+    Raw(String),
+}
+
+/// Decode an `@aspect` digest string into an [`AspectKey`] for value-based
+/// comparison, capping input length before invoking the decoder.
+///
+/// Callers comparing untrusted or persisted `aspect_digest` values must apply
+/// [`redact_s7_text`] to both sides first so redacted stored writs and
+/// unredacted queries cannot drift apart.
+pub fn aspect_key(s: &str) -> AspectKey {
+    let trimmed = s.trim();
+    if s.len() <= MAX_ASPECT_DECODE_BYTES {
+        if let Ok(decoded) = marain::decode_aspect_line(trimmed) {
+            return AspectKey::Decoded(decoded);
+        }
+    }
+    AspectKey::Raw(trimmed.to_string())
+}
+
 /// Deterministic `<10 ms` precedent lookup matching `aspect_digest` and/or
 /// `threshold` against `state/writs/`. Always S7-redacts every returned `Writ`
 /// on read before surfacing into `petition-brief/1` `layer0.writs`.
@@ -480,14 +512,21 @@ pub fn match_writs(
     limit: usize,
 ) -> Result<Vec<Writ>, RpcErr> {
     let all = list_writs(state_dir)?;
-    let aspect_q = aspect_digest.map(str::trim).filter(|s| !s.is_empty());
+    let aspect_q = aspect_digest.map(redact_s7_text).and_then(|redacted| {
+        if redacted.trim().is_empty() {
+            None
+        } else {
+            Some(aspect_key(&redacted))
+        }
+    });
     let thresh_q = threshold.map(str::trim).filter(|s| !s.is_empty());
 
     let mut scored: Vec<(u8, i64, Writ)> = Vec::new();
     for w in all {
         let mut score = 0u8;
-        if let Some(aq) = aspect_q {
-            if w.aspect_digest == aq {
+        if let Some(ref aq) = aspect_q {
+            let writ_key = aspect_key(&redact_s7_text(&w.aspect_digest));
+            if &writ_key == aq {
                 score += 2;
             }
         }
@@ -1161,5 +1200,375 @@ pub fn build_writ(
         rationale_summary: redact_s7_text(&rationale_summary),
         petition_id: redact_s7_text(&petition_id),
         decided_at: now_ms(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use marain::{encode_aspect_compact, encode_aspect_compact_v1, AspectDigest};
+
+    fn temp_state_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "summonr-chancery-aspect-{label}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp state dir");
+        dir
+    }
+
+    fn sample_digest(sigils: &[&str], taint: &[&str], motifs: &[&str], truncated: bool) -> AspectDigest {
+        AspectDigest {
+            sigils: sigils.iter().map(|s| (*s).to_string()).collect(),
+            taint: taint.iter().map(|s| (*s).to_string()).collect(),
+            motifs: motifs.iter().map(|s| (*s).to_string()).collect(),
+            truncated,
+        }
+    }
+
+    /// T1: Property test that distinct `AspectDigest` values always produce
+    /// distinct `AspectKey` values across v0.3 and Marain-1 encodings, and
+    /// that dropping or altering any single field changes the key.
+    #[test]
+    fn t1_distinct_aspect_digests_stay_distinct_property() {
+        let sigil_pool = [
+            vec!["fn:auth"],
+            vec!["fn:auth", "fn:verify"],
+            vec!["fn:verify", "fn:auth"],
+            vec!["fn:login"],
+            vec![],
+        ];
+        let taint_pool = [
+            vec!["source"],
+            vec!["source", "sink"],
+            vec!["guard"],
+            vec![],
+        ];
+        let motif_pool = [
+            vec!["a1b2c3d4"],
+            vec!["a1b2c3d4", "e5f60718"],
+            vec!["deadbeef"],
+            vec![],
+        ];
+
+        let mut corpus: Vec<(AspectDigest, String, String)> = Vec::new();
+        for sigs in &sigil_pool {
+            for taints in &taint_pool {
+                for motifs in &motif_pool {
+                    for truncated in [false, true] {
+                        let d = sample_digest(sigs, taints, motifs, truncated);
+                        let Ok(v03) = encode_aspect_compact(&d) else {
+                            continue;
+                        };
+                        let Ok(v1) = encode_aspect_compact_v1(&d) else {
+                            continue;
+                        };
+                        assert_ne!(
+                            v03, v1,
+                            "v0.3 and Marain-1 encodings should differ in wire text"
+                        );
+                        let k_v03 = aspect_key(&v03);
+                        let k_v1 = aspect_key(&v1);
+                        assert_eq!(k_v03, AspectKey::Decoded(d.clone()));
+                        assert_eq!(k_v03, k_v1);
+                        corpus.push((d, v03, v1));
+                    }
+                }
+            }
+        }
+        assert!(
+            corpus.len() >= 100,
+            "expected substantial corpus, got {}",
+            corpus.len()
+        );
+
+        for (i, (da, v03_a, v1_a)) in corpus.iter().enumerate() {
+            let ka03 = aspect_key(v03_a);
+            let ka1 = aspect_key(v1_a);
+            for (j, (db, v03_b, v1_b)) in corpus.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                assert_ne!(da, db, "corpus entries must be distinct");
+                let kb03 = aspect_key(v03_b);
+                let kb1 = aspect_key(v1_b);
+                assert_ne!(ka03, kb03, "T1 false match (v0.3 vs v0.3) for {da:?} vs {db:?}");
+                assert_ne!(ka1, kb1, "T1 false match (v1 vs v1) for {da:?} vs {db:?}");
+                assert_ne!(ka03, kb1, "T1 false match (v0.3 vs v1) for {da:?} vs {db:?}");
+                assert_ne!(ka1, kb03, "T1 false match (v1 vs v0.3) for {da:?} vs {db:?}");
+            }
+        }
+    }
+
+    /// T2: Malformed `@aspect` strings fall back to `AspectKey::Raw`, never
+    /// equal a decoded key, and never wildcard-match another malformed string.
+    #[test]
+    fn t2_malformed_aspect_falls_back_to_raw_only() {
+        let valid = sample_digest(&["fn:auth"], &["guard"], &["a1b2c3d4"], false);
+        let valid_v03 = encode_aspect_compact(&valid).expect("encode v0.3");
+        let valid_v1 = encode_aspect_compact_v1(&valid).expect("encode v1");
+        let decoded_key = aspect_key(&valid_v03);
+        assert_eq!(decoded_key, aspect_key(&valid_v1));
+        assert!(matches!(decoded_key, AspectKey::Decoded(_)));
+
+        let malformed_cases = [
+            "@aspect sig=[unclosed",
+            "@aspect sig=[fn:auth] sig=[fn:auth]",
+            "@aspect unknown=[fn:auth]",
+            "@aspect sig=[fn:auth]\nextra",
+            "not-an-aspect-line",
+            "deadbeef01234567",
+        ];
+
+        for (idx, bad) in malformed_cases.iter().enumerate() {
+            let key = aspect_key(bad);
+            assert_eq!(
+                key,
+                AspectKey::Raw(bad.trim().to_string()),
+                "malformed input `{bad}` must stay raw"
+            );
+            assert_ne!(
+                key, decoded_key,
+                "malformed input `{bad}` must never match a decoded key"
+            );
+            // Trimmed identical malformed string matches itself only.
+            assert_eq!(key, aspect_key(&format!("  {bad}  ")));
+            for (other_idx, other_bad) in malformed_cases.iter().enumerate() {
+                if idx != other_idx {
+                    assert_ne!(
+                        key,
+                        aspect_key(other_bad),
+                        "distinct malformed inputs `{bad}` and `{other_bad}` must not match"
+                    );
+                }
+            }
+        }
+
+        // End-to-end through match_writs: malformed query must not match a
+        // decoded writ or a different malformed writ.
+        let dir = temp_state_dir("t2");
+        let w_valid = build_writ(
+            "writ-valid".into(),
+            WritRuling::Permit,
+            valid_v03,
+            "r:op".into(),
+            "ok".into(),
+            "pet-1".into(),
+        );
+        let w_bad = build_writ(
+            "writ-bad".into(),
+            WritRuling::Deny,
+            malformed_cases[0].into(),
+            "r:op".into(),
+            "bad".into(),
+            "pet-2".into(),
+        );
+        save_writ(&dir, &w_valid).expect("save valid writ");
+        save_writ(&dir, &w_bad).expect("save bad writ");
+
+        let hits = match_writs(&dir, Some(malformed_cases[0]), None, 10).expect("match bad");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].writ_id, "writ-bad");
+
+        let other_hits =
+            match_writs(&dir, Some(malformed_cases[1]), None, 10).expect("match other bad");
+        assert!(other_hits.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T3: Over-cap aspect strings bypass the decoder and are treated as raw.
+    #[test]
+    fn t3_over_cap_aspect_bypasses_decoder_as_raw() {
+        let valid = sample_digest(&["fn:a"], &["guard"], &["01234567"], false);
+        let valid_v03 = encode_aspect_compact(&valid).expect("encode v0.3");
+        assert!(valid_v03.len() <= MAX_ASPECT_DECODE_BYTES);
+        assert!(matches!(aspect_key(&valid_v03), AspectKey::Decoded(_)));
+
+        // Padding a valid @aspect line past MAX_ASPECT_DECODE_BYTES forces raw
+        // fallback before the decoder is ever invoked, so it never matches the
+        // decoded key.
+        let pad_len = MAX_ASPECT_DECODE_BYTES + 1 - valid_v03.len();
+        let over_cap_padded = format!("{}{}", " ".repeat(pad_len), valid_v03);
+        assert_eq!(over_cap_padded.len(), MAX_ASPECT_DECODE_BYTES + 1);
+        let padded_key = aspect_key(&over_cap_padded);
+        assert_eq!(padded_key, AspectKey::Raw(valid_v03.clone()));
+        assert_ne!(padded_key, aspect_key(&valid_v03));
+
+        // Huge hostile payload (100 KB) stays raw and completes cleanly.
+        let huge = format!("@aspect sig=[{}]", "a".repeat(100_000));
+        let huge_key = aspect_key(&huge);
+        assert_eq!(huge_key, AspectKey::Raw(huge.clone()));
+        assert_ne!(huge_key, aspect_key(&valid_v03));
+
+        let dir = temp_state_dir("t3");
+        let w_valid = build_writ(
+            "writ-valid".into(),
+            WritRuling::Permit,
+            valid_v03,
+            "r:op".into(),
+            "ok".into(),
+            "pet-1".into(),
+        );
+        save_writ(&dir, &w_valid).expect("save valid writ");
+
+        let hits = match_writs(&dir, Some(&huge), None, 10).expect("match huge");
+        assert!(hits.is_empty());
+        let padded_hits =
+            match_writs(&dir, Some(&over_cap_padded), None, 10).expect("match padded");
+        assert!(padded_hits.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T4: Mixed v0.3 / Marain-1 writ store matches in both directions while
+    /// keeping the stored and returned `aspect_digest` strings untouched.
+    #[test]
+    fn t4_mixed_v03_and_marain1_writs_match_both_directions() {
+        let dir = temp_state_dir("t4");
+        let surface_a = sample_digest(&["fn:auth", "fn:verify"], &["guard"], &["a1b2c3d4"], false);
+        let surface_b = sample_digest(&["fn:pay"], &["source", "sink"], &["deadbeef"], true);
+        let surface_c = sample_digest(&["fn:other"], &[], &["11223344"], false);
+
+        let a_v03 = encode_aspect_compact(&surface_a).expect("encode a v0.3");
+        let a_v1 = encode_aspect_compact_v1(&surface_a).expect("encode a v1");
+        let b_v03 = encode_aspect_compact(&surface_b).expect("encode b v0.3");
+        let b_v1 = encode_aspect_compact_v1(&surface_b).expect("encode b v1");
+        let c_v03 = encode_aspect_compact(&surface_c).expect("encode c v0.3");
+        let hex_digest = petition_aspect_digest("r", "op", "read", &json!({"k": "v"}));
+
+        assert_ne!(a_v03, a_v1);
+        assert_ne!(b_v03, b_v1);
+
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-a-v03".into(),
+                WritRuling::Permit,
+                a_v03.clone(),
+                "r:a".into(),
+                "stored v0.3".into(),
+                "pet-a".into(),
+            ),
+        )
+        .expect("save writ-a-v03");
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-b-v1".into(),
+                WritRuling::Deny,
+                b_v1.clone(),
+                "r:b".into(),
+                "stored v1".into(),
+                "pet-b".into(),
+            ),
+        )
+        .expect("save writ-b-v1");
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-c-v03".into(),
+                WritRuling::Emend,
+                c_v03,
+                "r:c".into(),
+                "other".into(),
+                "pet-c".into(),
+            ),
+        )
+        .expect("save writ-c-v03");
+        save_writ(
+            &dir,
+            &build_writ(
+                "writ-hex".into(),
+                WritRuling::Permit,
+                hex_digest.clone(),
+                "r:hex".into(),
+                "petition sha256".into(),
+                "pet-hex".into(),
+            ),
+        )
+        .expect("save writ-hex");
+
+        // Direction 1: stored as v0.3, queried as Marain-1.
+        let hits_a = match_writs(&dir, Some(&a_v1), None, 10).expect("query a with v1");
+        assert_eq!(hits_a.len(), 1);
+        assert_eq!(hits_a[0].writ_id, "writ-a-v03");
+        assert_eq!(
+            hits_a[0].aspect_digest, a_v03,
+            "stored/displayed v0.3 string must remain unchanged"
+        );
+
+        // Direction 2: stored as Marain-1, queried as v0.3.
+        let hits_b = match_writs(&dir, Some(&b_v03), None, 10).expect("query b with v0.3");
+        assert_eq!(hits_b.len(), 1);
+        assert_eq!(hits_b[0].writ_id, "writ-b-v1");
+        assert_eq!(
+            hits_b[0].aspect_digest, b_v1,
+            "stored/displayed Marain-1 string must remain unchanged"
+        );
+
+        // Legacy SHA-256 hex digest from petition_aspect_digest still matches.
+        let hits_hex = match_writs(&dir, Some(&hex_digest), None, 10).expect("query hex");
+        assert_eq!(hits_hex.len(), 1);
+        assert_eq!(hits_hex[0].writ_id, "writ-hex");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Redaction order: `redact_s7_text` is applied to both sides before
+    /// `aspect_key`, so a redacted stored writ matches an unredacted query
+    /// (both for raw digests and for cross-version `@aspect` digests).
+    #[test]
+    fn redaction_order_applied_to_both_sides_in_match_writs() {
+        let dir = temp_state_dir("redact");
+        let unredacted_raw = "aspect-sk-live-secret1234567890";
+        let writ_raw = build_writ(
+            "writ-secret-raw".into(),
+            WritRuling::Deny,
+            unredacted_raw.into(),
+            "r:secret".into(),
+            "raw secret".into(),
+            "pet-sec-1".into(),
+        );
+        assert!(writ_raw.aspect_digest.contains("[REDACTED:S7]"));
+        assert!(!writ_raw.aspect_digest.contains("sk-live-secret1234567890"));
+        save_writ(&dir, &writ_raw).expect("save writ-secret-raw");
+
+        // Unredacted query must match the S7-redacted stored writ.
+        let raw_hits = match_writs(&dir, Some(unredacted_raw), None, 10).expect("match raw secret");
+        assert_eq!(raw_hits.len(), 1);
+        assert_eq!(raw_hits[0].writ_id, "writ-secret-raw");
+
+        // Cross-version @aspect containing an S7 secret inside a quoted sigil:
+        // stored in v0.3 (redacted on write), queried in Marain-1 (unredacted).
+        // Because the sigil is quoted on the wire, `[REDACTED:S7]` stays valid
+        // after redaction on both sides and decodes to the same AspectDigest.
+        let secret_surface = sample_digest(
+            &["fn sk-live-secret9876543210"],
+            &["guard"],
+            &["cafebabe"],
+            false,
+        );
+        let secret_v03 = encode_aspect_compact(&secret_surface).expect("encode secret v0.3");
+        let secret_v1 = encode_aspect_compact_v1(&secret_surface).expect("encode secret v1");
+        let writ_aspect = build_writ(
+            "writ-secret-aspect".into(),
+            WritRuling::Permit,
+            secret_v03,
+            "r:secret-aspect".into(),
+            "aspect secret".into(),
+            "pet-sec-2".into(),
+        );
+        assert!(writ_aspect.aspect_digest.contains("[REDACTED:S7]"));
+        assert!(!writ_aspect.aspect_digest.contains("sk-live-secret9876543210"));
+        save_writ(&dir, &writ_aspect).expect("save writ-secret-aspect");
+
+        let aspect_hits =
+            match_writs(&dir, Some(&secret_v1), None, 10).expect("match unredacted v1 secret");
+        assert_eq!(aspect_hits.len(), 1);
+        assert_eq!(aspect_hits[0].writ_id, "writ-secret-aspect");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

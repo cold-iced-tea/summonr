@@ -16,7 +16,7 @@ use crate::chancery::{
     list_writs, match_writs, petition_aspect_digest, receipt_key, run_inquest_tribunal, save_writ,
     InquestCheckSpec, InquestRunner, PetitionBriefInquest, PetitionBriefLayer0, RealInquestRunner,
     TallyKind, TribunalClaim, Writ, WritRuling, DEFAULT_INQUEST_BUDGET, DEFAULT_INQUEST_TIMEOUT_MS,
-    MAX_INQUEST_BUDGET, MAX_INQUEST_TIMEOUT_MS, MAX_WRITS_RETURNED,
+    MAX_ASPECT_DECODE_BYTES, MAX_INQUEST_BUDGET, MAX_INQUEST_TIMEOUT_MS, MAX_WRITS_RETURNED,
 };
 use crate::sidecar::{redact_s7_text, validate_record_id};
 
@@ -39,8 +39,12 @@ impl requests::Validate for WritRecordReq {
         if let Some(id) = &self.writ_id {
             validate_record_id(id, "writ").map_err(|e| e.message)?;
         }
-        if self.aspect_digest.trim().is_empty() || self.aspect_digest.len() > 128 {
-            return Err("aspect_digest must be nonempty and at most 128 bytes".into());
+        if self.aspect_digest.trim().is_empty()
+            || self.aspect_digest.len() > MAX_ASPECT_DECODE_BYTES
+        {
+            return Err(format!(
+                "aspect_digest must be nonempty and at most {MAX_ASPECT_DECODE_BYTES} bytes"
+            ));
         }
         if self.petition_id.trim().is_empty() || self.petition_id.len() > 128 {
             return Err("petition_id must be nonempty and at most 128 bytes".into());

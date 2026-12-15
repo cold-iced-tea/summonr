@@ -15,6 +15,7 @@ summonr-ritual = { path = "../summonr-ritual" }
 base64.workspace = true
 ed25519-dalek.workspace = true
 libc.workspace = true
+marain.workspace = true
 rand_core.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
