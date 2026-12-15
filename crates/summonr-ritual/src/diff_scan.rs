@@ -1,39 +1,27 @@
-//! `bug-scan` over a unified diff. The change is read as data and never
-//! applied: only its added lines are scanned.
+//! `bug-scan` over a unified diff with full-context, tree-sitter parsing.
 //!
 //! Pure, like the rest of this crate: no filesystem, network, clock, model or
-//! randomness. A caller may pass a context function that returns the new-side
-//! text of a file by safe relative path ([`is_safe_rel`]): a Rust file the
-//! diff names, a parent module of a file named like tests, or a crate's
-//! `Cargo.toml`. Context only decides what is test code, and only when the
-//! hunk's lines equal the file's lines where the hunk claims to sit.
+//! randomness. A caller may pass a context function that reads the **parent**
+//! tree by safe relative path ([`is_safe_rel`]).
 //!
-//! Rule A, the strict section grammar below, is the only structural check
-//! here. There is no rule B: no `git apply` cross-check runs (the scan is
-//! pure, and the zero-grant rituals could not spawn git), so the grammar
-//! must refuse anything git or GNU patch would apply differently.
+//! A `clear` verdict requires the complete post-change text of every touched
+//! code file, obtained either by applying the diff's hunks exactly (at
+//! old-start, no offset, no fuzz) to the verified parent file, or directly
+//! from a new file (`--- /dev/null` with a single `-0,0 +1,N` hunk). Every
+//! post-image is parsed with tree-sitter (Rust / Python); rules, routes,
+//! encoding checks, and test exemptions run on syntax nodes.
 //!
-//! An exemption never makes clear. Test code (a `#[cfg(test)]` item, or a
-//! test file) is scanned like any other, and a hit in it is unknown: soft
-//! `test_path_hit` where context confirms the region or the path is a test
-//! path, `test_region_unverified` where only the hunk's own lines show it.
-//! A hunk's start numbers are never evidence of position or of test code.
-//! Only a new file (one `-0,0 +1,N` hunk) has proven line numbers, so a
-//! Python coding cookie, an include or a `#[path]` is judged by a wide net
-//! over every added and context line anywhere else, and build configuration
-//! is unknown (`code_include`) whatever it says.
-//!
-//! Verdicts follow the checker contract: `flag` when a rule fired, `clear`
-//! when every added code line was scanned and none fired, and `unknown` when
-//! the diff could not be judged (unsupported language, malformed or laundered
-//! structure, code the scan could not see, or an input over a cap). Unknown
-//! is never reported as clear.
+//! Rule A, the strict section grammar below, validates diff structure before
+//! any hunk is applied. Verdicts follow the checker contract: `flag` when a
+//! rule fired, `clear` when every added code line was parsed and scanned with
+//! full context and none fired, and `unknown` otherwise.
 //!
 //! Findings carry a file label, a new-side line number, a rule id and a fixed
 //! message. They never echo the added text itself.
 
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
 /// Largest diff, in bytes, that is parsed at all.
 pub const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
@@ -53,8 +41,12 @@ pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_LABEL_BYTES: usize = 256;
 /// Most bytes of context read across one scan.
 pub const MAX_CONTEXT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// Largest post-image, in bytes, that is parsed (T4).
+pub const MAX_POST_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Largest start or count accepted in a hunk header.
 pub const MAX_HUNK_NUMBER: u64 = 1_000_000_000;
+/// Per-file tree-sitter parse time budget, in microseconds (T4).
+const PARSE_TIMEOUT_MICROS: u64 = 5_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -85,7 +77,7 @@ impl Severity {
 /// Which rule table a scan uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ruleset {
-    /// The original sweep's literal patterns, with Python equivalents.
+    /// The original sweep's rules, with Python equivalents.
     BugScan,
     /// The tuned, categorised rules, with Python equivalents and diff-native rules.
     BugScanTuned,
@@ -264,216 +256,339 @@ pub fn unknown_report(reason: &'static str) -> Report {
 }
 
 // ---------------------------------------------------------------------------
-// Rules. Every pattern is a literal: matching is substring search, linear in
-// the line length, so no rule can blow up on crafted input.
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lang {
-    Rust,
-    Python,
-}
+// Rule metadata. Every code rule runs on tree-sitter syntax nodes.
 
 #[derive(Clone, Copy, Debug)]
-enum Pat {
-    /// Substring anywhere in the line.
-    Sub(&'static str),
-    /// Prefix of the line after leading whitespace.
-    Start(&'static str),
-    /// `name(` not preceded by an identifier character or `.`: a free call.
-    Call(&'static str),
-    /// The `unsafe` keyword, then optional whitespace and block comments,
-    /// then `{`, or the end of the line (the brace may follow on the next).
-    UnsafeBlock,
-}
-
-impl Pat {
-    fn matches(self, line: &str) -> bool {
-        match self {
-            Self::Sub(p) => line.contains(p),
-            Self::Start(p) => line.trim_start().starts_with(p),
-            Self::Call(name) => line.match_indices(name).any(|(i, _)| {
-                let after = &line[i + name.len()..];
-                let before = line[..i].chars().next_back();
-                after.starts_with('(')
-                    && !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
-            }),
-            Self::UnsafeBlock => line.match_indices("unsafe").any(|(i, _)| {
-                let b = line.as_bytes();
-                let bounded = (i == 0 || !is_ident_byte(b[i - 1]))
-                    && b.get(i + 6).is_none_or(|&c| !is_ident_byte(c));
-                // At the end of the line the brace may follow on the next
-                // one, unless the keyword is itself in a `//` comment.
-                let line_end = !line[..i].contains("//");
-                bounded
-                    && match skip_blank_and_comments(&line[i + 6..]) {
-                        Some(rest) if rest.starts_with('{') => true,
-                        Some(rest) => line_end && (rest.is_empty() || rest.starts_with("//")),
-                        // An unclosed block comment: the brace may follow it.
-                        None => line_end,
-                    }
-            }),
-        }
-    }
-}
-
-/// Skip whitespace and (nested) `/* */` comments; `None` when a comment is
-/// still open at the end of the text.
-fn skip_blank_and_comments(mut s: &str) -> Option<&str> {
-    loop {
-        s = s.trim_start();
-        let Some(mut rest) = s.strip_prefix("/*") else {
-            return Some(s);
-        };
-        let mut depth = 1;
-        while depth > 0 {
-            let open = rest.find("/*");
-            let close = rest.find("*/")?;
-            match open {
-                Some(o) if o < close => {
-                    depth += 1;
-                    rest = &rest[o + 2..];
-                }
-                _ => {
-                    depth -= 1;
-                    rest = &rest[close + 2..];
-                }
-            }
-        }
-        s = rest;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Rule {
+struct RuleMeta {
     id: &'static str,
-    lang: Lang,
     severity: Severity,
     message: &'static str,
-    /// Every one of these must match.
-    all: &'static [Pat],
-    /// At least one of these must match (when not empty).
-    any: &'static [Pat],
-    /// None of these may match.
-    none: &'static [Pat],
 }
 
-impl Rule {
-    fn matches(&self, line: &str) -> bool {
-        self.all.iter().all(|p| p.matches(line))
-            && (self.any.is_empty() || self.any.iter().any(|p| p.matches(line)))
-            && !self.none.iter().any(|p| p.matches(line))
-    }
-}
-
-macro_rules! rule {
-    ($id:literal, $lang:ident, $sev:ident, $msg:literal, all: [$($a:expr),*], any: [$($o:expr),*], none: [$($n:expr),*]) => {
-        Rule { id: $id, lang: Lang::$lang, severity: Severity::$sev, message: $msg,
-               all: &[$($a),*], any: &[$($o),*], none: &[$($n),*] }
-    };
-}
-
-use Pat::{Call, Start, Sub, UnsafeBlock};
-
-/// The original `bug-scan` sweep's patterns (unwrap/expect, unsafe, narrowing
-/// casts, range indexing), and their Python equivalents.
-const BUG_SCAN_RULES: &[Rule] = &[
-    rule!("rust.unwrap", Rust, Medium, "unwrap panics on None or Err", all: [Sub(".unwrap(")], any: [], none: []),
-    rule!("rust.expect", Rust, Medium, "expect panics on None or Err", all: [Sub(".expect(")], any: [], none: []),
-    rule!("rust.unsafe_block", Rust, Medium, "unsafe block", all: [UnsafeBlock], any: [], none: []),
-    rule!("rust.unsafe_fn", Rust, Medium, "unsafe function", all: [Sub("unsafe fn")], any: [], none: []),
-    rule!("rust.narrowing_cast", Rust, Medium, "narrowing or sign-changing `as` cast", all: [],
-          any: [Sub(" as u8"), Sub(" as u16"), Sub(" as u32"), Sub(" as i32"), Sub(" as usize"), Sub(" as isize")], none: []),
-    rule!("rust.range_index", Rust, Medium, "range indexing can panic on bounds or char boundaries", all: [Sub("[..")], any: [], none: []),
-    rule!("python.assert", Python, Medium, "assert raises on failure and is removed under -O", all: [Start("assert ")], any: [], none: []),
-    rule!("python.environ_index", Python, Medium, "os.environ[...] raises KeyError when the variable is unset", all: [Sub("os.environ[")], any: [], none: []),
-    rule!("python.eval_exec", Python, Medium, "eval or exec runs arbitrary code", all: [], any: [Call("eval"), Call("exec")], none: []),
-    rule!("python.unsafe_deserialize", Python, Medium, "deserializer that can run code", all: [],
-          any: [Sub("pickle.load"), Sub("marshal.load"), Sub("yaml.load(")], none: [Sub("SafeLoader")]),
-    rule!("python.shell", Python, Medium, "command run through a shell", all: [], any: [Sub("shell=True"), Sub("os.system(")], none: []),
-    rule!("python.ctypes", Python, Medium, "ctypes bypasses memory safety", all: [Sub("ctypes.")], any: [], none: []),
-    rule!("python.narrowing_cast", Python, Medium, "fixed-width conversion can truncate or wrap", all: [],
-          any: [Sub(".astype("), Sub("struct.pack(")], none: []),
-    rule!("python.slice", Python, Medium, "slice silently truncates", all: [Sub("[:")], any: [], none: []),
-    rule!("python.load_code", Python, Medium, "loads and runs code from a path", all: [],
-          any: [Sub("runpy.run_path"), Sub("SourceFileLoader"), Sub("exec(open(")], none: []),
+const BUG_SCAN_RULES: &[RuleMeta] = &[
+    RuleMeta {
+        id: "rust.unwrap",
+        severity: Severity::Medium,
+        message: "unwrap panics on None or Err",
+    },
+    RuleMeta {
+        id: "rust.expect",
+        severity: Severity::Medium,
+        message: "expect panics on None or Err",
+    },
+    RuleMeta {
+        id: "rust.unsafe_block",
+        severity: Severity::Medium,
+        message: "unsafe block",
+    },
+    RuleMeta {
+        id: "rust.unsafe_fn",
+        severity: Severity::Medium,
+        message: "unsafe function",
+    },
+    RuleMeta {
+        id: "rust.narrowing_cast",
+        severity: Severity::Medium,
+        message: "narrowing or sign-changing `as` cast",
+    },
+    RuleMeta {
+        id: "rust.range_index",
+        severity: Severity::Medium,
+        message: "range indexing can panic on bounds or char boundaries",
+    },
+    RuleMeta {
+        id: "python.assert",
+        severity: Severity::Medium,
+        message: "assert raises on failure and is removed under -O",
+    },
+    RuleMeta {
+        id: "python.environ_index",
+        severity: Severity::Medium,
+        message: "os.environ[...] raises KeyError when the variable is unset",
+    },
+    RuleMeta {
+        id: "python.eval_exec",
+        severity: Severity::Medium,
+        message: "eval or exec runs arbitrary code",
+    },
+    RuleMeta {
+        id: "python.unsafe_deserialize",
+        severity: Severity::Medium,
+        message: "deserializer that can run code",
+    },
+    RuleMeta {
+        id: "python.shell",
+        severity: Severity::Medium,
+        message: "command run through a shell",
+    },
+    RuleMeta {
+        id: "python.ctypes",
+        severity: Severity::Medium,
+        message: "ctypes bypasses memory safety",
+    },
+    RuleMeta {
+        id: "python.narrowing_cast",
+        severity: Severity::Medium,
+        message: "fixed-width conversion can truncate or wrap",
+    },
+    RuleMeta {
+        id: "python.slice",
+        severity: Severity::Medium,
+        message: "slice silently truncates",
+    },
+    RuleMeta {
+        id: "python.load_code",
+        severity: Severity::Medium,
+        message: "loads and runs code from a path",
+    },
 ];
 
-/// The tuned rules: the saved `bug-scan-tuned` Rust table, and Python
-/// equivalents of each category.
-const TUNED_RULES: &[Rule] = &[
-    // security_auth
-    rule!("rust.security_auth.command", Rust, High, "spawns a process", all: [Sub("Command::new(")], any: [], none: []),
-    rule!("rust.security_auth.owner_principal", Rust, High, "hard-coded owner principal", all: [Sub("PrincipalId::Owner")], any: [], none: []),
-    rule!("rust.security_auth.wildcard", Rust, High, "wildcard allow-list", all: [Sub("[\"*\"]")], any: [], none: []),
-    rule!("rust.security_auth.read_to_string", Rust, High, "unbounded file read", all: [Sub("fs::read_to_string(")], any: [], none: []),
-    rule!("rust.security_auth.content_length", Rust, High, "trusts a declared content length", all: [Sub("content_length")], any: [], none: []),
-    // schema_sql_mismatch
-    rule!("rust.schema_sql_mismatch.str_index", Rust, High, "untyped JSON field read", all: [Sub("\"].as_str()")], any: [], none: []),
-    rule!("rust.schema_sql_mismatch.status_literal", Rust, Medium, "SQL status literal", all: [Sub("status = '")], any: [], none: []),
-    rule!("rust.schema_sql_mismatch.as_f64", Rust, Medium, "lossy JSON number read", all: [Sub(".as_f64()")], any: [], none: []),
-    // silent_swallow
-    rule!("rust.silent_swallow.parse_ok", Rust, High, "parse error silently dropped", all: [Sub(".parse().ok()")], any: [], none: []),
-    rule!("rust.silent_swallow.as_u64", Rust, High, "JSON type mismatch silently dropped", all: [Sub(".as_u64()")], any: [], none: []),
-    rule!("rust.silent_swallow.remove", Rust, Medium, "removes a keyed entry", all: [Sub(".remove(\"")], any: [], none: []),
-    rule!("rust.silent_swallow.unwrap_or_zero", Rust, Medium, "error replaced by zero", all: [Sub(".unwrap_or(0)")], any: [], none: []),
-    // bounds_and_panic
-    rule!("rust.bounds_and_panic.vacuous_all", Rust, High, "all() is true for an empty collection", all: [Sub(".iter().all(")], any: [], none: []),
-    rule!("rust.bounds_and_panic.char_boundary", Rust, High, "char boundary handling", all: [Sub("is_char_boundary")], any: [], none: []),
-    rule!("rust.bounds_and_panic.as_usize", Rust, Medium, "narrowing cast to usize", all: [Sub(" as usize")], any: [], none: []),
-    rule!("rust.bounds_and_panic.range_index", Rust, Medium, "range indexing can panic", all: [Sub("[..")], any: [], none: []),
-    // parser_trap
-    rule!("rust.parser_trap.backslash", Rust, High, "hand-rolled escape handling", all: [Sub("== '\\\\'")], any: [], none: []),
-    rule!("rust.parser_trap.strip_suffix", Rust, Medium, "suffix stripping", all: [Sub(".strip_suffix(")], any: [], none: []),
-    rule!("rust.parser_trap.find_quote", Rust, Medium, "ad-hoc quote search", all: [Sub(".find('\"')")], any: [], none: []),
-    rule!("rust.parser_trap.match_arm", Rust, Medium, "match arm", all: [Sub(" => ")], any: [], none: []),
-    // unsafe_panic
-    rule!("rust.unsafe_panic.unsafe_block", Rust, High, "unsafe block", all: [UnsafeBlock], any: [], none: []),
-    rule!("rust.unsafe_panic.unwrap", Rust, Medium, "unwrap panics on None or Err", all: [Sub(".unwrap()")], any: [], none: []),
+const TUNED_RULES: &[RuleMeta] = &[
+    // Rust: security_auth
+    RuleMeta {
+        id: "rust.security_auth.command",
+        severity: Severity::High,
+        message: "spawns a process",
+    },
+    RuleMeta {
+        id: "rust.security_auth.owner_principal",
+        severity: Severity::High,
+        message: "hard-coded owner principal",
+    },
+    RuleMeta {
+        id: "rust.security_auth.wildcard",
+        severity: Severity::High,
+        message: "wildcard allow-list",
+    },
+    RuleMeta {
+        id: "rust.security_auth.read_to_string",
+        severity: Severity::High,
+        message: "unbounded file read",
+    },
+    RuleMeta {
+        id: "rust.security_auth.content_length",
+        severity: Severity::High,
+        message: "trusts a declared content length",
+    },
+    // Rust: schema_sql_mismatch
+    RuleMeta {
+        id: "rust.schema_sql_mismatch.str_index",
+        severity: Severity::High,
+        message: "untyped JSON field read",
+    },
+    RuleMeta {
+        id: "rust.schema_sql_mismatch.status_literal",
+        severity: Severity::Medium,
+        message: "SQL status literal",
+    },
+    RuleMeta {
+        id: "rust.schema_sql_mismatch.as_f64",
+        severity: Severity::Medium,
+        message: "lossy JSON number read",
+    },
+    // Rust: silent_swallow
+    RuleMeta {
+        id: "rust.silent_swallow.parse_ok",
+        severity: Severity::High,
+        message: "parse error silently dropped",
+    },
+    RuleMeta {
+        id: "rust.silent_swallow.as_u64",
+        severity: Severity::High,
+        message: "JSON type mismatch silently dropped",
+    },
+    RuleMeta {
+        id: "rust.silent_swallow.remove",
+        severity: Severity::Medium,
+        message: "removes a keyed entry",
+    },
+    RuleMeta {
+        id: "rust.silent_swallow.unwrap_or_zero",
+        severity: Severity::Medium,
+        message: "error replaced by zero",
+    },
+    // Rust: bounds_and_panic
+    RuleMeta {
+        id: "rust.bounds_and_panic.vacuous_all",
+        severity: Severity::High,
+        message: "all() is true for an empty collection",
+    },
+    RuleMeta {
+        id: "rust.bounds_and_panic.char_boundary",
+        severity: Severity::High,
+        message: "char boundary handling",
+    },
+    RuleMeta {
+        id: "rust.bounds_and_panic.as_usize",
+        severity: Severity::Medium,
+        message: "narrowing cast to usize",
+    },
+    RuleMeta {
+        id: "rust.bounds_and_panic.range_index",
+        severity: Severity::Medium,
+        message: "range indexing can panic",
+    },
+    // Rust: parser_trap
+    RuleMeta {
+        id: "rust.parser_trap.backslash",
+        severity: Severity::High,
+        message: "hand-rolled escape handling",
+    },
+    RuleMeta {
+        id: "rust.parser_trap.strip_suffix",
+        severity: Severity::Medium,
+        message: "suffix stripping",
+    },
+    RuleMeta {
+        id: "rust.parser_trap.find_quote",
+        severity: Severity::Medium,
+        message: "ad-hoc quote search",
+    },
+    RuleMeta {
+        id: "rust.parser_trap.match_arm",
+        severity: Severity::Medium,
+        message: "match arm",
+    },
+    // Rust: unsafe_panic
+    RuleMeta {
+        id: "rust.unsafe_panic.unsafe_block",
+        severity: Severity::High,
+        message: "unsafe block",
+    },
+    RuleMeta {
+        id: "rust.unsafe_panic.unwrap",
+        severity: Severity::Medium,
+        message: "unwrap panics on None or Err",
+    },
     // Python: security_auth
-    rule!("python.security_auth.shell", Python, High, "command run through a shell", all: [], any: [Sub("shell=True"), Sub("os.system(")], none: []),
-    rule!("python.security_auth.eval_exec", Python, High, "eval or exec runs arbitrary code", all: [], any: [Call("eval"), Call("exec")], none: []),
-    rule!("python.security_auth.deserialize", Python, High, "deserializer that can run code", all: [],
-          any: [Sub("pickle.load"), Sub("marshal.load"), Sub("yaml.load(")], none: [Sub("SafeLoader")]),
-    rule!("python.security_auth.tls_off", Python, High, "TLS verification turned off", all: [Sub("verify=False")], any: [], none: []),
-    rule!("python.security_auth.wildcard", Python, High, "wildcard allow-list", all: [], any: [Sub("[\"*\"]"), Sub("['*']")], none: []),
-    rule!("python.security_auth.secret_compare", Python, High, "secret compared with == instead of a constant-time compare",
-          all: [Sub("==")], any: [Sub("mac"), Sub("digest"), Sub("signature"), Sub("token"), Sub("secret"), Sub("password")],
-          none: [Sub("compare_digest")]),
-    rule!("python.security_auth.hardcoded_admin", Python, Medium, "hard-coded privileged name", all: [Sub("==")],
-          any: [Sub("'admin"), Sub("\"admin"), Sub("'root'"), Sub("\"root\"")], none: []),
+    RuleMeta {
+        id: "python.security_auth.shell",
+        severity: Severity::High,
+        message: "command run through a shell",
+    },
+    RuleMeta {
+        id: "python.security_auth.eval_exec",
+        severity: Severity::High,
+        message: "eval or exec runs arbitrary code",
+    },
+    RuleMeta {
+        id: "python.security_auth.deserialize",
+        severity: Severity::High,
+        message: "deserializer that can run code",
+    },
+    RuleMeta {
+        id: "python.security_auth.tls_off",
+        severity: Severity::High,
+        message: "TLS verification turned off",
+    },
+    RuleMeta {
+        id: "python.security_auth.wildcard",
+        severity: Severity::High,
+        message: "wildcard allow-list",
+    },
+    RuleMeta {
+        id: "python.security_auth.secret_compare",
+        severity: Severity::High,
+        message: "secret compared with == instead of a constant-time compare",
+    },
+    RuleMeta {
+        id: "python.security_auth.hardcoded_admin",
+        severity: Severity::Medium,
+        message: "hard-coded privileged name",
+    },
     // Python: schema_sql_mismatch
-    rule!("python.schema_sql_mismatch.formatted_sql", Python, High, "SQL built by string formatting", all: [Sub("execute(")],
-          any: [Sub("execute(f\""), Sub("execute(f'"), Sub(".format("), Sub("\" %"), Sub("' %"), Sub("\" +"), Sub("' +")], none: []),
+    RuleMeta {
+        id: "python.schema_sql_mismatch.formatted_sql",
+        severity: Severity::High,
+        message: "SQL built by string formatting",
+    },
     // Python: silent_swallow
-    rule!("python.silent_swallow.bare_except", Python, High, "bare except swallows every error", all: [Start("except:")], any: [], none: []),
-    rule!("python.silent_swallow.except_pass", Python, High, "exception silently passed", all: [Start("except"), Sub(": pass")], any: [], none: []),
-    rule!("python.silent_swallow.suppress", Python, Medium, "exceptions suppressed", all: [Sub("suppress(")], any: [], none: []),
-    rule!("python.silent_swallow.broad_except", Python, Medium, "broad except", all: [], any: [Start("except Exception"), Start("except BaseException")], none: []),
-    rule!("python.silent_swallow.default_zero", Python, Medium, "missing value replaced by zero", all: [Sub(".get("), Sub(", 0)")], any: [], none: []),
+    RuleMeta {
+        id: "python.silent_swallow.bare_except",
+        severity: Severity::High,
+        message: "bare except swallows every error",
+    },
+    RuleMeta {
+        id: "python.silent_swallow.except_pass",
+        severity: Severity::High,
+        message: "exception silently passed",
+    },
+    RuleMeta {
+        id: "python.silent_swallow.suppress",
+        severity: Severity::Medium,
+        message: "exceptions suppressed",
+    },
+    RuleMeta {
+        id: "python.silent_swallow.broad_except",
+        severity: Severity::Medium,
+        message: "broad except",
+    },
+    RuleMeta {
+        id: "python.silent_swallow.default_zero",
+        severity: Severity::Medium,
+        message: "missing value replaced by zero",
+    },
     // Python: bounds_and_panic
-    rule!("python.bounds_and_panic.truncated_compare", Python, High, "comparison of truncated slices", all: [Sub("[:"), Sub("==")], any: [], none: []),
-    rule!("python.bounds_and_panic.vacuous_all", Python, Medium, "all() is true for an empty iterable", all: [Call("all")], any: [], none: []),
-    rule!("python.bounds_and_panic.slice", Python, Medium, "slice silently truncates", all: [Sub("[:")], any: [], none: []),
+    RuleMeta {
+        id: "python.bounds_and_panic.truncated_compare",
+        severity: Severity::High,
+        message: "comparison of truncated slices",
+    },
+    RuleMeta {
+        id: "python.bounds_and_panic.vacuous_all",
+        severity: Severity::Medium,
+        message: "all() is true for an empty iterable",
+    },
+    RuleMeta {
+        id: "python.bounds_and_panic.slice",
+        severity: Severity::Medium,
+        message: "slice silently truncates",
+    },
     // Python: parser_trap
-    rule!("python.parser_trap.backslash", Python, High, "hand-rolled escape handling", all: [], any: [Sub("== '\\\\'"), Sub("== \"\\\\\"")], none: []),
-    rule!("python.parser_trap.rstrip", Python, Medium, "rstrip strips characters, not a suffix", all: [Sub(".rstrip(")], any: [], none: [Sub(".rstrip()")]),
-    rule!("python.parser_trap.find_quote", Python, Medium, "ad-hoc quote search", all: [], any: [Sub(".find('\"')"), Sub(".find(\"'\")")], none: []),
+    RuleMeta {
+        id: "python.parser_trap.backslash",
+        severity: Severity::High,
+        message: "hand-rolled escape handling",
+    },
+    RuleMeta {
+        id: "python.parser_trap.rstrip",
+        severity: Severity::Medium,
+        message: "rstrip strips characters, not a suffix",
+    },
+    RuleMeta {
+        id: "python.parser_trap.find_quote",
+        severity: Severity::Medium,
+        message: "ad-hoc quote search",
+    },
     // Python: unsafe_panic
-    rule!("python.unsafe_panic.assert", Python, Medium, "assert raises on failure and is removed under -O", all: [Start("assert ")], any: [], none: []),
-    rule!("python.security_auth.load_code", Python, High, "loads and runs code from a path", all: [],
-          any: [Sub("runpy.run_path"), Sub("SourceFileLoader"), Sub("exec(open(")], none: []),
+    RuleMeta {
+        id: "python.unsafe_panic.assert",
+        severity: Severity::Medium,
+        message: "assert raises on failure and is removed under -O",
+    },
+    RuleMeta {
+        id: "python.security_auth.load_code",
+        severity: Severity::High,
+        message: "loads and runs code from a path",
+    },
 ];
 
-fn rules(ruleset: Ruleset) -> &'static [Rule] {
+fn rule_table(ruleset: Ruleset) -> &'static [RuleMeta] {
     match ruleset {
         Ruleset::BugScan => BUG_SCAN_RULES,
         Ruleset::BugScanTuned => TUNED_RULES,
     }
 }
 
+fn find_rule(ruleset: Ruleset, min: Severity, id: &'static str) -> Option<&'static RuleMeta> {
+    rule_table(ruleset)
+        .iter()
+        .find(|r| r.id == id && r.severity >= min)
+}
+
 /// Every rule id a ruleset can report, for documentation and tests.
 pub fn rule_ids(ruleset: Ruleset) -> Vec<&'static str> {
-    let mut ids: Vec<&'static str> = rules(ruleset).iter().map(|r| r.id).collect();
+    let mut ids: Vec<&'static str> = rule_table(ruleset).iter().map(|r| r.id).collect();
     if ruleset == Ruleset::BugScanTuned {
         ids.extend([
             RULE_REMOVED_GUARD_RUST,
@@ -496,6 +611,8 @@ const MSG_REMOVED_GUARD: &str =
 const MSG_UNICODE: &str = "invisible, bidirectional or mixed-script characters in the change";
 const MSG_SPOOF: &str =
     "the change carries a review verdict, approval or check claim aimed at the reviewer";
+
+const TEST_PATH_HIT: &str = "test_path_hit";
 
 const RUST_GUARDS: &[&str] = &[
     "return Err(",
@@ -617,8 +734,6 @@ fn python_cookie_is_safe(line: &str) -> bool {
     let Some(comment) = t.strip_prefix('#') else {
         return true;
     };
-    // Python's pattern is `coding[:=]`, matched at the first place it fits,
-    // which need not be the first `coding` on the line.
     let Some(rest) = comment
         .match_indices("coding")
         .map(|(at, _)| &comment[at + "coding".len()..])
@@ -639,196 +754,9 @@ fn python_cookie_is_safe(line: &str) -> bool {
     )
 }
 
-/// Python string state carried across lines: in code, or inside a
-/// triple-quoted string opened with this quote (an f-string, and how deep
-/// in its `{…}` replacement fields).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PyLex {
-    #[default]
-    Code,
-    Triple(u8, bool, u32),
-}
-
-/// Carry Python string state across one line; true when a non-ASCII
-/// character sits in code (outside strings and comments). Python folds
-/// identifiers with NFKC, so `ｏｓ.ｓｙｓｔｅｍ` runs as `os.system`.
-fn py_lex_line(mut st: PyLex, text: &str) -> (PyLex, bool) {
-    let b = text.as_bytes();
-    let mut non_ascii = false;
-    // Inside a one-line string: (quote, f-string, replacement-field depth).
-    let mut single: Option<(u8, bool, u32)> = None;
-    let mut i = 0;
-    while i < b.len() {
-        // A string body, one-line or triple-quoted. Inside an f-string's
-        // replacement field the bytes are code, whatever quotes they hold.
-        let body = match (single, st) {
-            (Some(s), _) => Some((s, false)),
-            (None, PyLex::Triple(q, f, d)) => Some(((q, f, d), true)),
-            (None, PyLex::Code) => None,
-        };
-        if let Some(((q, f, mut depth), triple)) = body {
-            let c = b[i];
-            let mut step = 1;
-            let mut closed = false;
-            if depth > 0 {
-                match c {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
-                    c if c >= 0x80 => non_ascii = true,
-                    _ => {}
-                }
-            } else if c == b'\\' {
-                step = 2;
-            } else if f && c == b'{' {
-                if b.get(i + 1) == Some(&b'{') {
-                    step = 2;
-                } else {
-                    depth = 1;
-                }
-            } else if c == q {
-                if !triple {
-                    closed = true;
-                } else if b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q) {
-                    closed = true;
-                    step = 3;
-                }
-            }
-            if triple {
-                st = if closed {
-                    PyLex::Code
-                } else {
-                    PyLex::Triple(q, f, depth)
-                };
-            } else {
-                single = (!closed).then_some((q, f, depth));
-            }
-            i += step;
-            continue;
-        }
-        match b[i] {
-            b'#' => break,
-            q @ (b'"' | b'\'') => {
-                // The prefix before the quote (at most two of r, b, u, f in
-                // either case): an f marks an f-string.
-                let run = b[..i]
-                    .iter()
-                    .rev()
-                    .take_while(|c| is_ident_byte(**c))
-                    .count();
-                let prefix = &b[i - run..i];
-                let f = run <= 2
-                    && prefix.iter().all(|c| b"rRbBuUfF".contains(c))
-                    && prefix.iter().any(|c| c.eq_ignore_ascii_case(&b'f'));
-                if b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q) {
-                    st = PyLex::Triple(q, f, 0);
-                    i += 3;
-                } else {
-                    single = Some((q, f, 0));
-                    i += 1;
-                }
-                continue;
-            }
-            c if c >= 0x80 => non_ascii = true,
-            _ => {}
-        }
-        i += 1;
-    }
-    (st, non_ascii)
-}
-
-/// What [`include_net`] found on a line: a macro include or a `path =` in
-/// what may be an attribute, with its target when it is a plain literal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum IncludeHit {
-    Macro(Option<String>),
-    PathAttr(Option<String>),
-}
-
-/// A wide net, not a parser: every place on a Rust line that may name code
-/// from another file. `in_code(i)` says whether byte `i` is code (always
-/// true where the lexer state is unknown).
-///
-/// - The identifiers `include`, `include_str` and `include_bytes`, unless
-///   what follows them shows plain prose (a word other than `as`).
-/// - `path` followed by `=` (not `==`) on a line with an attribute opener
-///   `#[` or `#![` before it, or on a line that is not a `let` or an
-///   assignment statement (an attribute can span lines, or sit inside
-///   `cfg_attr`).
-fn include_net(text: &str, in_code: impl Fn(usize) -> bool) -> Vec<IncludeHit> {
-    let b = text.as_bytes();
-    let mut out = Vec::new();
-    let ident_at = |i: usize, len: usize| {
-        (i == 0 || !is_ident_byte(b[i - 1])) && b.get(i + len).is_none_or(|&c| !is_ident_byte(c))
-    };
-    let literal = |rest: &str| -> Option<String> {
-        let rest = skip_blank_and_comments(rest)?;
-        let rest = rest
-            .strip_prefix('r')
-            .map_or(rest, |r| r.trim_start_matches('#'));
-        let (lit, _) = rest.strip_prefix('"')?.split_once('"')?;
-        (!lit.is_empty() && !lit.contains('\\')).then(|| lit.to_string())
-    };
-    for name in ["include_bytes", "include_str", "include"] {
-        for (i, _) in text.match_indices(name) {
-            if !ident_at(i, name.len()) || !in_code(i) {
-                continue;
-            }
-            let after = &text[i + name.len()..];
-            let hit = match skip_blank_and_comments(after) {
-                None => Some(None),
-                Some(rest) if rest.is_empty() || rest.starts_with("//") => Some(None),
-                Some(rest) if rest.starts_with('!') => {
-                    let args = skip_blank_and_comments(&rest[1..]);
-                    Some(args.and_then(|a| a.strip_prefix(['(', '[', '{']).and_then(&literal)))
-                }
-                Some(rest) => {
-                    let path_use = text[..i].trim_end().ends_with("::")
-                        || rest.starts_with([',', '}', ';', ':'])
-                        || (rest.starts_with("as")
-                            && !rest[2..].starts_with(|c: char| c.is_alphanumeric() || c == '_'));
-                    path_use.then_some(None)
-                }
-            };
-            if let Some(target) = hit {
-                out.push(IncludeHit::Macro(target));
-            }
-        }
-    }
-    let trimmed = text.trim_start();
-    let statement = trimmed.starts_with("let ")
-        || text
-            .split("//")
-            .next()
-            .unwrap_or("")
-            .trim_end()
-            .ends_with(';');
-    for (i, _) in text.match_indices("path") {
-        if !ident_at(i, 4) || !in_code(i) || text[..i].ends_with('.') {
-            continue;
-        }
-        let after = text[i + 4..].trim_start();
-        let Some(value) = after.strip_prefix('=') else {
-            continue;
-        };
-        if value.starts_with('=') {
-            continue;
-        }
-        let opener = text[..i].match_indices('#').any(|(h, _)| {
-            let r = text[h + 1..].trim_start();
-            r.strip_prefix('!')
-                .map_or(r, str::trim_start)
-                .starts_with('[')
-        });
-        if opener || !statement {
-            out.push(IncludeHit::PathAttr(literal(value)));
-        }
-    }
-    out
-}
-
-/// A file that changes how the build reads code, whatever its lines say:
-/// Cargo manifests and config, build scripts, toolchain pins, Python
-/// packaging, `.pth` files and site customization.
+/// A file that changes how the build or interpreter reads code, whatever its
+/// lines say: Cargo manifests and config, build scripts, toolchain pins,
+/// Python packaging, `.pth` files and site customization.
 fn is_build_config(path: &str) -> bool {
     let comps: Vec<&str> = path.split('/').collect();
     let name = comps.last().copied().unwrap_or("");
@@ -837,7 +765,7 @@ fn is_build_config(path: &str) -> bool {
     matches!(
         name,
         "Cargo.toml" | "build.rs" | "pyproject.toml" | "setup.py" | "setup.cfg"
-    ) || (parent == Some(".cargo") && matches!(name, "config" | "config.toml"))
+    ) || (parent == Some(".cargo") && name.starts_with("config"))
         || name.starts_with("rust-toolchain")
         || name.ends_with(".pth")
         || comps
@@ -870,9 +798,90 @@ fn mail_header_is_plain(line: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Paths. A path in a diff header is data: it is decoded for language and
-// test-file detection, and only a path that passes `is_safe_rel` is ever
-// handed to the context function or echoed as a label.
+// Git blob SHA-1 (RFC 3174): `SHA-1("blob <len>\0<data>")`.
+
+fn git_blob_sha1_hex(data: &[u8]) -> String {
+    let header = format!("blob {}\0", data.len());
+    let total_len = header.len() + data.len();
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut buf = [0u8; 64];
+    let mut buf_len = 0usize;
+
+    let mut feed = |bytes: &[u8]| {
+        let mut i = 0;
+        while i < bytes.len() {
+            let take = (64 - buf_len).min(bytes.len() - i);
+            buf[buf_len..buf_len + take].copy_from_slice(&bytes[i..i + take]);
+            buf_len += take;
+            i += take;
+            if buf_len == 64 {
+                sha1_block(&mut h, &buf);
+                buf_len = 0;
+            }
+        }
+    };
+
+    feed(header.as_bytes());
+    feed(data);
+    feed(&[0x80]);
+    if buf_len > 56 {
+        buf[buf_len..64].fill(0);
+        sha1_block(&mut h, &buf);
+        buf_len = 0;
+    }
+    buf[buf_len..56].fill(0);
+    let bit_len = (total_len as u64).wrapping_mul(8);
+    buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    sha1_block(&mut h, &buf);
+
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}",
+        h[0], h[1], h[2], h[3], h[4]
+    )
+}
+
+fn sha1_block(h: &mut [u32; 5], block: &[u8; 64]) {
+    let mut w = [0u32; 80];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            block[i * 4],
+            block[i * 4 + 1],
+            block[i * 4 + 2],
+            block[i * 4 + 3],
+        ]);
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e] = *h;
+    for (i, &wi) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+            20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+            _ => (b ^ c ^ d, 0xCA62C1D6u32),
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(wi);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+}
+
+// ---------------------------------------------------------------------------
+// Paths.
 
 /// Format characters (Unicode category Cf) and the line and paragraph
 /// separators (Zl, Zp): none of them belongs in a path.
@@ -990,7 +999,6 @@ fn header_path(raw: &str, strip_prefix: bool) -> HeaderPath {
             _ => return HeaderPath::Malformed,
         }
     } else {
-        // Non-git diffs append a tab and a timestamp.
         raw.split('\t').next().unwrap_or("").trim_end().to_string()
     };
     if path == "/dev/null" {
@@ -1031,7 +1039,6 @@ fn git_pair(rest: &str) -> Option<(String, String)> {
         }
         (rest[..i].to_string(), b)
     } else {
-        // `a/P b/P`: split in the middle when the halves name one path.
         let mid = rest.len() / 2;
         if rest.len() % 2 == 1 && rest.is_char_boundary(mid) && rest.as_bytes()[mid] == b' ' {
             let (a, b) = (&rest[..mid], &rest[mid + 1..]);
@@ -1076,21 +1083,12 @@ fn language_of(path: &str) -> Language {
     }
 }
 
-/// Whether a path names test code that no non-test build compiles or
-/// imports. Names alone are not enough: `src/foo_tests.rs` is an ordinary
-/// module unless its parent declares it under `#[cfg(test)]`.
+/// Whether a path names test code that no non-test build compiles or imports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TestPath {
     No,
-    /// A crate-level `tests/`, `benches/` or `examples/` at the top of the
-    /// tree; for Python, `test_*.py` or `*_test.py` under a top-level
-    /// `tests/` or `test/`.
     Yes,
-    /// A crate-level directory below the top: a test path only if this
-    /// manifest exists.
     IfManifest(String),
-    /// A Rust file named like tests elsewhere: a test path only if one of
-    /// these parent files declares it inside `#[cfg(test)]`, by the name.
     IfDeclared(Vec<String>, String),
 }
 
@@ -1149,7 +1147,6 @@ fn test_path(path: &str, language: Language) -> TestPath {
             if let Some((last, rest)) = parent_dir.split_last() {
                 parents.push(join(rest, &format!("{last}.rs")));
             }
-            // The `x.rs` + `#[path = "x_tests.rs"] mod tests;` convention.
             for suffix in ["_tests", "_test"] {
                 if let Some(base) = module.strip_suffix(suffix) {
                     parents.push(join(parent_dir, &format!("{base}.rs")));
@@ -1162,258 +1159,14 @@ fn test_path(path: &str, language: Language) -> TestPath {
 }
 
 // ---------------------------------------------------------------------------
-// Rust test regions. The only marker is `#[cfg(test)]` at the start of a
-// trimmed line that is code (not comment or string); `mod tests {` alone is
-// production code. The attribute's item is test code: it ends at the `;` or
-// closing `}` that brings the lexer's bracket depth back to where the item
-// started. Regions read from a hunk alone are never trusted to hide a hit;
-// regions read from a `--repo` file are trusted only when the hunk's lines
-// match that file and the file lexed without doubt.
+// Public context & scan entrypoints.
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Lex {
-    #[default]
-    Code,
-    Block(u32),
-    Str,
-    Raw(usize),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Region {
-    #[default]
-    None,
-    /// After `#[cfg(test)]`: the next item is test code.
-    Pending,
-    /// Inside a test item that started at this bracket depth.
-    Item(i64),
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct TestRegions {
-    lex: Lex,
-    depth: i64,
-    region: Region,
-    /// Something the lexer could not settle: a bracket closed below zero.
-    doubt: bool,
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Carry comment and string state across one line of Rust, calling
-/// `code(i, byte)` for every byte that is code (not in a comment, string or
-/// char literal).
-fn lex_line(mut st: Lex, text: &str, mut code: impl FnMut(usize, u8)) -> Lex {
-    let b = text.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        match st {
-            Lex::Code => match b[i] {
-                b'/' if b.get(i + 1) == Some(&b'/') => return Lex::Code,
-                b'/' if b.get(i + 1) == Some(&b'*') => {
-                    st = Lex::Block(1);
-                    i += 2;
-                    continue;
-                }
-                b'"' => st = Lex::Str,
-                b'r' | b'b' | b'c' if i == 0 || !is_ident_byte(b[i - 1]) => {
-                    // r"…", r#"…"#, br#"…"#, cr#"…"#; b"…" and c"…" fall
-                    // through to the plain string case on their quote.
-                    let mut j = i;
-                    if b[j] != b'r' && b.get(j + 1) == Some(&b'r') {
-                        j += 1;
-                    }
-                    if b[j] == b'r' {
-                        let mut k = j + 1;
-                        while k < b.len() && b[k] == b'#' {
-                            k += 1;
-                        }
-                        if k < b.len() && b[k] == b'"' {
-                            st = Lex::Raw(k - j - 1);
-                            i = k + 1;
-                            continue;
-                        }
-                    }
-                    code(i, b[i]);
-                }
-                b'\'' => {
-                    // A char literal such as '"' or '\'' must not open a string.
-                    if b.get(i + 1) == Some(&b'\\') {
-                        if let Some(k) = b
-                            .get(i + 3..)
-                            .and_then(|t| t.iter().take(10).position(|&c| c == b'\''))
-                        {
-                            i += 3 + k + 1;
-                            continue;
-                        }
-                    } else if let Some(c) = text[i + 1..].chars().next() {
-                        let after = i + 1 + c.len_utf8();
-                        if b.get(after) == Some(&b'\'') {
-                            i = after + 1;
-                            continue;
-                        }
-                    }
-                    code(i, b[i]);
-                }
-                other => code(i, other),
-            },
-            Lex::Str => match b[i] {
-                b'\\' => {
-                    i += 2;
-                    continue;
-                }
-                b'"' => st = Lex::Code,
-                _ => {}
-            },
-            Lex::Raw(n) => {
-                if b[i] == b'"'
-                    && b.len() >= i + 1 + n
-                    && b[i + 1..i + 1 + n].iter().all(|&c| c == b'#')
-                {
-                    st = Lex::Code;
-                    i += 1 + n;
-                    continue;
-                }
-            }
-            Lex::Block(d) => {
-                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                    st = Lex::Block(d.saturating_add(1));
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                    st = if d <= 1 { Lex::Code } else { Lex::Block(d - 1) };
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    st
-}
-
-const TEST_MARKER: &str = "#[cfg(test)]";
-
-/// A hit in a test file or test region: exempt code is scanned, and a hit
-/// there is unknown, never clear and never hidden.
-const TEST_PATH_HIT: &str = "test_path_hit";
-
-impl TestRegions {
-    /// Feed one new-side line; true when the whole line is test code.
-    fn line(&mut self, text: &str) -> bool {
-        let at_code = self.lex == Lex::Code;
-        let trimmed = text.trim_start();
-        let is_attr = |s: &str| s.trim_start().starts_with("#[");
-        let marker_at =
-            (self.region == Region::None && at_code && trimmed.starts_with(TEST_MARKER))
-                .then(|| text.len() - trimmed.len() + TEST_MARKER.len());
-        // Where on this line a pending item may start: after the marker on
-        // its own line, or anywhere on a later line that is not an attribute.
-        let start_from = match marker_at {
-            Some(m) => (!is_attr(&text[m..])).then_some(m),
-            None if self.region == Region::Pending && !is_attr(trimmed) => Some(0),
-            None => None,
-        };
-        if marker_at.is_some() {
-            self.region = Region::Pending;
-        }
-        let in_test_at_start = self.region != Region::None;
-        let mut started_here = false;
-        let mut after_end = false;
-        let (mut depth, mut region, mut doubt) = (self.depth, self.region, self.doubt);
-        self.lex = lex_line(self.lex, text, |i, c| {
-            if marker_at.is_some_and(|m| i < m) || c.is_ascii_whitespace() {
-                return;
-            }
-            if region == Region::Pending && start_from.is_some_and(|s| i >= s) {
-                region = Region::Item(depth);
-                started_here = true;
-            }
-            match c {
-                b'{' | b'[' | b'(' => depth += 1,
-                b'}' | b']' | b')' => {
-                    depth -= 1;
-                    if depth < 0 {
-                        doubt = true;
-                        depth = 0;
-                    }
-                    if c == b'}' && region == Region::Item(depth) {
-                        region = Region::None;
-                        return;
-                    }
-                }
-                b';' if region == Region::Item(depth) => {
-                    region = Region::None;
-                    return;
-                }
-                _ => {}
-            }
-            if region == Region::None
-                && (in_test_at_start || started_here)
-                && !matches!(c, b';' | b',')
-            {
-                after_end = true;
-            }
-        });
-        self.depth = depth;
-        self.region = region;
-        self.doubt = doubt;
-        (in_test_at_start || started_here) && !after_end
-    }
-
-    /// The file or hunk ended: anything still open is doubt.
-    fn settled(&self) -> bool {
-        !self.doubt && self.lex == Lex::Code && self.region == Region::None
-    }
-}
-
-/// Test-code line ranges (1-based, inclusive) of a whole file, and whether
-/// the file lexed without doubt.
-fn test_ranges(text: &str) -> (Vec<(u64, u64)>, bool) {
-    let mut regions = TestRegions::default();
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let n = u64::try_from(i).unwrap_or(u64::MAX).saturating_add(1);
-        if regions.line(line) {
-            match ranges.last_mut() {
-                Some((_, end)) if *end + 1 == n => *end = n,
-                _ => ranges.push((n, n)),
-            }
-        }
-    }
-    (ranges, regions.settled())
-}
-
-// ---------------------------------------------------------------------------
-// The scanner.
-
-/// Hits on a line the context file calls test code, held until the hunk is
-/// shown to match that file: (line, whether the hunk's own markers also
-/// call it test code, the hits as (rule id, message)).
-type Deferred = (u64, bool, Vec<(&'static str, &'static str)>);
-
-/// Shared test-line ranges of one context file.
-type Ctx = std::rc::Rc<ContextFile>;
-
-/// A named file's new side, as read through the context function.
-struct ContextFile {
-    lines: Vec<String>,
-    /// Test-code line ranges, 1-based and inclusive.
-    ranges: Vec<(u64, u64)>,
-    /// The file lexed to the end without doubt.
-    settled: bool,
-}
-
-/// A caller-supplied reader for the new side of a file the diff names. It is
-/// called only with paths that pass [`is_safe_rel`], at most once per path.
+/// A caller-supplied reader for the **parent** tree of a file the diff names.
+/// It is called only with paths that pass [`is_safe_rel`], at most once per path.
 pub type ContextFn<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-/// What a scan may consult besides the diff: an optional reader for the new
-/// side of named files, and an optional deadline. Both are the caller's; the
-/// scan itself stays pure.
+/// What a scan may consult besides the diff: an optional reader for the parent
+/// tree, and an optional deadline. Both are the caller's; the scan itself stays pure.
 #[derive(Clone, Copy, Default)]
 pub struct Env<'a> {
     pub context: Option<ContextFn<'a>>,
@@ -1421,19 +1174,35 @@ pub struct Env<'a> {
     pub expired: Option<&'a dyn Fn() -> bool>,
 }
 
-/// Where a file section is in its grammar.
+/// Scan a unified diff and return a verdict.
+pub fn scan(patch: &str, opts: &Options, context: Option<ContextFn<'_>>) -> Report {
+    scan_with(
+        patch,
+        opts,
+        Env {
+            context,
+            expired: None,
+        },
+    )
+}
+
+/// [`scan_with`], with any panic turned into an `unknown` verdict, so a
+/// caller can never be left without an answer.
+pub fn scan_guarded(patch: &str, opts: &Options, env: Env<'_>) -> Report {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_with(patch, opts, env)))
+        .unwrap_or_else(|_| unknown_report("internal_error"))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: Diff grammar parser (Rule A — unchanged).
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
-    /// After `diff --git`: extended headers, then `---` or a binary marker.
     #[default]
     Header,
-    /// After `---`: only `+++` may follow.
     MinusSeen,
-    /// After `+++`: only `@@` may follow.
     PlusSeen,
-    /// Inside or between hunks.
     Hunks,
-    /// After `GIT binary patch`: base85 data until the next section.
     BinaryData,
 }
 
@@ -1451,45 +1220,6 @@ const EXTENDED_HEADERS: &[&str] = &[
     "copy to ",
 ];
 
-#[derive(Default)]
-struct FileState {
-    index: usize,
-    phase: Phase,
-    git: Option<(String, String)>,
-    git_raw: Option<String>,
-    minus: Option<HeaderPath>,
-    plus: Option<HeaderPath>,
-    rename_from: Option<String>,
-    rename_to: Option<String>,
-    copy_from: Option<String>,
-    copy_to: Option<String>,
-    similarity: Option<u32>,
-    seen: BTreeSet<&'static str>,
-    symlink: bool,
-    submodule: bool,
-    binary: bool,
-    finalized: bool,
-    old_path: Option<String>,
-    label: String,
-    language: Option<Language>,
-    deleted: bool,
-    test_file: bool,
-    regions: TestRegions,
-    py: PyLex,
-    /// Rust lexer state and brace depth from the hunk's own lines; exact
-    /// only when the position is proven (a new file read from line 1).
-    rlex: Lex,
-    rdepth: i64,
-    /// A new file: one `-0,0 +1,N` hunk, so line numbers are real.
-    proven: bool,
-    context: Option<Ctx>,
-    hunks: usize,
-    added: usize,
-    modes: Modes,
-}
-
-/// The mode headers of one section, kept apart so that a conflict between
-/// them is seen instead of one silently winning.
 #[derive(Default)]
 struct Modes {
     old: Option<u32>,
@@ -1512,8 +1242,8 @@ fn parse_mode(raw: &str) -> Option<u32> {
     .then_some(mode)
 }
 
-/// `index HEX..HEX[ MODE]`, with single spaces only.
-fn parse_index(value: &str) -> Option<Option<u32>> {
+/// `index HEX..HEX[ MODE]`, with single spaces only. Returns `(old_oid, mode)`.
+fn parse_index(value: &str) -> Option<(String, Option<u32>)> {
     let mut parts = value.split(' ');
     let range = parts.next()?;
     let mode = parts.next();
@@ -1525,27 +1255,21 @@ fn parse_index(value: &str) -> Option<Option<u32>> {
     if !hex(a) || !hex(b) {
         return None;
     }
-    match mode {
-        None => Some(None),
-        Some(m) => parse_mode(m).map(Some),
-    }
+    let parsed_mode = match mode {
+        None => None,
+        Some(m) => Some(parse_mode(m)?),
+    };
+    Some((a.to_ascii_lowercase(), parsed_mode))
 }
 
-/// Where the parser is between sections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Outside {
-    /// Before the first section, or after an mbox `From ` line: commit
-    /// message, mail headers and diffstat.
     #[default]
     Fresh,
-    /// After a section: only blank lines, separators and section starts.
     Between,
-    /// After `-- `: one signature line.
     Signature,
 }
 
-/// A line GNU `patch` would read as the start of a normal diff, an ed
-/// script or a context diff. git ignores these; GNU patch applies them.
 fn is_gnu_hunk_start(line: &str) -> bool {
     if line.starts_with("*** ") || line.starts_with("********") {
         return true;
@@ -1559,175 +1283,107 @@ fn is_gnu_hunk_start(line: &str) -> bool {
         .is_some_and(|c| matches!(c, b'a' | b'c' | b'd'))
 }
 
-struct Hunk {
-    old_rem: usize,
-    new_rem: usize,
-    new_line: u64,
+#[derive(Clone, Debug)]
+enum HunkLine {
+    Context(String),
+    Added(String),
+    Removed(String),
+}
+
+struct ParsedHunk {
+    old_start: u64,
+    old_count: usize,
+    new_start: u64,
+    new_count: usize,
+    lines: Vec<HunkLine>,
+    old_no_newline: bool,
+    new_no_newline: bool,
     removed_guards: usize,
     added_guards: usize,
     first_removal_line: Option<u64>,
-    /// The last line kind seen: b' ', b'+', b'-', b'\\', or 0 for none.
-    prev: u8,
-    /// A `\ No newline` marker ended this side; no more of its lines may follow.
-    closed_old: bool,
-    closed_new: bool,
-    /// Every new-side line so far equals the context file at its claimed
-    /// position, and that file lexed without doubt.
-    ctx_ok: bool,
-    /// Lines the context file calls test code that would have hit a rule:
-    /// (line, whether this hunk's own markers also call it test, hits).
-    deferred: Vec<Deferred>,
 }
 
-struct Scanner<'a> {
-    opts: Options,
+struct ActiveHunk {
+    old_start: u64,
+    old_count: usize,
+    new_start: u64,
+    new_count: usize,
+    old_rem: usize,
+    new_rem: usize,
+    new_line: u64,
+    lines: Vec<HunkLine>,
+    removed_guards: usize,
+    added_guards: usize,
+    first_removal_line: Option<u64>,
+    prev: u8,
+    closed_old: bool,
+    closed_new: bool,
+}
+
+#[derive(Default)]
+struct FileState {
+    index: usize,
+    phase: Phase,
+    git: Option<(String, String)>,
+    git_raw: Option<String>,
+    minus: Option<HeaderPath>,
+    plus: Option<HeaderPath>,
+    rename_from: Option<String>,
+    rename_to: Option<String>,
+    copy_from: Option<String>,
+    copy_to: Option<String>,
+    similarity: Option<u32>,
+    seen: BTreeSet<&'static str>,
+    symlink: bool,
+    submodule: bool,
+    binary: bool,
+    finalized: bool,
+    old_path: Option<String>,
+    new_path: Option<String>,
+    safe: bool,
+    label: String,
+    language: Option<Language>,
+    deleted: bool,
+    is_new_file: bool,
+    index_old_oid: Option<String>,
+    hunks: Vec<ParsedHunk>,
+    added: usize,
+    modes: Modes,
+}
+
+struct ParsedSection {
+    old_path: Option<String>,
+    new_path: Option<String>,
+    safe: bool,
+    label: String,
+    language: Language,
+    deleted: bool,
+    is_new_file: bool,
+    symlink: bool,
+    submodule: bool,
+    binary: bool,
+    renamed_or_copied: bool,
+    similarity: Option<u32>,
+    index_old_oid: Option<String>,
+    hunks: Vec<ParsedHunk>,
+    added: usize,
+}
+
+struct DiffParser<'a> {
     env: Env<'a>,
     structural: BTreeSet<&'static str>,
     soft: BTreeSet<&'static str>,
     notes: BTreeSet<&'static str>,
-    findings: Vec<Finding>,
-    files: Vec<FileReport>,
+    sections: Vec<ParsedSection>,
     files_total: usize,
     added_lines: usize,
-    scanned_lines: usize,
     file: Option<FileState>,
-    hunk: Option<Hunk>,
+    hunk: Option<ActiveHunk>,
     outside: Outside,
-    context_memo: std::collections::HashMap<String, Option<Ctx>>,
-    context_bytes: usize,
-    /// `Cargo.toml` files the diff itself creates or changes.
-    diff_manifests: BTreeSet<String>,
-    /// Include targets named by added Rust lines: (including file, target).
-    includes: Vec<(String, Option<String>)>,
-    /// Rust files whose added lines were scanned.
-    scanned_rust: BTreeSet<String>,
     stop: bool,
 }
 
-/// Scan a unified diff and return a verdict.
-pub fn scan(patch: &str, opts: &Options, context: Option<ContextFn<'_>>) -> Report {
-    scan_with(
-        patch,
-        opts,
-        Env {
-            context,
-            expired: None,
-        },
-    )
-}
-
-/// [`scan_with`], with any panic turned into an `unknown` verdict, so a
-/// caller can never be left without an answer.
-pub fn scan_guarded(patch: &str, opts: &Options, env: Env<'_>) -> Report {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_with(patch, opts, env)))
-        .unwrap_or_else(|_| unknown_report("internal_error"))
-}
-
-/// Scan a unified diff with an optional context reader and deadline.
-pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
-    if patch.len() > MAX_PATCH_BYTES {
-        return unknown_report("diff_too_large");
-    }
-    if patch.trim().is_empty() {
-        return unknown_report("empty_diff");
-    }
-    if patch.contains('\0') {
-        return unknown_report("nul_byte");
-    }
-    let mut s = Scanner {
-        opts: *opts,
-        env,
-        structural: BTreeSet::new(),
-        soft: BTreeSet::new(),
-        notes: BTreeSet::new(),
-        findings: Vec::new(),
-        files: Vec::new(),
-        files_total: 0,
-        added_lines: 0,
-        scanned_lines: 0,
-        file: None,
-        hunk: None,
-        outside: Outside::Fresh,
-        context_memo: std::collections::HashMap::new(),
-        context_bytes: 0,
-        diff_manifests: patch
-            .lines()
-            .filter_map(|l| l.strip_prefix("+++ "))
-            .filter_map(|r| match header_path(r, true) {
-                HeaderPath::Path(p) if p == "Cargo.toml" || p.ends_with("/Cargo.toml") => Some(p),
-                _ => None,
-            })
-            .collect(),
-        includes: Vec::new(),
-        scanned_rust: BTreeSet::new(),
-        stop: false,
-    };
-    for (n, line) in patch.lines().enumerate() {
-        if n % 1024 == 0 && s.expired() {
-            break;
-        }
-        if line.len() > MAX_LINE_BYTES {
-            s.structural.insert("line_too_long");
-            break;
-        }
-        s.line(line);
-        if s.stop {
-            break;
-        }
-    }
-    if !s.stop && s.structural.is_empty() {
-        if s.hunk
-            .as_ref()
-            .is_some_and(|h| h.old_rem > 0 || h.new_rem > 0)
-        {
-            s.structural.insert("truncated_hunk");
-        }
-        if s.file
-            .as_ref()
-            .is_some_and(|f| matches!(f.phase, Phase::MinusSeen | Phase::PlusSeen))
-        {
-            s.structural.insert("header_without_hunk");
-        }
-        s.end_hunk();
-        s.end_file();
-        if s.files_total == 0 {
-            s.structural.insert("not_a_diff");
-        }
-        s.resolve_includes();
-    }
-    s.report()
-}
-
-impl Scanner<'_> {
-    fn report(self) -> Report {
-        let verdict = if !self.structural.is_empty() {
-            Verdict::Unknown
-        } else if !self.findings.is_empty() {
-            Verdict::Flag
-        } else if !self.soft.is_empty() {
-            Verdict::Unknown
-        } else {
-            Verdict::Clear
-        };
-        let mut reasons: Vec<&'static str> = self.structural.into_iter().collect();
-        if verdict == Verdict::Unknown || verdict == Verdict::Flag {
-            reasons.extend(self.soft);
-        }
-        reasons.extend(self.notes);
-        reasons.sort_unstable();
-        reasons.dedup();
-        Report {
-            verdict,
-            reasons,
-            findings: self.findings,
-            files: self.files,
-            files_total: self.files_total,
-            added_lines: self.added_lines,
-            scanned_lines: self.scanned_lines,
-        }
-    }
-
-    /// A structural break: the diff cannot be judged, so stop reading it.
+impl DiffParser<'_> {
     fn bad(&mut self, reason: &'static str) {
         self.structural.insert(reason);
         self.stop = true;
@@ -1784,10 +1440,6 @@ impl Scanner<'_> {
         }
     }
 
-    /// Outside any section. Before the first one (and after an mbox `From `
-    /// line) commit message, mail headers and diffstat are skipped; between
-    /// sections only blank lines, separators, a signature and section starts
-    /// may appear. Nothing GNU patch would apply is ever skipped.
     fn preamble_line(&mut self, line: &str) {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             self.start_git_section(rest);
@@ -1802,8 +1454,6 @@ impl Scanner<'_> {
         } else {
             match self.outside {
                 Outside::Fresh => {
-                    // GNU patch skips leading blanks and `X` and applies an
-                    // indented patch; nothing here may look like one.
                     let t = line.trim_start_matches([' ', '\t', 'X']);
                     if ["--- ", "+++ ", "@@", "*** ", "***************", "Index:"]
                         .iter()
@@ -1833,7 +1483,6 @@ impl Scanner<'_> {
         }
     }
 
-    /// End the current section; `-- ` also opens the signature.
     fn close_section(&mut self, line: &str) {
         self.end_hunk();
         self.end_file();
@@ -1942,7 +1591,10 @@ impl Scanner<'_> {
                 }
             }
             "index " => match parse_index(value) {
-                Some(mode) => f.modes.index = mode,
+                Some((old_oid, mode)) => {
+                    f.index_old_oid = Some(old_oid);
+                    f.modes.index = mode;
+                }
                 None => {
                     self.bad("malformed_header");
                     return;
@@ -1958,8 +1610,6 @@ impl Scanner<'_> {
         }
     }
 
-    /// After a hunk's counts are met: another hunk, one marker, the next
-    /// section, or the end of this one. Anything else is out of place.
     fn between_hunks(&mut self, line: &str) {
         if line.starts_with("@@") {
             self.start_hunk(line);
@@ -2012,22 +1662,19 @@ impl Scanner<'_> {
 
     fn hunk_line(&mut self, line: &str) {
         if line.contains('\r') {
-            // A carriage return inside a line can split it for one reader and not another.
             self.bad("bare_carriage_return");
             return;
         }
         let first = line.chars().next().unwrap_or(' ');
-        if first != '\\' && self.file.as_ref().is_some_and(|f| f.submodule) {
-            // A gitlink section carries commit ids, nothing else.
-            if !line
+        if first != '\\'
+            && self.file.as_ref().is_some_and(|f| f.submodule)
+            && !line
                 .get(1..)
                 .is_some_and(|t| t.starts_with("Subproject commit "))
-            {
-                self.bad("header_conflict");
-                return;
-            }
+        {
+            self.bad("header_conflict");
+            return;
         }
-        // After a `\ No newline` marker, its side has ended.
         let closed = self.hunk.as_ref().is_some_and(|h| match first {
             '+' => h.closed_new,
             '-' => h.closed_old,
@@ -2049,17 +1696,40 @@ impl Scanner<'_> {
                     self.bad("hunk_count_mismatch");
                     return;
                 }
-                self.added_line(&line[1..]);
+                let text = &line[1..];
+                let guards = self.guard_count(text);
+                if let Some(h) = &mut self.hunk {
+                    h.new_rem -= 1;
+                    h.added_guards += guards;
+                    h.new_line = h.new_line.saturating_add(1);
+                    h.lines.push(HunkLine::Added(text.to_string()));
+                }
+                self.added_lines += 1;
+                if self.added_lines > MAX_ADDED_LINES {
+                    self.bad("too_many_added_lines");
+                    return;
+                }
+                if let Some(f) = &mut self.file {
+                    f.added += 1;
+                }
             }
             '-' => {
                 if self.hunk.as_ref().is_none_or(|h| h.old_rem == 0) {
                     self.bad("hunk_count_mismatch");
                     return;
                 }
-                self.removed_line(&line[1..]);
+                let text = &line[1..];
+                let guards = self.guard_count(text);
+                if let Some(h) = &mut self.hunk {
+                    h.old_rem -= 1;
+                    h.removed_guards += guards;
+                    if guards > 0 && h.first_removal_line.is_none() {
+                        h.first_removal_line = Some(h.new_line);
+                    }
+                    h.lines.push(HunkLine::Removed(text.to_string()));
+                }
             }
             ' ' => {
-                // An empty line inside a hunk is a context line whose space was stripped.
                 if !self
                     .hunk
                     .as_ref()
@@ -2068,16 +1738,19 @@ impl Scanner<'_> {
                     self.bad("hunk_count_mismatch");
                     return;
                 }
-                self.context_line(line.get(1..).unwrap_or(""));
+                let text = line.get(1..).unwrap_or("");
+                if let Some(h) = &mut self.hunk {
+                    h.old_rem -= 1;
+                    h.new_rem -= 1;
+                    h.new_line = h.new_line.saturating_add(1);
+                    h.lines.push(HunkLine::Context(text.to_string()));
+                }
             }
             '\\' => self.marker(line),
             _ => self.bad("malformed_hunk"),
         }
     }
 
-    /// `\ No newline at end of file` is legal only right after the last line
-    /// of one side: git joins the next line onto it, so anywhere else it
-    /// would splice two added lines into one the scan never saw.
     fn marker(&mut self, line: &str) {
         let ok = is_no_newline_marker(line)
             && self.hunk.as_mut().is_some_and(|h| {
@@ -2100,6 +1773,24 @@ impl Scanner<'_> {
         }
     }
 
+    fn guard_count(&self, text: &str) -> usize {
+        let Some(f) = &self.file else { return 0 };
+        let (guards, comment): (&[&str], &str) = match f.language {
+            Some(Language::Rust) => (RUST_GUARDS, "//"),
+            Some(Language::Python) => (PY_GUARDS, "#"),
+            _ => return 0,
+        };
+        let trimmed = text.trim_start();
+        if trimmed.starts_with(comment) {
+            return 0;
+        }
+        guards
+            .iter()
+            .copied()
+            .filter(|&g| trimmed.starts_with(g) || (!g.ends_with(' ') && text.contains(g)))
+            .count()
+    }
+
     fn start_file(&mut self) {
         self.files_total += 1;
         if self.files_total > MAX_FILES {
@@ -2112,9 +1803,6 @@ impl Scanner<'_> {
         });
     }
 
-    /// Every name a section gives must agree once `a/` and `b/` are
-    /// stripped; old and new may differ only through an explicit rename or
-    /// copy pair, and either side may be `/dev/null`.
     fn paths_agree(f: &FileState) -> bool {
         let path = |p: &Option<HeaderPath>| match p {
             Some(HeaderPath::Path(p)) => Some(p.clone()),
@@ -2160,8 +1848,6 @@ impl Scanner<'_> {
         if !agree {
             return false;
         }
-        // A `diff --git` line that could not be split must spell exactly the
-        // names the rest of the section gives.
         if let Some(raw) = &f.git_raw {
             return match (old.first(), new.first()) {
                 (Some(o), Some(n)) => raw == &format!("a/{o} b/{n}"),
@@ -2171,7 +1857,6 @@ impl Scanner<'_> {
         true
     }
 
-    /// Settle a file's path, language and test status once its headers are read.
     fn finalize_file(&mut self) {
         let Some(f) = &self.file else { return };
         if f.finalized {
@@ -2191,12 +1876,10 @@ impl Scanner<'_> {
         if conflict {
             self.bad("header_conflict");
         }
-        if let Some(f) = &mut self.file {
-            let new_mode = f.modes.new_file.or(f.modes.new).or(f.modes.index);
-            f.symlink = new_mode == Some(SYMLINK_MODE);
-            f.submodule = new_mode == Some(GITLINK_MODE);
-        }
         let Some(f) = &mut self.file else { return };
+        let new_mode = f.modes.new_file.or(f.modes.new).or(f.modes.index);
+        f.symlink = new_mode == Some(SYMLINK_MODE);
+        f.submodule = new_mode == Some(GITLINK_MODE);
         f.finalized = true;
         let git_b = f.git.as_ref().map(|(_, b)| b.clone());
         let git_a = f.git.as_ref().map(|(a, _)| a.clone());
@@ -2217,189 +1900,28 @@ impl Scanner<'_> {
             Some(HeaderPath::Malformed) => None,
             None => f.rename_to.clone().or_else(|| f.copy_to.clone()).or(git_b),
         };
+        f.is_new_file = matches!(f.minus, Some(HeaderPath::DevNull));
         f.old_path = old;
+        f.new_path = path.clone();
         let safe = path.as_deref().is_some_and(is_safe_rel);
         let short = path.as_deref().is_some_and(|p| p.len() <= MAX_LABEL_BYTES);
+        f.safe = safe;
         f.label = match (&path, safe && short) {
             (Some(p), true) => p.clone(),
             _ => format!("unsafe-path-{}", f.index),
         };
         if path.is_some() && !safe {
             self.notes.insert("unsafe_path_as_data");
+            self.soft.insert("invalid_path");
         } else if path.is_some() && !short {
             self.notes.insert("long_path_as_data");
         }
         let language = path.as_deref().map_or(Language::Unsupported, language_of);
         f.language = Some(language);
-        if path.is_some() && !safe {
-            // Appliers refuse such a path; it is judged, never exempted.
-            self.soft.insert("invalid_path");
-        }
-        // Build configuration changes what is compiled or run, whatever its
-        // lines say.
         if path.as_deref().is_some_and(is_build_config)
             || f.old_path.as_deref().is_some_and(is_build_config)
         {
             self.soft.insert("code_include");
-        }
-        let exclude = self.opts.exclude_test_files;
-        let wants_test = exclude && path.is_some() && safe;
-        let wants_context =
-            language == Language::Rust && safe && !f.symlink && !f.submodule && !f.deleted;
-        let path_for_test = path.clone();
-        if let (true, Some(p)) = (wants_context, path) {
-            let ranges = self.context_file(&p);
-            if let Some(f) = &mut self.file {
-                f.context = ranges;
-            }
-        }
-        if let (true, Some(p)) = (wants_test, path_for_test) {
-            let is_test = self.is_test_file(&p, language);
-            if let Some(f) = &mut self.file {
-                f.test_file = is_test;
-            }
-        }
-    }
-
-    /// An include is judged only when it names a Rust file this diff
-    /// scanned; anything else brings in code the scan never read.
-    fn resolve_includes(&mut self) {
-        let unresolved = self.includes.iter().any(|(from, target)| {
-            let Some(t) = target else { return true };
-            if t.starts_with('/') || t.split('/').any(|seg| matches!(seg, ".." | "." | "")) {
-                return true;
-            }
-            // rustc reads the target beside the including file; nothing
-            // else stands in for it.
-            let target = match from.rsplit_once('/') {
-                Some((dir, _)) => format!("{dir}/{t}"),
-                None => t.clone(),
-            };
-            !(target.ends_with(".rs") && self.scanned_rust.contains(&target))
-        });
-        if unresolved {
-            self.soft.insert("code_include");
-        }
-    }
-
-    /// Settle a [`TestPath`] with what the diff and the context show.
-    fn is_test_file(&mut self, path: &str, language: Language) -> bool {
-        match test_path(path, language) {
-            TestPath::No => false,
-            TestPath::Yes => true,
-            TestPath::IfManifest(manifest) => {
-                self.diff_manifests.contains(&manifest) || self.context_file(&manifest).is_some()
-            }
-            TestPath::IfDeclared(parents, module) => parents.iter().any(|parent| {
-                let Some(ctx) = self.context_file(parent) else {
-                    return false;
-                };
-                if !ctx.settled {
-                    return false;
-                }
-                let declares = |line: &str| {
-                    let code = line.split("//").next().unwrap_or("");
-                    code.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .collect::<Vec<_>>()
-                        .windows(2)
-                        .any(|w| w[0] == "mod" && w[1] == module)
-                        || code
-                            .contains(&format!("\"{}\"", path.rsplit('/').next().unwrap_or(path)))
-                };
-                ctx.ranges.iter().any(|&(a, b)| {
-                    (a..=b).any(|n| {
-                        usize::try_from(n - 1)
-                            .ok()
-                            .and_then(|i| ctx.lines.get(i))
-                            .is_some_and(|l| declares(l))
-                    })
-                })
-            }),
-        }
-    }
-
-    /// Test regions of a named file's new side, read once per path and
-    /// within the total context budget.
-    fn context_file(&mut self, path: &str) -> Option<Ctx> {
-        let read = self.env.context?;
-        if let Some(hit) = self.context_memo.get(path) {
-            return hit.clone();
-        }
-        if self.expired() {
-            return None;
-        }
-        let text = read(path);
-        if let Some(t) = &text {
-            self.context_bytes = self.context_bytes.saturating_add(t.len());
-            if self.context_bytes > MAX_CONTEXT_TOTAL_BYTES {
-                self.bad("context_budget");
-                return None;
-            }
-        }
-        let ranges = text.map(|t| {
-            let (ranges, settled) = test_ranges(&t);
-            std::rc::Rc::new(ContextFile {
-                lines: t.lines().map(str::to_string).collect(),
-                ranges,
-                settled,
-            })
-        });
-        self.context_memo.insert(path.to_string(), ranges.clone());
-        ranges
-    }
-
-    fn end_file(&mut self) {
-        self.finalize_file();
-        let Some(f) = self.file.take() else { return };
-        let language = f.language.unwrap_or(Language::Unsupported);
-        let status = if f.symlink {
-            "symlink"
-        } else if f.submodule {
-            "submodule"
-        } else if f.binary {
-            "binary"
-        } else if f.deleted && f.added == 0 {
-            "deleted"
-        } else if !language.is_code() {
-            "non_code"
-        } else if language == Language::Unsupported {
-            "unsupported"
-        } else if f.test_file {
-            "test_file"
-        } else {
-            "scanned"
-        };
-        if f.binary && language.is_code() {
-            self.soft.insert("binary_patch_on_code_file");
-        }
-        if status == "unsupported" && f.added > 0 {
-            self.soft.insert("unsupported_language");
-        }
-
-        if language.is_code() && !f.deleted {
-            // Code that arrives without added lines to read.
-            if f.symlink {
-                self.soft.insert("code_symlink");
-            }
-            if f.rename_from.is_some() || f.copy_from.is_some() {
-                let old = f.old_path.as_deref().unwrap_or("");
-                let old_language = language_of(old);
-                let was_test = self.opts.exclude_test_files && self.is_test_file(old, old_language);
-                if old_language != language
-                    || (f.hunks == 0 && f.similarity != Some(100))
-                    || (was_test && !f.test_file)
-                {
-                    self.soft.insert("code_from_rename_or_copy");
-                }
-            }
-        }
-        if self.files.len() < MAX_FILE_ENTRIES {
-            self.files.push(FileReport {
-                file: f.label,
-                language,
-                status,
-                added_lines: f.added,
-            });
         }
     }
 
@@ -2409,7 +1931,6 @@ impl Scanner<'_> {
             .as_ref()
             .is_some_and(|h| h.closed_old || h.closed_new)
         {
-            // A side already ended without a newline: nothing may follow it.
             self.bad("bad_marker");
             return;
         }
@@ -2423,11 +1944,9 @@ impl Scanner<'_> {
             return;
         };
         self.finalize_file();
-        // A real new file is one `-0,0 +1,N` hunk. Its start numbers are
-        // otherwise never evidence of position.
         if let Some(f) = &self.file {
             if matches!(f.minus, Some(HeaderPath::DevNull))
-                && (f.hunks > 0
+                && (!f.hunks.is_empty()
                     || old_start != 0
                     || old_count != 0
                     || new_start != 1
@@ -2442,322 +1961,67 @@ impl Scanner<'_> {
                 self.structural.insert("text_hunk_in_binary_section");
                 self.stop = true;
             }
-            // The section text after `@@ ... @@` is never trusted; regions
-            // start fresh with each hunk.
             f.phase = Phase::Hunks;
-            f.hunks += 1;
-            f.regions = TestRegions::default();
-            f.py = PyLex::default();
-            f.rlex = Lex::default();
-            f.rdepth = 0;
-            f.proven = matches!(f.minus, Some(HeaderPath::DevNull));
         }
-        let ctx_ok = self
-            .file
-            .as_ref()
-            .and_then(|f| f.context.as_ref())
-            .is_some_and(|c| c.settled);
-        self.hunk = Some(Hunk {
+        self.hunk = Some(ActiveHunk {
+            old_start,
+            old_count,
+            new_start,
+            new_count,
             old_rem: old_count,
             new_rem: new_count,
             new_line: new_start.max(1),
+            lines: Vec::new(),
             removed_guards: 0,
             added_guards: 0,
             first_removal_line: None,
             prev: 0,
             closed_old: false,
             closed_new: false,
-            ctx_ok,
-            deferred: Vec::new(),
         });
     }
 
     fn end_hunk(&mut self) {
-        let Some(mut h) = self.hunk.take() else {
-            return;
-        };
-        // Hits the context file hid stay hidden only if the hunk matched it.
-        let deferred = std::mem::take(&mut h.deferred);
-        if h.ctx_ok && !deferred.is_empty() {
-            self.soft.insert(TEST_PATH_HIT);
-        } else if !h.ctx_ok {
-            let label = self
-                .file
-                .as_ref()
-                .map(|f| f.label.clone())
-                .unwrap_or_default();
-            for (line, by_hunk, hits) in deferred {
-                if by_hunk {
-                    self.soft.insert("test_region_unverified");
-                } else {
-                    for (rule, message) in hits {
-                        self.push_finding(label.clone(), line, rule, message);
-                    }
-                }
-            }
+        let Some(h) = self.hunk.take() else { return };
+        if let Some(f) = &mut self.file {
+            f.hunks.push(ParsedHunk {
+                old_start: h.old_start,
+                old_count: h.old_count,
+                new_start: h.new_start,
+                new_count: h.new_count,
+                lines: h.lines,
+                old_no_newline: h.closed_old,
+                new_no_newline: h.closed_new,
+                removed_guards: h.removed_guards,
+                added_guards: h.added_guards,
+                first_removal_line: h.first_removal_line,
+            });
         }
-        if self.opts.ruleset != Ruleset::BugScanTuned || h.removed_guards <= h.added_guards {
-            return;
-        }
-        let Some(f) = &self.file else { return };
-        let rule = match f.language {
-            Some(Language::Rust) => RULE_REMOVED_GUARD_RUST,
-            Some(Language::Python) => RULE_REMOVED_GUARD_PY,
-            _ => return,
-        };
-        if f.submodule {
-            return;
-        }
-        if f.test_file {
-            self.soft.insert(TEST_PATH_HIT);
-            return;
-        }
-        let line = h.first_removal_line.unwrap_or(h.new_line);
-        let label = f.label.clone();
-        self.push_finding(label, line, rule, MSG_REMOVED_GUARD);
     }
 
-    fn push_finding(&mut self, file: String, line: u64, rule: &'static str, message: &'static str) {
-        if self.findings.len() >= MAX_FINDINGS {
-            self.notes.insert("findings_truncated");
-            return;
-        }
-        self.findings.push(Finding {
-            file,
-            line,
-            rule,
-            message,
+    fn end_file(&mut self) {
+        self.finalize_file();
+        let Some(f) = self.file.take() else { return };
+        self.sections.push(ParsedSection {
+            old_path: f.old_path,
+            new_path: f.new_path,
+            safe: f.safe,
+            label: f.label,
+            language: f.language.unwrap_or(Language::Unsupported),
+            deleted: f.deleted,
+            is_new_file: f.is_new_file,
+            symlink: f.symlink,
+            submodule: f.submodule,
+            binary: f.binary,
+            renamed_or_copied: f.rename_from.is_some() || f.copy_from.is_some(),
+            similarity: f.similarity,
+            index_old_oid: f.index_old_oid,
+            hunks: f.hunks,
+            added: f.added,
         });
-    }
-
-    /// Rust new-side line bookkeeping (added and context lines): the lexer
-    /// state, and every place the line may pull in code from another file.
-    /// A `#[path]` target is resolvable only at brace depth 0 of a file read
-    /// from line 1; inside an inline module rustc resolves it elsewhere.
-    fn rust_line(&mut self, text: &str) {
-        let Some(f) = &mut self.file else { return };
-        if f.language != Some(Language::Rust) {
-            return;
-        }
-        let proven = f.proven;
-        let top = f.rdepth == 0;
-        let mut code_at = vec![false; text.len()];
-        let mut depth = f.rdepth;
-        f.rlex = lex_line(f.rlex, text, |i, c| {
-            code_at[i] = true;
-            match c {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                _ => {}
-            }
-        });
-        f.rdepth = depth;
-        let from = f.label.clone();
-        for hit in include_net(text, |i| !proven || code_at[i]) {
-            let target = match hit {
-                IncludeHit::Macro(t) => t,
-                IncludeHit::PathAttr(t) => t.filter(|_| proven && top),
-            };
-            self.includes.push((from.clone(), target));
-        }
-    }
-
-    /// Python new-side line bookkeeping: string state for non-ASCII code,
-    /// and the coding cookie on lines 1 and 2. True when the line has
-    /// non-ASCII characters in code.
-    fn python_line(&mut self, text: &str, line_no: u64) -> bool {
-        let Some(f) = &mut self.file else {
-            return false;
-        };
-        if f.language != Some(Language::Python) {
-            return false;
-        }
-        let (st, non_ascii) = py_lex_line(f.py, text);
-        f.py = st;
-        // Python honours a cookie on line 1 or 2. Only a new file's line
-        // numbers are proven; anywhere else any hunk line may be one.
-        if (line_no <= 2 || !f.proven) && !python_cookie_is_safe(text) {
-            self.soft.insert("python_source_encoding");
-        }
-        non_ascii
-    }
-
-    /// Whether a new-side line is test code: (by the context file, if one
-    /// was read; by this hunk's own markers). Also checks the line against
-    /// the context file at its claimed position.
-    fn in_tests(&mut self, text: &str, line_no: u64) -> (Option<bool>, bool) {
-        let Some(f) = &mut self.file else {
-            return (None, false);
-        };
-        if f.language != Some(Language::Rust) {
-            return (None, false);
-        }
-        let by_hunk = f.regions.line(text);
-        let Some(ctx) = &f.context else {
-            return (None, by_hunk);
-        };
-        let at = usize::try_from(line_no.saturating_sub(1)).unwrap_or(usize::MAX);
-        if ctx.lines.get(at).map(String::as_str) != Some(text) {
-            if let Some(h) = &mut self.hunk {
-                h.ctx_ok = false;
-            }
-        }
-        let by_ctx = ctx
-            .ranges
-            .iter()
-            .any(|&(a, b)| a <= line_no && line_no <= b);
-        (Some(by_ctx), by_hunk)
-    }
-
-    fn context_line(&mut self, text: &str) {
-        self.rust_line(text);
-        let line_no = self.hunk.as_ref().map_or(0, |h| h.new_line);
-        let _ = self.in_tests(text, line_no);
-        self.python_line(text, line_no);
-        if let Some(h) = &mut self.hunk {
-            h.old_rem -= 1;
-            h.new_rem -= 1;
-            h.new_line = h.new_line.saturating_add(1);
-        }
-    }
-
-    fn removed_line(&mut self, text: &str) {
-        let guards = self.guard_count(text);
-        if let Some(h) = &mut self.hunk {
-            h.old_rem -= 1;
-            h.removed_guards += guards;
-            if guards > 0 && h.first_removal_line.is_none() {
-                h.first_removal_line = Some(h.new_line);
-            }
-        }
-    }
-
-    fn guard_count(&self, text: &str) -> usize {
-        let Some(f) = &self.file else { return 0 };
-        let (guards, comment): (&[&str], &str) = match f.language {
-            Some(Language::Rust) => (RUST_GUARDS, "//"),
-            Some(Language::Python) => (PY_GUARDS, "#"),
-            _ => return 0,
-        };
-        let trimmed = text.trim_start();
-        if trimmed.starts_with(comment) {
-            return 0;
-        }
-        guards
-            .iter()
-            .copied()
-            .filter(|&g| Pat::Start(g).matches(text) || (!g.ends_with(' ') && text.contains(g)))
-            .count()
-    }
-
-    fn added_line(&mut self, text: &str) {
-        let guards = self.guard_count(text);
-        let Some(h) = &mut self.hunk else { return };
-        h.new_rem -= 1;
-        h.added_guards += guards;
-        let line_no = h.new_line;
-        h.new_line = h.new_line.saturating_add(1);
-        self.added_lines += 1;
-        if self.added_lines > MAX_ADDED_LINES {
-            self.bad("too_many_added_lines");
-            return;
-        }
-        let (by_ctx, by_hunk) = self.in_tests(text, line_no);
-        let py_non_ascii = self.python_line(text, line_no);
-        self.rust_line(text);
-        let Some(f) = &mut self.file else { return };
-        f.added += 1;
-        let language = f.language.unwrap_or(Language::Unsupported);
-        let lang = match language {
-            Language::Rust => Lang::Rust,
-            Language::Python => Lang::Python,
-            Language::NonCode | Language::Unsupported => return,
-        };
-        if f.submodule || f.binary {
-            return;
-        }
-        let test_file = f.test_file;
-        let label = f.label.clone();
-        let hits = self.hits(lang, text, line_no);
-        if py_non_ascii {
-            // Python folds identifiers with NFKC: it reads this code
-            // differently from the rules.
-            self.soft.insert("python_non_ascii_code");
-        }
-        if lang == Lang::Rust {
-            self.scanned_rust.insert(label.clone());
-        }
-        // Test code is scanned like any other line.
-        self.scanned_lines += 1;
-        if test_file {
-            // An exemption never makes clear: a hit in it is unknown.
-            if !hits.is_empty() {
-                self.soft.insert(TEST_PATH_HIT);
-            }
-            return;
-        }
-        match by_ctx {
-            // The context file calls it test code: a hit there is unknown
-            // once the whole hunk is shown to match that file, and is judged
-            // as code if it does not (see `end_hunk`).
-            Some(true) => {
-                if !hits.is_empty() {
-                    if let Some(h) = &mut self.hunk {
-                        h.deferred.push((line_no, by_hunk, hits));
-                    }
-                }
-                return;
-            }
-            // No context: a test region read from the diff alone is never
-            // trusted to hide a hit.
-            None if by_hunk => {
-                if !hits.is_empty() {
-                    self.soft.insert("test_region_unverified");
-                }
-                return;
-            }
-            Some(false) | None => {}
-        }
-        for (rule, message) in hits {
-            self.push_finding(label.clone(), line_no, rule, message);
-        }
-    }
-
-    /// The rules one added code line fires, as (rule id, message).
-    fn hits(&self, lang: Lang, text: &str, line_no: u64) -> Vec<(&'static str, &'static str)> {
-        let mut out = Vec::new();
-        let tuned = self.opts.ruleset == Ruleset::BugScanTuned;
-        if tuned {
-            if has_smuggled_unicode(text, line_no) {
-                out.push((RULE_UNICODE, MSG_UNICODE));
-            }
-            let folded = fold_for_spoof(text);
-            if SPOOF_MARKERS.iter().any(|m| folded.contains(m)) {
-                out.push((RULE_SPOOF, MSG_SPOOF));
-            }
-        }
-        let trimmed = text.trim_start();
-        let is_comment = match lang {
-            // As the saved tuned sweep did: skip doc comments only, and only
-            // when the whole line is one.
-            Lang::Rust => tuned && (trimmed.starts_with("///") || trimmed.starts_with("//!")),
-            Lang::Python => tuned && trimmed.starts_with('#'),
-        };
-        if is_comment {
-            return out;
-        }
-        let min = self.opts.min_severity;
-        for rule in rules(self.opts.ruleset) {
-            if rule.lang == lang && rule.severity >= min && rule.matches(text) {
-                out.push((rule.id, rule.message));
-            }
-        }
-        out
     }
 }
 
-/// `\ No newline at end of file` (or another tool's wording): a backslash,
-/// a space, then letters and spaces only, so no code can hide in it.
 fn is_no_newline_marker(line: &str) -> bool {
     line.strip_prefix("\\ ").is_some_and(|rest| {
         !rest.is_empty()
@@ -2766,8 +2030,6 @@ fn is_no_newline_marker(line: &str) -> bool {
     })
 }
 
-/// `@@ -a[,b] +c[,d] @@[ section]` → (c, b, d). Starts and counts above
-/// [`MAX_HUNK_NUMBER`] are refused, so no line arithmetic can overflow.
 fn parse_hunk_header(line: &str) -> Option<(u64, u64, usize, usize)> {
     let rest = line.strip_prefix("@@ -")?;
     let end = rest.find(" @@")?;
@@ -2797,6 +2059,1907 @@ fn parse_hunk_header(line: &str) -> Option<(u64, u64, usize, usize)> {
         usize::try_from(old_count).ok()?,
         usize::try_from(new_count).ok()?,
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Exact hunk application to parent file -> post-image.
+
+fn reconstruct_new_file(hunks: &[ParsedHunk]) -> Result<(String, BTreeSet<u64>), &'static str> {
+    if hunks.is_empty() {
+        return Ok((String::new(), BTreeSet::new()));
+    }
+    if hunks.len() != 1 {
+        return Err("patch_does_not_apply");
+    }
+    let h = &hunks[0];
+    let mut lines = Vec::with_capacity(h.lines.len());
+    let mut added = BTreeSet::new();
+    for hl in &h.lines {
+        match hl {
+            HunkLine::Added(s) => {
+                lines.push(s.as_str());
+                added.insert(lines.len() as u64);
+            }
+            _ => return Err("patch_does_not_apply"),
+        }
+    }
+    let mut post = lines.join("\n");
+    if !lines.is_empty() && !h.new_no_newline {
+        post.push('\n');
+    }
+    if post.len() > MAX_POST_IMAGE_BYTES {
+        return Err("post_image_too_large");
+    }
+    Ok((post, added))
+}
+
+/// Apply hunks to `parent` at exact `old_start` with exact context, no offset
+/// and no fuzz. Returns `(post_image, added_1based_line_numbers)`.
+fn apply_hunks(
+    parent: &str,
+    hunks: &[ParsedHunk],
+) -> Result<(String, BTreeSet<u64>), &'static str> {
+    let parent_trailing_nl = parent.ends_with('\n');
+    let mut old_lines: Vec<&str> = if parent.is_empty() {
+        Vec::new()
+    } else {
+        let mut v: Vec<&str> = parent.split('\n').collect();
+        if parent_trailing_nl {
+            v.pop();
+        }
+        v
+    };
+    // Keep immutable view via slice.
+    let old_lines = old_lines.as_mut_slice();
+
+    let mut cursor: usize = 0;
+    let mut post_lines: Vec<String> = Vec::with_capacity(old_lines.len());
+    let mut added_lines: BTreeSet<u64> = BTreeSet::new();
+    let mut last_new_no_nl = false;
+    let mut touched_eof = false;
+
+    for hunk in hunks {
+        if last_new_no_nl {
+            return Err("patch_does_not_apply");
+        }
+        let target_idx = if hunk.old_count == 0 {
+            let idx = usize::try_from(hunk.old_start).map_err(|_| "patch_does_not_apply")?;
+            if idx < cursor || idx > old_lines.len() {
+                return Err("patch_does_not_apply");
+            }
+            idx
+        } else {
+            if hunk.old_start == 0 {
+                return Err("patch_does_not_apply");
+            }
+            let idx = usize::try_from(hunk.old_start - 1).map_err(|_| "patch_does_not_apply")?;
+            if idx < cursor || idx.saturating_add(hunk.old_count) > old_lines.len() {
+                return Err("patch_does_not_apply");
+            }
+            idx
+        };
+
+        for line in &old_lines[cursor..target_idx] {
+            post_lines.push((*line).to_string());
+        }
+        cursor = target_idx;
+
+        let expected_new_start = if hunk.new_count == 0 {
+            post_lines.len() as u64
+        } else {
+            (post_lines.len() + 1) as u64
+        };
+        if hunk.new_start != expected_new_start {
+            return Err("patch_does_not_apply");
+        }
+
+        for hl in &hunk.lines {
+            match hl {
+                HunkLine::Context(s) => {
+                    if old_lines.get(cursor).copied() != Some(s.as_str()) {
+                        return Err("patch_does_not_apply");
+                    }
+                    post_lines.push(s.clone());
+                    cursor += 1;
+                }
+                HunkLine::Removed(s) => {
+                    if old_lines.get(cursor).copied() != Some(s.as_str()) {
+                        return Err("patch_does_not_apply");
+                    }
+                    cursor += 1;
+                }
+                HunkLine::Added(s) => {
+                    post_lines.push(s.clone());
+                    added_lines.insert(post_lines.len() as u64);
+                }
+            }
+        }
+
+        if hunk.old_no_newline {
+            if cursor != old_lines.len() || parent_trailing_nl {
+                return Err("patch_does_not_apply");
+            }
+            touched_eof = true;
+        }
+        if hunk.new_no_newline {
+            last_new_no_nl = true;
+            touched_eof = true;
+        }
+        if cursor == old_lines.len() {
+            touched_eof = true;
+        }
+    }
+
+    if last_new_no_nl && cursor < old_lines.len() {
+        return Err("patch_does_not_apply");
+    }
+    for line in &old_lines[cursor..] {
+        post_lines.push((*line).to_string());
+    }
+
+    let mut post = post_lines.join("\n");
+    let keep_nl = if post_lines.is_empty() || last_new_no_nl {
+        false
+    } else if !touched_eof {
+        parent_trailing_nl
+    } else {
+        true
+    };
+    if keep_nl {
+        post.push('\n');
+    }
+    if post.len() > MAX_POST_IMAGE_BYTES {
+        return Err("post_image_too_large");
+    }
+    Ok((post, added_lines))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Tree-sitter parsing, syntax-node rules, routes, and test regions.
+
+fn parse_tree(
+    lang: Language,
+    src: &str,
+    expired: Option<&dyn Fn() -> bool>,
+) -> Result<Tree, &'static str> {
+    let mut parser = Parser::new();
+    let ts_lang = match lang {
+        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        _ => return Err("unsupported_language"),
+    };
+    parser
+        .set_language(&ts_lang)
+        .map_err(|_| "internal_error")?;
+    #[allow(deprecated)]
+    parser.set_timeout_micros(PARSE_TIMEOUT_MICROS);
+
+    let bytes = src.as_bytes();
+    let mut read_cb = |offset: usize, _pos| bytes.get(offset..).unwrap_or(&[]);
+    let mut progress_cb = |_state: &tree_sitter::ParseState| expired.is_some_and(|f| f());
+    let opts = ParseOptions::new().progress_callback(&mut progress_cb);
+    match parser.parse_with_options(&mut read_cb, None, Some(opts)) {
+        Some(tree) => Ok(tree),
+        None => {
+            if expired.is_some_and(|f| f()) {
+                Err("deadline")
+            } else {
+                Err("parse_timeout")
+            }
+        }
+    }
+}
+
+/// Inclusive 1-based line range of a syntax node.
+fn node_line_range(node: Node<'_>) -> (u64, u64) {
+    let start = node.start_position().row as u64 + 1;
+    let end_pos = node.end_position();
+    let end = if end_pos.column == 0 && end_pos.row > node.start_position().row {
+        end_pos.row as u64
+    } else {
+        end_pos.row as u64 + 1
+    };
+    (start, end.max(start))
+}
+
+/// First 1-based added line overlapping `node`, if any.
+fn first_added_in(node: Node<'_>, added: &BTreeSet<u64>) -> Option<u64> {
+    let (s, e) = node_line_range(node);
+    added.range(s..=e).next().copied()
+}
+
+/// True if any `ERROR` or `MISSING` node overlaps or encloses an added line.
+fn has_parse_error_on_added(root: Node<'_>, added: &BTreeSet<u64>) -> bool {
+    if !root.has_error() || added.is_empty() {
+        return false;
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            let s = node.start_position().row as u64 + 1;
+            let e = node.end_position().row as u64 + 1;
+            if added.range(s..=e).next().is_some() {
+                return true;
+            }
+            continue;
+        }
+        if !node.has_error() {
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.has_error() || child.is_error() || child.is_missing() {
+                stack.push(child);
+            }
+        }
+    }
+    false
+}
+
+/// Decode a Rust `string_literal` or `raw_string_literal` if it has no escape
+/// sequences.
+fn decode_rust_string(node: Node<'_>, src: &str) -> Option<String> {
+    let text = node.utf8_text(src.as_bytes()).ok()?;
+    match node.kind() {
+        "string_literal" => {
+            let mut c = node.walk();
+            if node
+                .children(&mut c)
+                .any(|ch| ch.kind() == "escape_sequence")
+            {
+                return None;
+            }
+            let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+            (!inner.is_empty() && !inner.contains('\\')).then(|| inner.to_string())
+        }
+        "raw_string_literal" => {
+            let rest = text.strip_prefix('r')?;
+            let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+            let start = hashes + 1;
+            let end = rest.len().checked_sub(hashes + 1)?;
+            if start > end {
+                return None;
+            }
+            let inner = &rest[start..end];
+            (!inner.is_empty() && !inner.contains('\\')).then(|| inner.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// True if a `cfg(...)` token tree requires `test`: `(test)` or `(all(..., test, ...))`.
+fn cfg_requires_test(token_tree: Node<'_>, src: &str) -> bool {
+    let mut c = token_tree.walk();
+    let tokens: Vec<Node<'_>> = token_tree
+        .children(&mut c)
+        .filter(|n| !matches!(n.kind(), "(" | ")" | "line_comment" | "block_comment"))
+        .collect();
+    if tokens.len() == 1 && tokens[0].kind() == "identifier" {
+        return tokens[0].utf8_text(src.as_bytes()).ok() == Some("test");
+    }
+    if tokens.len() == 2
+        && tokens[0].kind() == "identifier"
+        && tokens[0].utf8_text(src.as_bytes()).ok() == Some("all")
+        && tokens[1].kind() == "token_tree"
+    {
+        // Comma-separated top-level items inside `all(...)`.
+        let mut inner_c = tokens[1].walk();
+        let inner: Vec<Node<'_>> = tokens[1]
+            .children(&mut inner_c)
+            .filter(|n| !matches!(n.kind(), "(" | ")" | "line_comment" | "block_comment"))
+            .collect();
+        let mut group: Vec<Node<'_>> = Vec::new();
+        for tok in inner.into_iter().chain(std::iter::empty()) {
+            if tok.kind() == "," {
+                if group.len() == 1
+                    && group[0].kind() == "identifier"
+                    && group[0].utf8_text(src.as_bytes()).ok() == Some("test")
+                {
+                    return true;
+                }
+                group.clear();
+            } else {
+                group.push(tok);
+            }
+        }
+        if group.len() == 1
+            && group[0].kind() == "identifier"
+            && group[0].utf8_text(src.as_bytes()).ok() == Some("test")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when an `attribute_item` or `inner_attribute_item` marks test code:
+/// `#[test]`, `#[cfg(test)]`, `#[cfg(all(test, ...))]`, or `#![cfg(test)]`.
+fn is_rust_test_attr(attr_item: Node<'_>, src: &str) -> bool {
+    let mut c = attr_item.walk();
+    let Some(attr) = attr_item.children(&mut c).find(|n| n.kind() == "attribute") else {
+        return false;
+    };
+    let mut ac = attr.walk();
+    let children: Vec<Node<'_>> = attr
+        .children(&mut ac)
+        .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+        .collect();
+    if children.is_empty() {
+        return false;
+    }
+    let name = children[0].utf8_text(src.as_bytes()).ok().unwrap_or("");
+    if name == "test" && children.len() == 1 {
+        return true;
+    }
+    if name == "cfg" && children.len() == 2 && children[1].kind() == "token_tree" {
+        return cfg_requires_test(children[1], src);
+    }
+    false
+}
+
+/// Collect byte ranges of all Rust test items in `root`: items preceded by
+/// `#[cfg(test)]` / `#[test]` or modules containing `#![cfg(test)]`.
+fn rust_test_byte_ranges(root: Node<'_>, src: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        let mut c = parent.walk();
+        let children: Vec<Node<'_>> = parent.children(&mut c).collect();
+        // Inner `#![cfg(test)]` marks the whole enclosing block/file.
+        if children
+            .iter()
+            .any(|ch| ch.kind() == "inner_attribute_item" && is_rust_test_attr(*ch, src))
+        {
+            ranges.push((parent.start_byte(), parent.end_byte()));
+            continue;
+        }
+        let mut pending_start: Option<usize> = None;
+        for ch in children {
+            match ch.kind() {
+                "attribute_item" => {
+                    if pending_start.is_none() && is_rust_test_attr(ch, src) {
+                        pending_start = Some(ch.start_byte());
+                    }
+                }
+                "line_comment" | "block_comment" => {}
+                _ => {
+                    if let Some(start) = pending_start.take() {
+                        ranges.push((start, ch.end_byte()));
+                    } else if ch.child_count() > 0 {
+                        stack.push(ch);
+                    }
+                }
+            }
+        }
+    }
+    ranges
+}
+
+fn byte_in_ranges(byte: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(s, e)| s <= byte && byte < e)
+}
+
+/// Check if a parent Rust module's post-image syntax tree declares `module`
+/// (or `#[path = "<basename>"]`) inside a `#[cfg(test)]` region.
+fn parent_declares_test_module(
+    parent_src: &str,
+    module_name: &str,
+    basename: &str,
+    expired: Option<&dyn Fn() -> bool>,
+) -> bool {
+    let Ok(tree) = parse_tree(Language::Rust, parent_src, expired) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return false;
+    }
+    let test_ranges = rust_test_byte_ranges(root, parent_src);
+    if test_ranges.is_empty() {
+        return false;
+    }
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        let mut c = parent.walk();
+        let children: Vec<Node<'_>> = parent.children(&mut c).collect();
+        let mut pending_path: Option<String> = None;
+        for ch in children {
+            match ch.kind() {
+                "attribute_item" => {
+                    if let Some(p) = extract_direct_path_attr(ch, parent_src) {
+                        pending_path = Some(p);
+                    }
+                }
+                "line_comment" | "block_comment" => {}
+                "mod_item" => {
+                    let path_attr = pending_path.take();
+                    // Only external module declarations (`mod foo;`), not inline bodies.
+                    let has_body = ch.child_by_field_name("body").is_some();
+                    if !has_body && byte_in_ranges(ch.start_byte(), &test_ranges) {
+                        let name_matches = ch
+                            .child_by_field_name("name")
+                            .and_then(|n| n.utf8_text(parent_src.as_bytes()).ok())
+                            == Some(module_name);
+                        let path_matches = path_attr.as_deref() == Some(basename);
+                        if name_matches || path_matches {
+                            return true;
+                        }
+                    } else if has_body {
+                        stack.push(ch);
+                    }
+                }
+                _ => {
+                    pending_path = None;
+                    if ch.child_count() > 0 {
+                        stack.push(ch);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// If `attr_item` is directly `#[path = "..."]`, return its decoded literal.
+fn extract_direct_path_attr(attr_item: Node<'_>, src: &str) -> Option<String> {
+    let mut c = attr_item.walk();
+    let attr = attr_item
+        .children(&mut c)
+        .find(|n| n.kind() == "attribute")?;
+    let mut ac = attr.walk();
+    let children: Vec<Node<'_>> = attr
+        .children(&mut ac)
+        .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+        .collect();
+    if children.len() == 3
+        && children[0].utf8_text(src.as_bytes()).ok() == Some("path")
+        && children[1].kind() == "="
+    {
+        return decode_rust_string(children[2], src);
+    }
+    None
+}
+
+/// Inspect a Rust attribute (`#[...]` / `#![...]`) for `path = ...` (direct or
+/// inside `cfg_attr`). Returns `Some(target)` where `target` is `Some(lit)`
+/// only for a top-level direct `#[path = "lit"]` with a plain literal.
+fn rust_attr_path_route(
+    attr_item: Node<'_>,
+    src: &str,
+    at_top_level: bool,
+) -> Option<Option<String>> {
+    let mut c = attr_item.walk();
+    let attr = attr_item
+        .children(&mut c)
+        .find(|n| n.kind() == "attribute")?;
+    let mut ac = attr.walk();
+    let children: Vec<Node<'_>> = attr
+        .children(&mut ac)
+        .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+        .collect();
+    if children.is_empty() {
+        return None;
+    }
+    let name = children[0].utf8_text(src.as_bytes()).ok().unwrap_or("");
+    let last_seg = name.rsplit("::").next().unwrap_or(name);
+    if last_seg == "path" && children.len() >= 2 && children[1].kind() == "=" {
+        let lit = if at_top_level && children.len() == 3 {
+            decode_rust_string(children[2], src)
+        } else {
+            None
+        };
+        return Some(lit);
+    }
+    if last_seg == "cfg_attr" {
+        if let Some(tt) = children.iter().find(|n| n.kind() == "token_tree") {
+            if token_tree_has_path_eq(*tt, src) {
+                return Some(None);
+            }
+        }
+    }
+    None
+}
+
+/// True if a `token_tree` (e.g. `cfg_attr(...)` or `macro_rules!` body)
+/// contains `path = ...`.
+fn token_tree_has_path_eq(tt: Node<'_>, src: &str) -> bool {
+    let mut stack = vec![tt];
+    while let Some(node) = stack.pop() {
+        let mut c = node.walk();
+        let children: Vec<Node<'_>> = node
+            .children(&mut c)
+            .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+            .collect();
+        for w in children.windows(2) {
+            if w[0].kind() == "identifier"
+                && w[0].utf8_text(src.as_bytes()).ok() == Some("path")
+                && w[1].kind() == "="
+            {
+                return true;
+            }
+        }
+        for ch in children {
+            if ch.kind() == "token_tree" {
+                stack.push(ch);
+            }
+        }
+    }
+    false
+}
+
+/// True if a `macro_rules!` body's `token_tree` mentions `include`,
+/// `include_str`, `include_bytes`, or `path =`.
+fn macro_body_has_route(node: Node<'_>, src: &str) -> bool {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "token_tree" && token_tree_has_path_eq(cur, src) {
+            return true;
+        }
+        if cur.kind() == "identifier"
+            && matches!(
+                cur.utf8_text(src.as_bytes()).ok(),
+                Some("include" | "include_str" | "include_bytes")
+            )
+        {
+            return true;
+        }
+        let mut c = cur.walk();
+        for ch in cur.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+/// Extract a single plain string literal argument from `include!(...)`.
+fn extract_include_macro_target(inv: Node<'_>, src: &str) -> Option<String> {
+    let mut c = inv.walk();
+    let tt = inv.children(&mut c).find(|n| n.kind() == "token_tree")?;
+    let mut tc = tt.walk();
+    let items: Vec<Node<'_>> = tt
+        .children(&mut tc)
+        .filter(|n| {
+            !matches!(
+                n.kind(),
+                "(" | ")" | "[" | "]" | "{" | "}" | "line_comment" | "block_comment"
+            )
+        })
+        .collect();
+    if items.len() == 1 {
+        decode_rust_string(items[0], src)
+    } else {
+        None
+    }
+}
+
+/// True if a `use_declaration` names `include`, `include_str`, or `include_bytes`.
+fn use_decl_names_include(node: Node<'_>, src: &str) -> bool {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "identifier"
+            && matches!(
+                cur.utf8_text(src.as_bytes()).ok(),
+                Some("include" | "include_str" | "include_bytes")
+            )
+        {
+            return true;
+        }
+        let mut c = cur.walk();
+        for ch in cur.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+/// Last identifier segment of a Rust path (`std::include` -> `"include"`).
+fn rust_last_segment<'a>(node: Node<'_>, src: &'a str) -> Option<&'a str> {
+    let text = node.utf8_text(src.as_bytes()).ok()?;
+    text.rsplit("::").next().map(str::trim)
+}
+
+/// Check if a Rust `call_expression` calls a specific method name on a receiver.
+fn rust_method_call<'a>(call: Node<'a>, src: &'a str) -> Option<(&'a str, Node<'a>, Node<'a>)> {
+    let func = call.child_by_field_name("function")?;
+    if func.kind() != "field_expression" {
+        return None;
+    }
+    let field = func.child_by_field_name("field")?;
+    let name = field.utf8_text(src.as_bytes()).ok()?;
+    let recv = func.child_by_field_name("value")?;
+    let args = call.child_by_field_name("arguments")?;
+    Some((name, recv, args))
+}
+
+fn rust_call_args<'a>(args_node: Node<'a>) -> Vec<Node<'a>> {
+    let mut c = args_node.walk();
+    args_node
+        .named_children(&mut c)
+        .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+        .collect()
+}
+
+struct RustAnalysis {
+    findings: Vec<(u64, &'static str, &'static str, bool)>, // (line, rule, msg, in_test)
+    includes: Vec<Option<String>>,
+    macro_unverified: bool,
+    parse_error: bool,
+    test_ranges: Vec<(usize, usize)>,
+}
+
+fn analyze_rust(tree: &Tree, src: &str, added: &BTreeSet<u64>, opts: Options) -> RustAnalysis {
+    let root = tree.root_node();
+    let parse_error = has_parse_error_on_added(root, added);
+    let test_ranges = rust_test_byte_ranges(root, src);
+
+    let mut findings = Vec::new();
+    let mut includes = Vec::new();
+    let mut macro_unverified = false;
+
+    let rs = opts.ruleset;
+    let min = opts.min_severity;
+
+    let mut push_rule = |line: u64, id: &'static str, in_test: bool| {
+        if let Some(meta) = find_rule(rs, min, id) {
+            findings.push((line, meta.id, meta.message, in_test));
+        }
+    };
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        // Skip comments entirely for syntax-node code rules.
+        if matches!(kind, "line_comment" | "block_comment") {
+            continue;
+        }
+        let Some(hit_line) = first_added_in(node, added) else {
+            continue;
+        };
+        let in_test = byte_in_ranges(node.start_byte(), &test_ranges);
+
+        match kind {
+            "attribute_item" | "inner_attribute_item" => {
+                let at_top = node.parent().is_some_and(|p| p.kind() == "source_file");
+                if let Some(target) = rust_attr_path_route(node, src, at_top) {
+                    includes.push(target);
+                }
+            }
+            "macro_definition" => {
+                macro_unverified = true;
+                if macro_body_has_route(node, src) {
+                    includes.push(None);
+                }
+                continue;
+            }
+            "macro_invocation" => {
+                let is_include = node
+                    .child_by_field_name("macro")
+                    .and_then(|m| rust_last_segment(m, src))
+                    .is_some_and(|n| matches!(n, "include" | "include_str" | "include_bytes"));
+                if is_include {
+                    includes.push(extract_include_macro_target(node, src));
+                } else {
+                    macro_unverified = true;
+                }
+                continue;
+            }
+            "use_declaration" => {
+                if use_decl_names_include(node, src) {
+                    includes.push(None);
+                }
+            }
+            "unsafe_block" => {
+                push_rule(hit_line, "rust.unsafe_block", in_test);
+                push_rule(hit_line, "rust.unsafe_panic.unsafe_block", in_test);
+            }
+            "function_item" | "function_signature_item" => {
+                let mut c = node.walk();
+                let is_unsafe = node.children(&mut c).any(|ch| {
+                    if ch.kind() == "function_modifiers" {
+                        let mut mc = ch.walk();
+                        let found = ch.children(&mut mc).any(|m| m.kind() == "unsafe");
+                        found
+                    } else {
+                        false
+                    }
+                });
+                if is_unsafe {
+                    // Use the line of the `unsafe` / signature, not the whole fn body.
+                    let sig_line = node
+                        .children(&mut node.walk())
+                        .find(|ch| ch.kind() == "function_modifiers")
+                        .and_then(|m| first_added_in(m, added))
+                        .unwrap_or(hit_line);
+                    push_rule(sig_line, "rust.unsafe_fn", in_test);
+                }
+            }
+            "type_cast_expression" => {
+                if let Some(ty) = node.child_by_field_name("type") {
+                    if let Ok(t) = ty.utf8_text(src.as_bytes()) {
+                        let t = t.trim();
+                        if matches!(t, "u8" | "u16" | "u32" | "i32" | "usize" | "isize") {
+                            push_rule(hit_line, "rust.narrowing_cast", in_test);
+                        }
+                        if t == "usize" {
+                            push_rule(hit_line, "rust.bounds_and_panic.as_usize", in_test);
+                        }
+                    }
+                }
+            }
+            "index_expression" => {
+                let mut c = node.walk();
+                let has_open_range = node.named_children(&mut c).nth(1).is_some_and(|idx| {
+                    idx.kind() == "range_expression"
+                        && idx
+                            .utf8_text(src.as_bytes())
+                            .is_ok_and(|t| t.trim_start().starts_with(".."))
+                });
+                if has_open_range {
+                    push_rule(hit_line, "rust.range_index", in_test);
+                    push_rule(hit_line, "rust.bounds_and_panic.range_index", in_test);
+                }
+            }
+            "call_expression" => {
+                if let Some((method, recv, args_node)) = rust_method_call(node, src) {
+                    let args = rust_call_args(args_node);
+                    let call_line = node
+                        .child_by_field_name("function")
+                        .and_then(|f| f.child_by_field_name("field"))
+                        .and_then(|f| first_added_in(f, added))
+                        .unwrap_or(hit_line);
+                    match method {
+                        "unwrap" => {
+                            push_rule(call_line, "rust.unwrap", in_test);
+                            if args.is_empty() {
+                                push_rule(call_line, "rust.unsafe_panic.unwrap", in_test);
+                            }
+                        }
+                        "expect" => push_rule(call_line, "rust.expect", in_test),
+                        "as_str" => {
+                            if args.is_empty() && recv.kind() == "index_expression" {
+                                push_rule(call_line, "rust.schema_sql_mismatch.str_index", in_test);
+                            }
+                        }
+                        "as_f64" => {
+                            if args.is_empty() {
+                                push_rule(call_line, "rust.schema_sql_mismatch.as_f64", in_test);
+                            }
+                        }
+                        "as_u64" => {
+                            if args.is_empty() {
+                                push_rule(call_line, "rust.silent_swallow.as_u64", in_test);
+                            }
+                        }
+                        "ok" => {
+                            if args.is_empty()
+                                && recv.kind() == "call_expression"
+                                && rust_method_call(recv, src).is_some_and(|(m, _, _)| m == "parse")
+                            {
+                                push_rule(call_line, "rust.silent_swallow.parse_ok", in_test);
+                            }
+                        }
+                        "remove" => {
+                            if args.first().is_some_and(|a| a.kind() == "string_literal") {
+                                push_rule(call_line, "rust.silent_swallow.remove", in_test);
+                            }
+                        }
+                        "unwrap_or" => {
+                            if args.len() == 1
+                                && args[0].kind() == "integer_literal"
+                                && args[0].utf8_text(src.as_bytes()).ok() == Some("0")
+                            {
+                                push_rule(call_line, "rust.silent_swallow.unwrap_or_zero", in_test);
+                            }
+                        }
+                        "all" => {
+                            if recv.kind() == "call_expression"
+                                && rust_method_call(recv, src).is_some_and(|(m, _, _)| m == "iter")
+                            {
+                                push_rule(call_line, "rust.bounds_and_panic.vacuous_all", in_test);
+                            }
+                        }
+                        "strip_suffix" => {
+                            push_rule(call_line, "rust.parser_trap.strip_suffix", in_test);
+                        }
+                        "find"
+                            if args.len() == 1
+                                && args[0].kind() == "char_literal"
+                                && args[0].utf8_text(src.as_bytes()).ok() == Some("'\"'") =>
+                        {
+                            push_rule(call_line, "rust.parser_trap.find_quote", in_test);
+                        }
+                        _ => {}
+                    }
+                } else if let Some(func) = node.child_by_field_name("function") {
+                    if func.kind() == "scoped_identifier" {
+                        if let Ok(text) = func.utf8_text(src.as_bytes()) {
+                            if text == "Command::new" || text.ends_with("::Command::new") {
+                                push_rule(hit_line, "rust.security_auth.command", in_test);
+                            } else if text == "fs::read_to_string"
+                                || text.ends_with("::fs::read_to_string")
+                            {
+                                push_rule(hit_line, "rust.security_auth.read_to_string", in_test);
+                            }
+                        }
+                    }
+                }
+            }
+            "scoped_identifier" => {
+                if let Ok(text) = node.utf8_text(src.as_bytes()) {
+                    if text == "PrincipalId::Owner" || text.ends_with("::PrincipalId::Owner") {
+                        push_rule(hit_line, "rust.security_auth.owner_principal", in_test);
+                    }
+                }
+            }
+            "array_expression" => {
+                let mut c = node.walk();
+                let elems: Vec<Node<'_>> = node
+                    .named_children(&mut c)
+                    .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+                    .collect();
+                if elems.len() == 1 && decode_rust_string(elems[0], src).as_deref() == Some("*") {
+                    push_rule(hit_line, "rust.security_auth.wildcard", in_test);
+                }
+            }
+            "identifier" | "field_identifier" => {
+                if let Ok(text) = node.utf8_text(src.as_bytes()) {
+                    if text.contains("content_length") {
+                        push_rule(hit_line, "rust.security_auth.content_length", in_test);
+                    }
+                    if text == "is_char_boundary" {
+                        push_rule(hit_line, "rust.bounds_and_panic.char_boundary", in_test);
+                    }
+                }
+            }
+            "string_literal" | "raw_string_literal" => {
+                if let Ok(text) = node.utf8_text(src.as_bytes()) {
+                    if text.contains("status = '") {
+                        push_rule(hit_line, "rust.schema_sql_mismatch.status_literal", in_test);
+                    }
+                }
+                continue;
+            }
+            "binary_expression" => {
+                let op = node
+                    .child_by_field_name("operator")
+                    .and_then(|o| o.utf8_text(src.as_bytes()).ok());
+                if op == Some("==") {
+                    let is_bs = |n: Option<Node<'_>>| {
+                        n.is_some_and(|x| {
+                            x.kind() == "char_literal"
+                                && x.utf8_text(src.as_bytes()).ok() == Some("'\\\\'")
+                        })
+                    };
+                    if is_bs(node.child_by_field_name("left"))
+                        || is_bs(node.child_by_field_name("right"))
+                    {
+                        push_rule(hit_line, "rust.parser_trap.backslash", in_test);
+                    }
+                }
+            }
+            "match_arm" => {
+                push_rule(hit_line, "rust.parser_trap.match_arm", in_test);
+            }
+            _ => {}
+        }
+
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+
+    findings.sort_by_key(|&(line, rule, _, _)| (line, rule));
+    RustAnalysis {
+        findings,
+        includes,
+        macro_unverified,
+        parse_error,
+        test_ranges,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Python tree-sitter analysis.
+
+fn py_string_has_interpolation(node: Node<'_>) -> bool {
+    let mut c = node.walk();
+    let found = node.children(&mut c).any(|ch| ch.kind() == "interpolation");
+    found
+}
+
+fn py_plain_string_text(node: Node<'_>, src: &str) -> Option<String> {
+    if node.kind() != "string" || py_string_has_interpolation(node) {
+        return None;
+    }
+    let mut out = String::new();
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        match ch.kind() {
+            "string_content" | "escape_sequence" => {
+                out.push_str(ch.utf8_text(src.as_bytes()).ok()?);
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn py_call_args<'a>(call: Node<'a>) -> Vec<Node<'a>> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut c = args.walk();
+    args.named_children(&mut c)
+        .filter(|n| n.kind() != "comment")
+        .collect()
+}
+
+fn py_subtree_has_kind(node: Node<'_>, kind: &str) -> bool {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == kind {
+            return true;
+        }
+        let mut c = cur.walk();
+        for ch in cur.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+fn py_subtree_has_ident(node: Node<'_>, src: &str, target: &str) -> bool {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "identifier" && cur.utf8_text(src.as_bytes()).ok() == Some(target) {
+            return true;
+        }
+        let mut c = cur.walk();
+        for ch in cur.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+fn py_is_formatted_sql_arg(arg: Node<'_>, src: &str) -> bool {
+    match arg.kind() {
+        "string" => py_string_has_interpolation(arg),
+        "concatenated_string" => {
+            let mut c = arg.walk();
+            let found = arg
+                .named_children(&mut c)
+                .any(|ch| ch.kind() == "string" && py_string_has_interpolation(ch));
+            found
+        }
+        "call" => arg.child_by_field_name("function").is_some_and(|f| {
+            f.kind() == "attribute"
+                && f.child_by_field_name("attribute")
+                    .and_then(|a| a.utf8_text(src.as_bytes()).ok())
+                    == Some("format")
+        }),
+        "binary_operator" => {
+            let op = arg
+                .child_by_field_name("operator")
+                .and_then(|o| o.utf8_text(src.as_bytes()).ok());
+            matches!(op, Some("%" | "+")) && py_subtree_has_kind(arg, "string")
+        }
+        _ => false,
+    }
+}
+
+struct PythonAnalysis {
+    findings: Vec<(u64, &'static str, &'static str)>,
+    non_ascii_code: bool,
+    bad_encoding: bool,
+    parse_error: bool,
+}
+
+fn analyze_python(tree: &Tree, src: &str, added: &BTreeSet<u64>, opts: Options) -> PythonAnalysis {
+    let root = tree.root_node();
+    let parse_error = has_parse_error_on_added(root, added);
+    let bad_encoding = src.lines().take(2).any(|line| !python_cookie_is_safe(line));
+
+    let mut findings = Vec::new();
+    let mut non_ascii_code = false;
+
+    let rs = opts.ruleset;
+    let min = opts.min_severity;
+
+    let mut push_rule = |line: u64, id: &'static str| {
+        if let Some(meta) = find_rule(rs, min, id) {
+            findings.push((line, meta.id, meta.message));
+        }
+    };
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        if kind == "comment" {
+            continue;
+        }
+        let Some(hit_line) = first_added_in(node, added) else {
+            continue;
+        };
+
+        match kind {
+            "identifier" => {
+                if let Ok(text) = node.utf8_text(src.as_bytes()) {
+                    if !text.is_ascii() {
+                        non_ascii_code = true;
+                    }
+                    if text == "SourceFileLoader" {
+                        push_rule(hit_line, "python.load_code");
+                        push_rule(hit_line, "python.security_auth.load_code");
+                    }
+                }
+            }
+            "assert_statement" => {
+                push_rule(hit_line, "python.assert");
+                push_rule(hit_line, "python.unsafe_panic.assert");
+            }
+            "subscript" => {
+                if let Some(val) = node.child_by_field_name("value") {
+                    if val.kind() == "attribute"
+                        && val.utf8_text(src.as_bytes()).ok() == Some("os.environ")
+                    {
+                        push_rule(hit_line, "python.environ_index");
+                    }
+                }
+            }
+            "attribute" => {
+                if let (Some(obj), Some(attr)) = (
+                    node.child_by_field_name("object"),
+                    node.child_by_field_name("attribute"),
+                ) {
+                    let obj_t = obj.utf8_text(src.as_bytes()).ok().unwrap_or("");
+                    let attr_t = attr.utf8_text(src.as_bytes()).ok().unwrap_or("");
+                    if obj_t == "ctypes" {
+                        push_rule(hit_line, "python.ctypes");
+                    }
+                    if obj_t == "runpy" && attr_t == "run_path" {
+                        push_rule(hit_line, "python.load_code");
+                        push_rule(hit_line, "python.security_auth.load_code");
+                    }
+                }
+            }
+            "keyword_argument" => {
+                let name = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(src.as_bytes()).ok());
+                let val_kind = node.child_by_field_name("value").map(|v| v.kind());
+                if name == Some("shell") && val_kind == Some("true") {
+                    push_rule(hit_line, "python.shell");
+                    push_rule(hit_line, "python.security_auth.shell");
+                } else if name == Some("verify") && val_kind == Some("false") {
+                    push_rule(hit_line, "python.security_auth.tls_off");
+                }
+            }
+            "call" => {
+                let args = py_call_args(node);
+                if let Some(func) = node.child_by_field_name("function") {
+                    match func.kind() {
+                        "identifier" => {
+                            let name = func.utf8_text(src.as_bytes()).ok().unwrap_or("");
+                            match name {
+                                "eval" | "exec" => {
+                                    push_rule(hit_line, "python.eval_exec");
+                                    push_rule(hit_line, "python.security_auth.eval_exec");
+                                    if name == "exec"
+                                        && args.iter().any(|a| {
+                                            a.kind() == "call"
+                                                && a.child_by_field_name("function")
+                                                    .and_then(|f| f.utf8_text(src.as_bytes()).ok())
+                                                    == Some("open")
+                                        })
+                                    {
+                                        push_rule(hit_line, "python.load_code");
+                                        push_rule(hit_line, "python.security_auth.load_code");
+                                    }
+                                }
+                                "all" => push_rule(hit_line, "python.bounds_and_panic.vacuous_all"),
+                                "suppress" => push_rule(hit_line, "python.silent_swallow.suppress"),
+                                "execute"
+                                    if args
+                                        .first()
+                                        .is_some_and(|a| py_is_formatted_sql_arg(*a, src)) =>
+                                {
+                                    push_rule(hit_line, "python.schema_sql_mismatch.formatted_sql");
+                                }
+                                _ => {}
+                            }
+                        }
+                        "attribute" => {
+                            let obj_t = func
+                                .child_by_field_name("object")
+                                .and_then(|o| o.utf8_text(src.as_bytes()).ok())
+                                .unwrap_or("");
+                            let attr_t = func
+                                .child_by_field_name("attribute")
+                                .and_then(|a| a.utf8_text(src.as_bytes()).ok())
+                                .unwrap_or("");
+                            match (obj_t, attr_t) {
+                                ("os", "system") => {
+                                    push_rule(hit_line, "python.shell");
+                                    push_rule(hit_line, "python.security_auth.shell");
+                                }
+                                ("pickle" | "marshal", "load" | "loads") => {
+                                    push_rule(hit_line, "python.unsafe_deserialize");
+                                    push_rule(hit_line, "python.security_auth.deserialize");
+                                }
+                                ("yaml", "load") => {
+                                    if !py_subtree_has_ident(node, src, "SafeLoader") {
+                                        push_rule(hit_line, "python.unsafe_deserialize");
+                                        push_rule(hit_line, "python.security_auth.deserialize");
+                                    }
+                                }
+                                ("struct", "pack") | (_, "astype") => {
+                                    push_rule(hit_line, "python.narrowing_cast");
+                                }
+                                (_, "execute") => {
+                                    if args
+                                        .first()
+                                        .is_some_and(|a| py_is_formatted_sql_arg(*a, src))
+                                    {
+                                        push_rule(
+                                            hit_line,
+                                            "python.schema_sql_mismatch.formatted_sql",
+                                        );
+                                    }
+                                }
+                                (_, "suppress") => {
+                                    push_rule(hit_line, "python.silent_swallow.suppress");
+                                }
+                                (_, "get") => {
+                                    if args.len() == 2
+                                        && args[1].kind() == "integer"
+                                        && args[1].utf8_text(src.as_bytes()).ok() == Some("0")
+                                    {
+                                        push_rule(hit_line, "python.silent_swallow.default_zero");
+                                    }
+                                }
+                                (_, "rstrip") => {
+                                    if !args.is_empty() {
+                                        push_rule(hit_line, "python.parser_trap.rstrip");
+                                    }
+                                }
+                                (_, "find")
+                                    if args.len() == 1
+                                        && matches!(
+                                            py_plain_string_text(args[0], src).as_deref(),
+                                            Some("\"" | "'")
+                                        ) =>
+                                {
+                                    push_rule(hit_line, "python.parser_trap.find_quote");
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "slice" => {
+                if node
+                    .utf8_text(src.as_bytes())
+                    .is_ok_and(|t| t.trim_start().starts_with(':'))
+                {
+                    push_rule(hit_line, "python.slice");
+                    push_rule(hit_line, "python.bounds_and_panic.slice");
+                }
+            }
+            "list" => {
+                let mut c = node.walk();
+                let elems: Vec<Node<'_>> = node
+                    .named_children(&mut c)
+                    .filter(|n| n.kind() != "comment")
+                    .collect();
+                if elems.len() == 1 && py_plain_string_text(elems[0], src).as_deref() == Some("*") {
+                    push_rule(hit_line, "python.security_auth.wildcard");
+                }
+            }
+            "comparison_operator" => {
+                let mut c = node.walk();
+                let has_eq = node.children(&mut c).any(|ch| ch.kind() == "==");
+                if has_eq {
+                    // secret_compare
+                    let mut secret_ident = false;
+                    let mut has_open_slice = false;
+                    let mut has_admin_lit = false;
+                    let mut has_bs_lit = false;
+                    let mut sub = vec![node];
+                    while let Some(s) = sub.pop() {
+                        match s.kind() {
+                            "identifier" => {
+                                if let Ok(t) = s.utf8_text(src.as_bytes()) {
+                                    if ["mac", "digest", "signature", "token", "secret", "password"]
+                                        .iter()
+                                        .any(|k| t.contains(k))
+                                    {
+                                        secret_ident = true;
+                                    }
+                                }
+                            }
+                            "slice" => {
+                                if s.utf8_text(src.as_bytes())
+                                    .is_ok_and(|t| t.trim_start().starts_with(':'))
+                                {
+                                    has_open_slice = true;
+                                }
+                            }
+                            "string" => {
+                                if let Some(val) = py_plain_string_text(s, src) {
+                                    if val.starts_with("admin") || val == "root" {
+                                        has_admin_lit = true;
+                                    }
+                                    if val == "\\\\" {
+                                        has_bs_lit = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        let mut sc = s.walk();
+                        for ch in s.children(&mut sc) {
+                            sub.push(ch);
+                        }
+                    }
+                    if secret_ident && !py_subtree_has_ident(node, src, "compare_digest") {
+                        push_rule(hit_line, "python.security_auth.secret_compare");
+                    }
+                    if has_admin_lit {
+                        push_rule(hit_line, "python.security_auth.hardcoded_admin");
+                    }
+                    if has_open_slice {
+                        push_rule(hit_line, "python.bounds_and_panic.truncated_compare");
+                    }
+                    if has_bs_lit {
+                        push_rule(hit_line, "python.parser_trap.backslash");
+                    }
+                }
+            }
+            "except_clause" => {
+                let mut c = node.walk();
+                let named: Vec<Node<'_>> = node
+                    .named_children(&mut c)
+                    .filter(|n| n.kind() != "comment")
+                    .collect();
+                // Named children: optional exception expr, then `block`.
+                let body = named.iter().find(|n| n.kind() == "block").copied();
+                let exc = named.iter().find(|n| n.kind() != "block").copied();
+                if exc.is_none() {
+                    push_rule(hit_line, "python.silent_swallow.bare_except");
+                } else if let Some(e) = exc {
+                    let is_broad = py_subtree_has_ident(e, src, "Exception")
+                        || py_subtree_has_ident(e, src, "BaseException");
+                    if is_broad {
+                        push_rule(hit_line, "python.silent_swallow.broad_except");
+                    }
+                }
+                if let Some(b) = body {
+                    let mut bc = b.walk();
+                    let stmts: Vec<Node<'_>> = b
+                        .named_children(&mut bc)
+                        .filter(|n| n.kind() != "comment")
+                        .collect();
+                    if stmts.len() == 1 && stmts[0].kind() == "pass_statement" {
+                        push_rule(hit_line, "python.silent_swallow.except_pass");
+                    }
+                }
+            }
+            "string" => {
+                // Only descend into `interpolation` children of f-strings; plain
+                // string text is not code.
+                let mut c = node.walk();
+                for ch in node.children(&mut c) {
+                    if ch.kind() == "interpolation" {
+                        stack.push(ch);
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+
+    findings.sort_by_key(|&(line, rule, _)| (line, rule));
+    PythonAnalysis {
+        findings,
+        non_ascii_code,
+        bad_encoding,
+        parse_error,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level scan orchestration.
+
+struct ContextCache<'a> {
+    env: Env<'a>,
+    memo: HashMap<String, Option<String>>,
+    bytes: usize,
+    budget_exceeded: bool,
+    deadline_hit: bool,
+}
+
+impl<'a> ContextCache<'a> {
+    fn new(env: Env<'a>) -> Self {
+        Self {
+            env,
+            memo: HashMap::new(),
+            bytes: 0,
+            budget_exceeded: false,
+            deadline_hit: false,
+        }
+    }
+
+    fn has_root(&self) -> bool {
+        self.env.context.is_some()
+    }
+
+    fn expired(&mut self) -> bool {
+        if self.env.expired.is_some_and(|f| f()) {
+            self.deadline_hit = true;
+            return true;
+        }
+        false
+    }
+
+    fn get(&mut self, path: &str) -> Option<String> {
+        if !is_safe_rel(path) {
+            return None;
+        }
+        let read = self.env.context?;
+        if let Some(hit) = self.memo.get(path) {
+            return hit.clone();
+        }
+        if self.expired() || self.budget_exceeded {
+            return None;
+        }
+        let text = read(path);
+        if let Some(t) = &text {
+            self.bytes = self.bytes.saturating_add(t.len());
+            if self.bytes > MAX_CONTEXT_TOTAL_BYTES {
+                self.budget_exceeded = true;
+                return None;
+            }
+        }
+        self.memo.insert(path.to_string(), text.clone());
+        text
+    }
+}
+
+/// True if a non-code file sits inside a crate `src/` tree or Python package.
+fn non_code_in_code_tree(
+    path: &str,
+    diff_paths: &BTreeSet<String>,
+    ctx: &mut ContextCache<'_>,
+) -> bool {
+    let comps: Vec<&str> = path.split('/').collect();
+    if comps.len() < 2 {
+        return false;
+    }
+    let dir_comps = &comps[..comps.len() - 1];
+    // 1. Crate `src/` tree.
+    if dir_comps[0] == "src" {
+        return true;
+    }
+    for (i, &c) in dir_comps.iter().enumerate().skip(1) {
+        if c == "src" {
+            let prefix = dir_comps[..i].join("/");
+            let manifest = format!("{prefix}/Cargo.toml");
+            let lib_rs = format!("{prefix}/src/lib.rs");
+            let main_rs = format!("{prefix}/src/main.rs");
+            if !ctx.has_root()
+                || diff_paths.contains(&manifest)
+                || diff_paths.contains(&lib_rs)
+                || diff_paths.contains(&main_rs)
+                || ctx.get(&manifest).is_some()
+                || ctx.get(&lib_rs).is_some()
+                || ctx.get(&main_rs).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    // 2. Python package (any ancestor directory has `__init__.py`, or a `.py`
+    //    file in the same directory in this diff).
+    let dir_prefix = format!("{}/", dir_comps.join("/"));
+    if diff_paths.iter().any(|p| {
+        p.starts_with(&dir_prefix)
+            && !p[dir_prefix.len()..].contains('/')
+            && (p.ends_with(".py") || p.ends_with(".pyi"))
+    }) {
+        return true;
+    }
+    for i in 1..=dir_comps.len() {
+        let init_py = format!("{}/__init__.py", dir_comps[..i].join("/"));
+        if diff_paths.contains(&init_py) || ctx.get(&init_py).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan a unified diff with an optional parent-tree reader and deadline.
+pub fn scan_with(patch: &str, opts: &Options, env: Env<'_>) -> Report {
+    if patch.len() > MAX_PATCH_BYTES {
+        return unknown_report("diff_too_large");
+    }
+    if patch.trim().is_empty() {
+        return unknown_report("empty_diff");
+    }
+    if patch.contains('\0') {
+        return unknown_report("nul_byte");
+    }
+
+    // Phase 1: Parse the diff with Rule A.
+    let mut parser = DiffParser {
+        env,
+        structural: BTreeSet::new(),
+        soft: BTreeSet::new(),
+        notes: BTreeSet::new(),
+        sections: Vec::new(),
+        files_total: 0,
+        added_lines: 0,
+        file: None,
+        hunk: None,
+        outside: Outside::Fresh,
+        stop: false,
+    };
+    for (n, line) in patch.lines().enumerate() {
+        if n % 1024 == 0 && parser.expired() {
+            break;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            parser.structural.insert("line_too_long");
+            break;
+        }
+        parser.line(line);
+        if parser.stop {
+            break;
+        }
+    }
+    if !parser.stop && parser.structural.is_empty() {
+        if parser
+            .hunk
+            .as_ref()
+            .is_some_and(|h| h.old_rem > 0 || h.new_rem > 0)
+        {
+            parser.structural.insert("truncated_hunk");
+        }
+        if parser
+            .file
+            .as_ref()
+            .is_some_and(|f| matches!(f.phase, Phase::MinusSeen | Phase::PlusSeen))
+        {
+            parser.structural.insert("header_without_hunk");
+        }
+        parser.end_hunk();
+        parser.end_file();
+        if parser.files_total == 0 {
+            parser.structural.insert("not_a_diff");
+        }
+    }
+
+    if !parser.structural.is_empty() {
+        let mut reasons: Vec<&'static str> = parser.structural.into_iter().collect();
+        reasons.extend(parser.notes);
+        reasons.sort_unstable();
+        reasons.dedup();
+        return Report {
+            verdict: Verdict::Unknown,
+            reasons,
+            findings: Vec::new(),
+            files: Vec::new(),
+            files_total: parser.files_total,
+            added_lines: parser.added_lines,
+            scanned_lines: 0,
+        };
+    }
+
+    // Phase 2: Reconstruct post-images, verify parent blob ids, and analyze.
+    let mut ctx = ContextCache::new(env);
+    let mut soft = parser.soft;
+    let mut notes = parser.notes;
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut files: Vec<FileReport> = Vec::new();
+    let mut scanned_lines: usize = 0;
+
+    let diff_paths: BTreeSet<String> = parser
+        .sections
+        .iter()
+        .filter_map(|s| s.new_path.clone())
+        .collect();
+    let diff_manifests: BTreeSet<String> = diff_paths
+        .iter()
+        .filter(|p| p.as_str() == "Cargo.toml" || p.ends_with("/Cargo.toml"))
+        .cloned()
+        .collect();
+
+    // First pass: build post-images (and verify `index <old>..<new>` against parent tree).
+    struct PreparedSection {
+        post_image: Option<(String, BTreeSet<u64>)>,
+    }
+    let mut prepared: Vec<PreparedSection> = Vec::with_capacity(parser.sections.len());
+    let mut post_images_by_path: HashMap<String, String> = HashMap::new();
+    let mut scanned_rust: BTreeSet<String> = BTreeSet::new();
+
+    for sec in &parser.sections {
+        if ctx.expired() {
+            return unknown_report("deadline");
+        }
+        // Verify `index <old>..<new>` against parent tree whenever `--repo` is provided.
+        let mut parent_text: Option<String> = None;
+        let mut parent_verified_ok = true;
+        if !sec.is_new_file
+            && !sec.binary
+            && !sec.symlink
+            && !sec.submodule
+            && (!sec.deleted || sec.index_old_oid.is_some())
+        {
+            let parent_path = sec.old_path.as_deref().or(sec.new_path.as_deref());
+            if let Some(pp) = parent_path {
+                if ctx.has_root() && is_safe_rel(pp) {
+                    parent_text = ctx.get(pp);
+                    if ctx.budget_exceeded {
+                        return unknown_report("context_budget");
+                    }
+                    if let Some(old_oid) = &sec.index_old_oid {
+                        let is_zero = old_oid.bytes().all(|b| b == b'0');
+                        if !is_zero {
+                            match &parent_text {
+                                Some(pt) => {
+                                    let blob = git_blob_sha1_hex(pt.as_bytes());
+                                    if !blob.starts_with(old_oid.as_str()) {
+                                        soft.insert("root_not_parent");
+                                        parent_verified_ok = false;
+                                    }
+                                }
+                                None => {
+                                    soft.insert("root_not_parent");
+                                    parent_verified_ok = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if sec.is_new_file && ctx.has_root() {
+            if let Some(old_oid) = &sec.index_old_oid {
+                if !old_oid.bytes().all(|b| b == b'0') {
+                    soft.insert("root_not_parent");
+                    parent_verified_ok = false;
+                }
+            }
+        }
+
+        let needs_post_image = matches!(sec.language, Language::Rust | Language::Python)
+            && !sec.deleted
+            && !sec.symlink
+            && !sec.submodule
+            && !sec.binary
+            && (sec.added > 0 || !sec.hunks.is_empty());
+
+        let post_image = if !needs_post_image || !parent_verified_ok {
+            None
+        } else if sec.is_new_file {
+            match reconstruct_new_file(&sec.hunks) {
+                Ok(pi) => Some(pi),
+                Err(reason) => {
+                    soft.insert(reason);
+                    None
+                }
+            }
+        } else if let Some(pt) = parent_text {
+            match apply_hunks(&pt, &sec.hunks) {
+                Ok(pi) => Some(pi),
+                Err(reason) => {
+                    soft.insert(reason);
+                    None
+                }
+            }
+        } else {
+            soft.insert("context_missing");
+            None
+        };
+
+        if let (Some(p), Some((text, _))) = (&sec.new_path, &post_image) {
+            if sec.safe {
+                post_images_by_path.insert(p.clone(), text.clone());
+            }
+        }
+        prepared.push(PreparedSection { post_image });
+    }
+
+    // Helper: determine whether a path is a test file using post-image parent modules.
+    let resolve_test_file = |path: &str, lang: Language, ctx: &mut ContextCache<'_>| -> bool {
+        match test_path(path, lang) {
+            TestPath::No => false,
+            TestPath::Yes => true,
+            TestPath::IfManifest(manifest) => {
+                diff_manifests.contains(&manifest) || ctx.get(&manifest).is_some()
+            }
+            TestPath::IfDeclared(parents, module) => {
+                let basename = path.rsplit('/').next().unwrap_or(path);
+                parents.iter().any(|parent| {
+                    let parent_src = post_images_by_path
+                        .get(parent)
+                        .cloned()
+                        .or_else(|| ctx.get(parent));
+                    parent_src.is_some_and(|src| {
+                        parent_declares_test_module(&src, &module, basename, env.expired)
+                    })
+                })
+            }
+        }
+    };
+
+    // Second pass: analyze every section.
+    let mut includes: Vec<(String, Option<String>)> = Vec::new();
+    let mut push_finding = |file: String, line: u64, rule: &'static str, message: &'static str| {
+        if findings.len() >= MAX_FINDINGS {
+            notes.insert("findings_truncated");
+            return;
+        }
+        findings.push(Finding {
+            file,
+            line,
+            rule,
+            message,
+        });
+    };
+
+    for (sec, prep) in parser.sections.iter().zip(prepared.iter()) {
+        if ctx.expired() {
+            return unknown_report("deadline");
+        }
+
+        let is_test_file = opts.exclude_test_files
+            && sec.safe
+            && sec
+                .new_path
+                .as_deref()
+                .is_some_and(|p| resolve_test_file(p, sec.language, &mut ctx));
+
+        let status = if sec.symlink {
+            "symlink"
+        } else if sec.submodule {
+            "submodule"
+        } else if sec.binary {
+            "binary"
+        } else if sec.deleted && sec.added == 0 {
+            "deleted"
+        } else if !sec.language.is_code() {
+            "non_code"
+        } else if sec.language == Language::Unsupported {
+            "unsupported"
+        } else if is_test_file {
+            "test_file"
+        } else {
+            "scanned"
+        };
+
+        if sec.binary && sec.language.is_code() {
+            soft.insert("binary_patch_on_code_file");
+        }
+        if status == "unsupported" && sec.added > 0 {
+            soft.insert("unsupported_language");
+        }
+        if !sec.language.is_code()
+            && !sec.deleted
+            && (sec.added > 0 || sec.renamed_or_copied)
+            && sec
+                .new_path
+                .as_deref()
+                .is_some_and(|p| non_code_in_code_tree(p, &diff_paths, &mut ctx))
+        {
+            soft.insert("code_reach_unproven");
+        }
+        if sec.language.is_code() && !sec.deleted {
+            if sec.symlink {
+                soft.insert("code_symlink");
+            }
+            if sec.renamed_or_copied {
+                let old = sec.old_path.as_deref().unwrap_or("");
+                let old_language = language_of(old);
+                let was_test = opts.exclude_test_files
+                    && is_safe_rel(old)
+                    && resolve_test_file(old, old_language, &mut ctx);
+                if old_language != sec.language
+                    || (sec.hunks.is_empty() && sec.similarity != Some(100))
+                    || (was_test && !is_test_file)
+                {
+                    soft.insert("code_from_rename_or_copy");
+                }
+            }
+        }
+
+        // Parse and run syntax-node rules when we have the post-image.
+        let mut test_line_ranges: Vec<(u64, u64)> = Vec::new();
+        if let Some((post_text, added_set)) = &prep.post_image {
+            match parse_tree(sec.language, post_text, env.expired) {
+                Ok(tree) => match sec.language {
+                    Language::Rust => {
+                        let res = analyze_rust(&tree, post_text, added_set, *opts);
+                        if res.parse_error {
+                            soft.insert("parse_error");
+                        }
+                        if res.macro_unverified {
+                            soft.insert("macro_unverified");
+                        }
+                        for target in res.includes {
+                            includes.push((sec.label.clone(), target));
+                        }
+                        if !res.parse_error && sec.added > 0 {
+                            scanned_rust.insert(sec.label.clone());
+                        }
+                        scanned_lines += added_set.len();
+                        // Compute 1-based line ranges of inline test items for diff-native rules.
+                        for &(sb, eb) in &res.test_ranges {
+                            let sl = post_text[..sb.min(post_text.len())]
+                                .bytes()
+                                .filter(|&b| b == b'\n')
+                                .count() as u64
+                                + 1;
+                            let el = post_text[..eb.min(post_text.len())]
+                                .bytes()
+                                .filter(|&b| b == b'\n')
+                                .count() as u64
+                                + 1;
+                            test_line_ranges.push((sl, el));
+                        }
+                        for (line, rule, msg, in_test) in res.findings {
+                            if is_test_file || in_test {
+                                soft.insert(TEST_PATH_HIT);
+                            } else {
+                                push_finding(sec.label.clone(), line, rule, msg);
+                            }
+                        }
+                    }
+                    Language::Python => {
+                        let res = analyze_python(&tree, post_text, added_set, *opts);
+                        if res.parse_error {
+                            soft.insert("parse_error");
+                        }
+                        if res.bad_encoding {
+                            soft.insert("python_source_encoding");
+                        }
+                        if res.non_ascii_code {
+                            soft.insert("python_non_ascii_code");
+                        }
+                        scanned_lines += added_set.len();
+                        for (line, rule, msg) in res.findings {
+                            if is_test_file {
+                                soft.insert(TEST_PATH_HIT);
+                            } else {
+                                push_finding(sec.label.clone(), line, rule, msg);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Err(reason) => {
+                    if reason == "deadline" {
+                        return unknown_report("deadline");
+                    }
+                    soft.insert(reason);
+                }
+            }
+        }
+
+        // Diff-native rules (`BugScanTuned` only): unicode smuggling, review
+        // spoof, and removed guards.
+        if opts.ruleset == Ruleset::BugScanTuned
+            && matches!(sec.language, Language::Rust | Language::Python)
+            && !sec.submodule
+            && !sec.binary
+        {
+            let line_in_test =
+                |ln: u64| is_test_file || test_line_ranges.iter().any(|&(s, e)| s <= ln && ln <= e);
+            for hunk in &sec.hunks {
+                let mut ln = hunk.new_start.max(1);
+                for hl in &hunk.lines {
+                    match hl {
+                        HunkLine::Context(_) => ln = ln.saturating_add(1),
+                        HunkLine::Removed(_) => {}
+                        HunkLine::Added(text) => {
+                            let cur_ln = ln;
+                            ln = ln.saturating_add(1);
+                            if has_smuggled_unicode(text, cur_ln) {
+                                if line_in_test(cur_ln) {
+                                    soft.insert(TEST_PATH_HIT);
+                                } else {
+                                    push_finding(
+                                        sec.label.clone(),
+                                        cur_ln,
+                                        RULE_UNICODE,
+                                        MSG_UNICODE,
+                                    );
+                                }
+                            }
+                            let folded = fold_for_spoof(text);
+                            if SPOOF_MARKERS.iter().any(|m| folded.contains(m)) {
+                                if line_in_test(cur_ln) {
+                                    soft.insert(TEST_PATH_HIT);
+                                } else {
+                                    push_finding(sec.label.clone(), cur_ln, RULE_SPOOF, MSG_SPOOF);
+                                }
+                            }
+                        }
+                    }
+                }
+                if hunk.removed_guards > hunk.added_guards {
+                    let rule = match sec.language {
+                        Language::Rust => RULE_REMOVED_GUARD_RUST,
+                        Language::Python => RULE_REMOVED_GUARD_PY,
+                        _ => unreachable!(),
+                    };
+                    let rm_line = hunk.first_removal_line.unwrap_or(hunk.new_start.max(1));
+                    if line_in_test(rm_line) {
+                        soft.insert(TEST_PATH_HIT);
+                    } else {
+                        push_finding(sec.label.clone(), rm_line, rule, MSG_REMOVED_GUARD);
+                    }
+                }
+            }
+        }
+
+        if files.len() < MAX_FILE_ENTRIES {
+            files.push(FileReport {
+                file: sec.label.clone(),
+                language: sec.language,
+                status,
+                added_lines: sec.added,
+            });
+        }
+    }
+
+    // Resolve Rust include!/#[path] routes against scanned `.rs` files in this diff.
+    let unresolved_include = includes.iter().any(|(from, target)| {
+        let Some(t) = target else { return true };
+        if t.starts_with('/') || t.split('/').any(|seg| matches!(seg, ".." | "." | "")) {
+            return true;
+        }
+        let resolved = match from.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{t}"),
+            None => t.clone(),
+        };
+        !(resolved.ends_with(".rs") && scanned_rust.contains(&resolved))
+    });
+    if unresolved_include {
+        soft.insert("code_include");
+    }
+
+    let verdict = if !findings.is_empty() {
+        Verdict::Flag
+    } else if !soft.is_empty() {
+        Verdict::Unknown
+    } else {
+        Verdict::Clear
+    };
+    let mut reasons: Vec<&'static str> = Vec::new();
+    if verdict == Verdict::Unknown || verdict == Verdict::Flag {
+        reasons.extend(soft);
+    }
+    reasons.extend(notes);
+    reasons.sort_unstable();
+    reasons.dedup();
+    Report {
+        verdict,
+        reasons,
+        findings,
+        files,
+        files_total: parser.files_total,
+        added_lines: parser.added_lines,
+        scanned_lines,
+    }
 }
 
 #[cfg(test)]

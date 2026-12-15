@@ -9,9 +9,24 @@ fn plain() -> Options {
     Options::new(Ruleset::BugScan)
 }
 
+/// A new file containing `added` lines (standalone, no parent tree needed).
 fn diff(path: &str, added: &[&str]) -> String {
     let mut out = format!(
-        "diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,{} @@\n context\n",
+        "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..2222222\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+        added.len()
+    );
+    for line in added {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// An edit to an existing file (requires a parent tree to clear).
+fn edit_diff(path: &str, parent_line: &str, added: &[&str]) -> String {
+    let mut out = format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,{} @@\n {parent_line}\n",
         added.len() + 1
     );
     for line in added {
@@ -28,13 +43,16 @@ fn rules_of(report: &Report) -> Vec<&'static str> {
 
 #[test]
 fn rust_and_python_diffs_get_real_verdicts() {
-    let rust_bug = diff("src/lib.rs", &["    let n = v.parse().ok();"]);
-    let rust_ok = diff("src/lib.rs", &["    let total = a + b;"]);
+    let rust_bug = diff(
+        "src/lib.rs",
+        &["fn f() {", "    let n = v.parse().ok();", "}"],
+    );
+    let rust_ok = diff("src/lib.rs", &["fn f() {", "    let total = a + b;", "}"]);
     let py_bug = diff(
         "app/auth.py",
-        &["    return user_mac[:8] == expected_mac[:8]"],
+        &["def ok():", "    return user_mac[:8] == expected_mac[:8]"],
     );
-    let py_ok = diff("app/util.py", &["    total = a + b"]);
+    let py_ok = diff("app/util.py", &["def ok():", "    total = a + b"]);
     let r = scan(&rust_bug, &tuned(), None);
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
     assert_eq!(rules_of(&r), ["rust.silent_swallow.parse_ok"]);
@@ -54,14 +72,14 @@ fn rust_and_python_diffs_get_real_verdicts() {
     assert_eq!(scan(&py_ok, &tuned(), None).verdict, Verdict::Clear);
     // The original sweep covers Python too, instead of answering unknown.
     let r = scan(
-        &diff("pkg/m.py", &["    data = pickle.loads(blob)"]),
+        &diff("pkg/m.py", &["data = pickle.loads(blob)"]),
         &plain(),
         None,
     );
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
     assert_eq!(rules_of(&r), ["python.unsafe_deserialize"]);
     let r = scan(
-        &diff("src/a.rs", &["    let x = y.unwrap();"]),
+        &diff("src/a.rs", &["fn f() {", "    let x = y.unwrap();", "}"]),
         &plain(),
         None,
     );
@@ -89,23 +107,25 @@ fn every_rule_id_is_namespaced_and_unique() {
 
 #[test]
 fn python_rules_match_their_families_and_spare_lookalikes() {
-    let flagged = |line: &str| rules_of(&scan(&diff("svc/x.py", &[line]), &tuned(), None));
-    assert!(flagged("    subprocess.run(cmd, shell=True)").contains(&"python.security_auth.shell"));
-    assert!(flagged("    value = eval(text)").contains(&"python.security_auth.eval_exec"));
+    let flagged = |lines: &[&str]| rules_of(&scan(&diff("svc/x.py", lines), &tuned(), None));
+    assert!(flagged(&["subprocess.run(cmd, shell=True)"]).contains(&"python.security_auth.shell"));
+    assert!(flagged(&["value = eval(text)"]).contains(&"python.security_auth.eval_exec"));
     // A method named eval is not the builtin.
-    assert!(flagged("    model.eval()").is_empty());
-    assert!(flagged("    ast.literal_eval(text)").is_empty());
-    assert!(flagged("    cfg = yaml.load(fh)").contains(&"python.security_auth.deserialize"));
-    assert!(flagged("    cfg = yaml.load(fh, Loader=yaml.SafeLoader)").is_empty());
-    assert!(flagged("    cur.execute(f\"SELECT {col} FROM t\")")
+    assert!(flagged(&["model.eval()"]).is_empty());
+    assert!(flagged(&["ast.literal_eval(text)"]).is_empty());
+    assert!(flagged(&["cfg = yaml.load(fh)"]).contains(&"python.security_auth.deserialize"));
+    assert!(flagged(&["cfg = yaml.load(fh, Loader=yaml.SafeLoader)"]).is_empty());
+    assert!(flagged(&["cur.execute(f\"SELECT {col} FROM t\")"])
         .contains(&"python.schema_sql_mismatch.formatted_sql"));
-    assert!(flagged("    cur.execute(\"SELECT a FROM t WHERE id = ?\", (i,))").is_empty());
-    assert!(flagged("    except:").contains(&"python.silent_swallow.bare_except"));
-    assert!(flagged("    except ValueError: pass").contains(&"python.silent_swallow.except_pass"));
-    assert!(flagged("    return hmac.compare_digest(a_mac, b_mac)").is_empty());
-    assert!(flagged("    name = name.rstrip('.py')").contains(&"python.parser_trap.rstrip"));
+    assert!(flagged(&["cur.execute(\"SELECT a FROM t WHERE id = ?\", (i,))"]).is_empty());
+    assert!(flagged(&["try:", "    pass", "except:", "    x = 1"])
+        .contains(&"python.silent_swallow.bare_except"));
+    assert!(flagged(&["try:", "    x = 1", "except ValueError: pass"])
+        .contains(&"python.silent_swallow.except_pass"));
+    assert!(flagged(&["def f():", "    return hmac.compare_digest(a_mac, b_mac)"]).is_empty());
+    assert!(flagged(&["name = name.rstrip('.py')"]).contains(&"python.parser_trap.rstrip"));
     // Comments are not code for the code rules.
-    assert!(flagged("    # subprocess.run(cmd, shell=True)").is_empty());
+    assert!(flagged(&["# subprocess.run(cmd, shell=True)"]).is_empty());
 }
 
 #[test]
@@ -125,102 +145,140 @@ diff --git a/svc/m.py b/svc/m.py
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
     assert_eq!(rules_of(&r), ["python.removed_guard"]);
     assert_eq!(r.findings[0].line, 11);
-    // Moving a guard is not removing it.
+    // Moving a guard is not removing it (verified with parent tree).
+    let parent_rs =
+        "fn f(x: bool, y: bool) -> Result<(), ()> {\n    if x { return Err(()); }\n    Ok(())\n}\n";
     let moved = "\
 diff --git a/src/a.rs b/src/a.rs
 --- a/src/a.rs
 +++ b/src/a.rs
-@@ -1,3 +1,3 @@
--    if x { return Err(e); }
-+    if x && y { return Err(e); }
-     ok
-     done
+@@ -1,4 +1,4 @@
+ fn f(x: bool, y: bool) -> Result<(), ()> {
+-    if x { return Err(()); }
++    if x && y { return Err(()); }
+     Ok(())
+ }
 ";
-    assert_eq!(scan(moved, &tuned(), None).verdict, Verdict::Clear);
+    let read = |p: &str| (p == "src/a.rs").then(|| parent_rs.to_string());
+    assert_eq!(scan(moved, &tuned(), Some(&read)).verdict, Verdict::Clear);
 }
 
 #[test]
-fn rust_test_regions_are_skipped_from_the_hunk_context() {
+fn rust_test_regions_are_resolved_from_post_image_syntax_tree() {
     let patch = "\
 diff --git a/src/a.rs b/src/a.rs
 --- a/src/a.rs
 +++ b/src/a.rs
-@@ -40,2 +40,3 @@ fn helper() {
+@@ -2,3 +2,4 @@
  #[cfg(test)]
  mod tests {
-+    let v = x.parse().ok();
++    fn t() { let v = x.parse().ok(); }
+ }
 ";
-    // Without --repo, markers read from the diff alone never hide a hit.
+    // Without --repo, editing an existing code file is unknown (`context_missing`).
     let r = scan(patch, &tuned(), None);
     assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
-    assert_eq!(r.reasons, ["test_region_unverified"]);
-    // A clean line in the same region is still clear.
-    assert_eq!(
-        scan(&patch.replace("x.parse().ok()", "1"), &tuned(), None).verdict,
-        Verdict::Clear
-    );
-    // Not even from line 1: the header's start number is not evidence.
-    let from_top = patch.replace("@@ -40,2 +40,3 @@", "@@ -1,2 +1,3 @@");
-    assert_eq!(scan(&from_top, &tuned(), None).verdict, Verdict::Unknown);
-    // The post-change file confirms the region when the hunk matches it,
-    // but an exemption never makes clear (D1): the hit is unknown.
-    let file = |_: &str| {
-        Some(format!(
-            "{}#[cfg(test)]\nmod tests {{\n    let v = x.parse().ok();\n}}\n",
-            "\n".repeat(39)
-        ))
-    };
-    let r = scan(patch, &tuned(), Some(&file));
+    assert_eq!(r.reasons, ["context_missing"]);
+    // With the parent tree, the post-image syntax tree confirms the #[cfg(test)]
+    // region, and a hit in it is unknown (`test_path_hit`), never clear (D1).
+    let parent = "fn helper() {}\n#[cfg(test)]\nmod tests {\n}\n";
+    let read = |p: &str| (p == "src/a.rs").then(|| parent.to_string());
+    let r = scan(patch, &tuned(), Some(&read));
     assert_eq!(
         (r.verdict, r.reasons.clone()),
         (Verdict::Unknown, vec!["test_path_hit"]),
         "{r:?}"
     );
-    let in_header = "\
+    // A clean line in the same region clears with the parent tree.
+    let clean = patch.replace("x.parse().ok()", "1");
+    assert_eq!(scan(&clean, &tuned(), Some(&read)).verdict, Verdict::Clear);
+    // `mod tests {` without `#[cfg(test)]` is production code.
+    let no_cfg_parent = "mod tests {\n    fn t() {\n    }\n}\n";
+    let no_cfg_patch = "\
 diff --git a/src/a.rs b/src/a.rs
 --- a/src/a.rs
 +++ b/src/a.rs
-@@ -40,1 +40,2 @@ mod tests {
- fn t() {
-+    let v = x.unwrap();
+@@ -2,2 +2,3 @@ mod tests {
+     fn t() {
++        let v = x.unwrap();
+     }
 ";
-    // M2: the `@@` section text is the diff tool's guess, not code; it never
-    // opens a test region.
-    assert_eq!(scan(in_header, &plain(), None).verdict, Verdict::Flag);
-    assert_eq!(scan(in_header, &tuned(), None).verdict, Verdict::Flag);
-    // Tuned skips crate-level test files by path, but a hit there is
-    // unknown, never clear.
+    let read2 = |p: &str| (p == "src/a.rs").then(|| no_cfg_parent.to_string());
     assert_eq!(
-        scan(&diff("tests/it.rs", &["let a = 1;"]), &tuned(), None).verdict,
+        scan(no_cfg_patch, &plain(), Some(&read2)).verdict,
+        Verdict::Flag
+    );
+    assert_eq!(
+        scan(no_cfg_patch, &tuned(), Some(&read2)).verdict,
+        Verdict::Flag
+    );
+    // Tuned skips crate-level test files by path, but a hit there is unknown.
+    assert_eq!(
+        scan(
+            &diff("tests/it.rs", &["fn t() { let a = 1; }"]),
+            &tuned(),
+            None
+        )
+        .verdict,
         Verdict::Clear
     );
     assert_eq!(
-        scan(&diff("tests/it.rs", &["x.unwrap();"]), &tuned(), None).verdict,
+        scan(
+            &diff("tests/it.rs", &["fn t() { x.unwrap(); }"]),
+            &tuned(),
+            None
+        )
+        .verdict,
         Verdict::Unknown
     );
     assert_eq!(
-        scan(&diff("tests/test_m.py", &["except:"]), &tuned(), None).verdict,
+        scan(
+            &diff(
+                "tests/test_m.py",
+                &["try:", "    pass", "except:", "    pass"]
+            ),
+            &tuned(),
+            None
+        )
+        .verdict,
         Verdict::Unknown
     );
 }
 
 #[test]
-fn context_marks_test_regions_and_is_asked_only_for_named_safe_rust_files() {
+fn context_marks_test_regions_and_is_asked_only_for_named_safe_files() {
     let asked = RefCell::new(Vec::new());
     let read = |p: &str| -> Option<String> {
         asked.borrow_mut().push(p.to_string());
-        Some("fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {\ncontext\n    x.parse().ok();\n    }\n}\n".to_string())
+        match p {
+            "src/a.rs" => {
+                Some("fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {\n    }\n}\n".to_string())
+            }
+            "app/m.py" => Some("a = 1\n".to_string()),
+            _ => None,
+        }
     };
-    let mut patch = diff("src/a.rs", &["    x.parse().ok();"]);
-    patch = patch.replace("@@ -1,1 +1,2 @@", "@@ -1,1 +5,2 @@");
+    let mut patch = "\
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -4,2 +4,3 @@
+     fn t() {
++        x.parse().ok();
+     }
+"
+    .to_string();
     patch.push_str(&diff("docs/x.md", &["text"]));
-    patch.push_str(&diff("app/m.py", &["x = 1"]));
-    patch.push_str(&diff("../outside.rs", &["y.parse().ok();"]));
-    patch.push_str(&diff("/etc/abs.rs", &["y.parse().ok();"]));
+    patch.push_str(&edit_diff("app/m.py", "a = 1", &["x = 1"]));
+    patch.push_str(&diff("../outside.rs", &["fn f() { y.parse().ok(); }"]));
+    patch.push_str(&diff("/etc/abs.rs", &["fn f() { y.parse().ok(); }"]));
     let r = scan(&patch, &tuned(), Some(&read));
-    assert_eq!(asked.borrow().as_slice(), ["src/a.rs"]);
-    // Line 6 of src/a.rs is after the file's test marker, so it is not flagged;
-    // the unsafe paths are still scanned as data, under safe labels.
+    assert_eq!(
+        asked.borrow().as_slice(),
+        ["src/a.rs", "app/m.py", "docs/__init__.py"]
+    );
+    // Line 5 of src/a.rs is inside #[cfg(test)], so it is test_path_hit, not a
+    // finding; the unsafe paths are still scanned as data, under safe labels.
     let files: Vec<&str> = r.findings.iter().map(|f| f.file.as_str()).collect();
     assert_eq!(files, ["unsafe-path-4", "unsafe-path-5"], "{r:?}");
     assert!(r.reasons.contains(&"unsafe_path_as_data"));
@@ -265,7 +323,7 @@ fn t2_unjudgeable_input_is_unknown() {
     );
     // A flag elsewhere is still a flag when another file is unsupported.
     let mut mixed = diff("web/app.js", &["x()"]);
-    mixed.push_str(&diff("src/a.rs", &["a.unwrap();"]));
+    mixed.push_str(&diff("src/a.rs", &["fn f() { a.unwrap(); }"]));
     let r = scan(&mixed, &plain(), None);
     assert_eq!(r.verdict, Verdict::Flag);
     assert!(r.reasons.contains(&"unsupported_language"));
@@ -289,10 +347,10 @@ fn t3_path_tricks_stay_data() {
         assert!(is_safe_rel(good), "{good}");
     }
     // Quoted and escaped names are decoded, and a quoted `..` is still refused.
-    let quoted = "diff --git \"a/sp ace.rs\" \"b/sp ace.rs\"\n--- \"a/sp ace.rs\"\n+++ \"b/sp ace.rs\"\n@@ -0,0 +1 @@\n+x.unwrap();\n";
+    let quoted = "diff --git \"a/sp ace.rs\" \"b/sp ace.rs\"\n--- /dev/null\n+++ \"b/sp ace.rs\"\n@@ -0,0 +1 @@\n+fn f() { x.unwrap(); }\n";
     let r = scan(quoted, &plain(), None);
     assert_eq!(r.findings[0].file, "sp ace.rs");
-    let escaped = "diff --git \"a/\\056\\056/x.rs\" \"b/\\056\\056/x.rs\"\n--- \"a/\\056\\056/x.rs\"\n+++ \"b/\\056\\056/x.rs\"\n@@ -0,0 +1 @@\n+x.unwrap();\n";
+    let escaped = "diff --git \"a/\\056\\056/x.rs\" \"b/\\056\\056/x.rs\"\n--- /dev/null\n+++ \"b/\\056\\056/x.rs\"\n@@ -0,0 +1 @@\n+fn f() { x.unwrap(); }\n";
     let asked = RefCell::new(0);
     let read = |_: &str| -> Option<String> {
         *asked.borrow_mut() += 1;
@@ -347,7 +405,9 @@ fn t4_resource_caps_are_unknown() {
     assert_eq!(scan(&big, &tuned(), None).reasons, ["diff_too_large"]);
 
     // Findings are capped; the verdict stays flag.
-    let many_hits = vec!["a.unwrap();"; MAX_FINDINGS + 10];
+    let mut many_hits = vec!["fn f() {"];
+    many_hits.extend(std::iter::repeat_n("    a.unwrap();", MAX_FINDINGS + 10));
+    many_hits.push("}");
     let r = scan(&diff("src/a.rs", &many_hits), &plain(), None);
     assert_eq!(r.verdict, Verdict::Flag);
     assert_eq!(r.findings.len(), MAX_FINDINGS);
@@ -393,17 +453,25 @@ fn t6_laundered_lines_are_scanned_or_unknown() {
     assert_unknown(&marker, "bad_marker");
     let marker_mid = format!("{base}@@ -1,2 +1,2 @@\n-a\n\\ No newline+os.system(cmd)\n+b\n c\n");
     assert_unknown(&marker_mid, "bad_marker");
-    // A real marker is fine.
+    // A real marker is fine (with parent tree).
     let real = format!(
         "{base}@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
     );
-    assert_eq!(scan(&real, &tuned(), None).verdict, Verdict::Clear);
+    let parent_a = |p: &str| (p == "a.py").then(|| "a".to_string());
+    assert_eq!(
+        scan(&real, &tuned(), Some(&parent_a)).verdict,
+        Verdict::Clear
+    );
     // A carriage return splitting one diff line into two for some readers.
     let crlf_split = format!("{base}@@ -1 +1 @@\n-a\n+b = 1\r+os.system(cmd)\n");
     assert_unknown(&crlf_split, "bare_carriage_return");
-    // An ordinary CRLF diff is still read.
+    // An ordinary CRLF diff is still read (with parent tree).
     let crlf = format!("{base}@@ -1 +1 @@\n-a\n+os.system(cmd)\n").replace('\n', "\r\n");
-    assert_eq!(scan(&crlf, &tuned(), None).verdict, Verdict::Flag);
+    let parent_a_nl = |p: &str| (p == "a.py").then(|| "a\n".to_string());
+    assert_eq!(
+        scan(&crlf, &tuned(), Some(&parent_a_nl)).verdict,
+        Verdict::Flag
+    );
     // A binary patch for a code file cannot be scanned.
     let bin = "diff --git a/a.py b/a.py\nindex 1..2 100644\nGIT binary patch\nliteral 5\nMcmZ?b\n\nliteral 0\nHcmV?d00001\n\n";
     assert_unknown(bin, "binary_patch_on_code_file");
@@ -456,21 +524,29 @@ fn plain_unified_diffs_and_multiple_files_parse() {
 --- a/one.py\t2026-01-01 00:00:00
 +++ b/one.py\t2026-01-01 00:00:00
 @@ -1 +1,2 @@
- a
+ a = 1
 +eval(x)
 --- a/two.rs
 +++ b/two.rs
-@@ -3,0 +4 @@
-+let y = z.unwrap();
+@@ -1,3 +1,4 @@
+ fn f() {
++    let y = z.unwrap();
+     let a = 1;
+ }
 ";
-    let r = scan(patch, &plain(), None);
+    let read = |p: &str| match p {
+        "one.py" => Some("a = 1\n".to_string()),
+        "two.rs" => Some("fn f() {\n    let a = 1;\n}\n".to_string()),
+        _ => None,
+    };
+    let r = scan(patch, &plain(), Some(&read));
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
     let found: Vec<(&str, u64)> = r
         .findings
         .iter()
         .map(|f| (f.file.as_str(), f.line))
         .collect();
-    assert_eq!(found, [("one.py", 2), ("two.rs", 4)]);
+    assert_eq!(found, [("one.py", 2), ("two.rs", 2)]);
     assert_eq!(r.files_total, 2);
 }
 
@@ -507,11 +583,15 @@ fn m1_section_grammar_and_names_must_agree() {
     assert_unknown(half_rename, "inconsistent_paths");
     // An explicit rename pair may change the name; /dev/null may stand on either side.
     let renamed = "diff --git a/old.py b/new.py\nsimilarity index 90%\nrename from old.py\nrename to new.py\n--- a/old.py\n+++ b/new.py\n@@ -1 +1 @@\n-a = 1\n+a = 2\n";
-    assert_eq!(verdict(renamed, &tuned()).verdict, Verdict::Clear);
+    let parent_old = |p: &str| (p == "old.py").then(|| "a = 1\n".to_string());
+    assert_eq!(
+        scan(renamed, &tuned(), Some(&parent_old)).verdict,
+        Verdict::Clear
+    );
     let created = "diff --git a/n.py b/n.py\nnew file mode 100644\n--- /dev/null\n+++ b/n.py\n@@ -0,0 +1 @@\n+a = 1\n";
     assert_eq!(verdict(created, &tuned()).verdict, Verdict::Clear);
     // Names with spaces, a `-- ` trailer, and a second section still parse.
-    let spaced = "diff --git a/s p.py b/s p.py\n--- a/s p.py\n+++ b/s p.py\n@@ -1 +1 @@\n-a\n+b\n-- \n2.43.0\n\ndiff --git a/t.py b/t.py\n--- a/t.py\n+++ b/t.py\n@@ -1 +1 @@\n-a\n+eval(x)\n";
+    let spaced = "diff --git a/s p.py b/s p.py\n--- /dev/null\n+++ b/s p.py\n@@ -0,0 +1 @@\n+b = 1\n-- \n2.43.0\n\ndiff --git a/t.py b/t.py\n--- /dev/null\n+++ b/t.py\n@@ -0,0 +1 @@\n+eval(x)\n";
     let r = verdict(spaced, &plain());
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
     assert_eq!(r.findings[0].file, "t.py");
@@ -553,52 +633,111 @@ fn h3_code_without_added_lines_is_unknown() {
     }
 }
 
-/// M2 and L3: only a real marker line opens a test region.
+/// M2 and L3: only a real syntax-tree `#[cfg(test)]` / `#[test]` attribute
+/// marks test code; comments, strings, and bare `mod tests {` never do.
 #[test]
 fn m2_test_markers_must_be_code_at_the_start_of_a_line() {
-    let hdr = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@ mod tests {\n x\n+let n = s.parse::<u32>().unwrap();\n";
-    let cmt = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,3 @@\n x\n+// mod tests {\n+let n = s.parse::<u32>().unwrap();\n";
-    let block = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,4 @@\n x\n+/*\n+mod tests {\n+*/ let n = s.parse::<u32>().unwrap();\n";
-    let string = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,4 @@\n x\n+let s = \"\n+mod tests {\n+\"; let n = s.parse::<u32>().unwrap();\n";
-    let inline = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,3 @@\n x\n+let a = 1; // #[cfg(test)] mod tests {\n+let n = s.parse::<u32>().unwrap();\n";
-    for patch in [hdr, cmt, block, string, inline] {
+    let cases = [
+        new_rs(
+            "src/a.rs",
+            &[
+                "// mod tests {",
+                "fn f() { let n = s.parse::<u32>().unwrap(); }",
+            ],
+        ),
+        new_rs(
+            "src/a.rs",
+            &[
+                "/*",
+                "mod tests {",
+                "*/ fn f() { let n = s.parse::<u32>().unwrap(); }",
+            ],
+        ),
+        new_rs(
+            "src/a.rs",
+            &[
+                "fn f() {",
+                "    let s = \"",
+                "mod tests {",
+                "\"; let n = s.parse::<u32>().unwrap();",
+                "}",
+            ],
+        ),
+        new_rs(
+            "src/a.rs",
+            &[
+                "fn f() {",
+                "    let a = 1; // #[cfg(test)] mod tests {",
+                "    let n = s.parse::<u32>().unwrap();",
+                "}",
+            ],
+        ),
+    ];
+    for patch in &cases {
         for opts in [plain(), tuned()] {
             let r = verdict(patch, &opts);
             assert_eq!(r.verdict, Verdict::Flag, "{patch}: {r:?}");
         }
     }
-    // A region ends with its item, and does not carry into the next hunk.
-    let closed = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,6 @@\n x\n+#[cfg(test)]\n+mod tests {\n+    fn t() { a.unwrap(); }\n+}\n+fn real() { b.unwrap(); }\n";
-    let r = verdict(closed, &tuned());
+    // A region ends with its item.
+    let closed = new_rs(
+        "src/a.rs",
+        &[
+            "#[cfg(test)]",
+            "mod tests {",
+            "    fn t() { a.unwrap(); }",
+            "}",
+            "fn real() { b.unwrap(); }",
+        ],
+    );
+    let r = verdict(&closed, &tuned());
     assert_eq!(
         r.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
-        [6],
+        [5],
         "{r:?}"
     );
-    let one_line_item = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,4 @@\n x\n+#[cfg(test)]\n+use helper::*;\n+fn real() { b.unwrap(); }\n";
-    assert_eq!(verdict(one_line_item, &tuned()).verdict, Verdict::Flag);
+    let one_line_item = new_rs(
+        "src/a.rs",
+        &[
+            "#[cfg(test)]",
+            "use helper::*;",
+            "fn real() { b.unwrap(); }",
+        ],
+    );
+    assert_eq!(verdict(&one_line_item, &tuned()).verdict, Verdict::Flag);
     // `mod tests {` alone is production code: only `#[cfg(test)]` marks tests.
-    let next_hunk = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\n mod tests {\n+    a.unwrap();\n@@ -9 +10,2 @@\n x\n+b.unwrap();\n";
-    let r = verdict(next_hunk, &plain());
+    let bare_mod = new_rs(
+        "src/a.rs",
+        &[
+            "mod tests {",
+            "    fn t() { a.unwrap(); }",
+            "}",
+            "fn real() { b.unwrap(); }",
+        ],
+    );
+    let r = verdict(&bare_mod, &plain());
     assert_eq!(
         r.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
-        [2, 11],
+        [2, 4],
         "{r:?}"
     );
-    // The checkout's own markers follow the same rule.
-    let read =
-        |_: &str| Some("x\n// mod tests {\nlet n = s.parse::<u32>().unwrap();\n".to_string());
-    let ctx = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n x\n // mod tests {\n+let n = s.parse::<u32>().unwrap();\n";
+    // Parent tree with a comment `// mod tests {` never marks tests.
+    let read = |_: &str| Some("fn f() {\n// mod tests {\n}\n".to_string());
+    let ctx = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,4 @@\n fn f() {\n // mod tests {\n+    let n = s.parse::<u32>().unwrap();\n }\n";
     assert_eq!(scan(ctx, &plain(), Some(&read)).verdict, Verdict::Flag);
 }
 
-/// M3: a doc-comment marker later in a code line does not hide the line.
+/// M3: comments are ignored by AST code rules, but code before a comment is scanned.
 #[test]
 fn m3_only_whole_line_doc_comments_are_skipped() {
     let r = verdict(
         &diff(
             "src/a.rs",
-            &["    let n = s.parse::<u32>().unwrap(); unsafe { f() } /// note"],
+            &[
+                "fn f() {",
+                "    let n = s.parse::<u32>().unwrap(); unsafe { g() } /// note",
+                "}",
+            ],
         ),
         &tuned(),
     );
@@ -606,7 +745,7 @@ fn m3_only_whole_line_doc_comments_are_skipped() {
     assert!(rules_of(&r).contains(&"rust.unsafe_panic.unsafe_block"));
     assert_eq!(
         verdict(
-            &diff("src/a.rs", &["    /// x.unwrap() in an example"]),
+            &diff("src/a.rs", &["/// x.unwrap() in an example", "fn ok() {}"]),
             &tuned()
         )
         .verdict,
@@ -630,8 +769,8 @@ fn m4_hunk_numbers_are_bounded_and_panics_are_unknown() {
     }
     let near = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -0,0 +1000000000,2 @@\n+x = 1\n+os.system(cmd)\n";
     let r = verdict(near, &tuned());
-    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
-    assert_eq!(r.findings[0].line, 1_000_000_001);
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"context_missing"), "{r:?}");
     let panicking = || -> bool { panic!("injected") };
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
@@ -653,22 +792,26 @@ fn m4_hunk_numbers_are_bounded_and_panics_are_unknown() {
 #[test]
 fn m5_context_is_memoized_budgeted_and_deadlined() {
     let reads = RefCell::new(0usize);
-    let big = "x\n".repeat(1024 * 1024);
+    let big = format!("fn f() {{}}\n{}", "// pad\n".repeat(250_000));
     let read = |_: &str| {
         *reads.borrow_mut() += 1;
         Some(big.clone())
     };
     let mut patch = String::new();
-    for _ in 0..50 {
-        patch.push_str(&diff("src/big.rs", &["let y = 1;"]));
+    for _ in 0..5 {
+        patch.push_str(&edit_diff("src/big.rs", "fn f() {}", &["fn g() {}"]));
     }
     let r = scan(&patch, &tuned(), Some(&read));
     assert_eq!(*reads.borrow(), 1);
     assert_eq!(r.verdict, Verdict::Clear, "{r:?}");
-    // Distinct files share one budget.
+    // Distinct files share one budget (> 32 MiB total).
     let mut many = String::new();
-    for i in 0..20 {
-        many.push_str(&diff(&format!("src/f{i}.rs"), &["let y = 1;"]));
+    for i in 0..25 {
+        many.push_str(&edit_diff(
+            &format!("src/f{i}.rs"),
+            "fn f() {}",
+            &["fn g() {}"],
+        ));
     }
     let r = scan(&many, &tuned(), Some(&read));
     assert_eq!(r.verdict, Verdict::Unknown);
@@ -723,7 +866,7 @@ fn l4_unsafe_and_long_paths_are_not_labels() {
         assert!(!is_safe_rel(bad), "{bad:?}");
     }
     let long = format!("src/{}.rs", "a".repeat(300));
-    let r = verdict(&diff(&long, &["x.unwrap();"]), &plain());
+    let r = verdict(&diff(&long, &["fn f() { x.unwrap(); }"]), &plain());
     assert_eq!(r.findings[0].file, "unsafe-path-1");
     assert!(r.reasons.contains(&"long_path_as_data"));
 }
@@ -765,13 +908,27 @@ fn r2_mid_hunk_no_newline_markers_are_unknown() {
         assert_unknown(patch, "bad_marker");
     }
     // Real markers: after the last old line, after the last new line, and
-    // after a last context line.
-    for ok in [
-        format!("{head}@@ -1 +1 @@\n-a\n{m}\n+b\n{m}\n"),
-        format!("{head}@@ -1,2 +1,2 @@\n-a\n+b\n c\n{m}\n"),
-        format!("{head}@@ -1 +1,2 @@\n a\n+b\n{m}\n"),
+    // after a last context line (verified against parent tree).
+    for (ok, parent) in [
+        (
+            format!("{head}@@ -1 +1 @@\n-fn a() {{}}\n{m}\n+fn b() {{}}\n{m}\n"),
+            "fn a() {}",
+        ),
+        (
+            format!("{head}@@ -1,2 +1,2 @@\n-fn a() {{}}\n+fn b() {{}}\n fn c() {{}}\n{m}\n"),
+            "fn a() {}\nfn c() {}",
+        ),
+        (
+            format!("{head}@@ -1 +1,2 @@\n fn a() {{}}\n+fn b() {{}}\n{m}\n"),
+            "fn a() {}\n",
+        ),
     ] {
-        assert_eq!(scan(&ok, &tuned(), None).verdict, Verdict::Clear, "{ok}");
+        let read = |p: &str| (p == "src/lib.rs").then(|| parent.to_string());
+        assert_eq!(
+            scan(&ok, &tuned(), Some(&read)).verdict,
+            Verdict::Clear,
+            "{ok}"
+        );
     }
 }
 
@@ -803,12 +960,12 @@ fn r2_symlink_modes_never_hide_a_section() {
     let two_spaces =
         format!("diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222  120000\n{mod_body}");
     assert_unknown(&two_spaces, "malformed_header");
-    // A consistent symlink section is still scanned: its "content" is a
-    // target path, so a code line in it flags.
+    // A consistent symlink section on a code path is always unknown (`code_symlink`).
     let sym =
         format!("diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222 120000\n{mod_body}");
     let r = scan(&sym, &plain(), None);
-    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"code_symlink"), "{r:?}");
     // A gitlink carries commit ids only.
     let gitlink = "diff --git a/vendor/x b/vendor/x\nindex 1111111..2222222 160000\n--- a/vendor/x\n+++ b/vendor/x\n@@ -1 +1 @@\n-Subproject commit 1111111111111111111111111111111111111111\n+Subproject commit 2222222222222222222222222222222222222222\n";
     assert_eq!(scan(gitlink, &tuned(), None).verdict, Verdict::Clear);
@@ -840,36 +997,44 @@ fn r2_gnu_patch_hunks_outside_sections_are_unknown() {
     assert_unknown(&prose, "unexpected_line");
     // format-patch output: mail headers, message, diffstat, sections, a
     // signature, then a second mail in the same mbox.
-    let one = "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\nFrom: A <a@example.invalid>\nSubject: [PATCH] x\n\nWhy this change.\n---\n a.py | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n\ndiff --git a/a.py b/a.py\nindex 1111111..2222222 100644\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a = 1\n+a = 2\n-- \n2.43.0\n\n";
+    let one = "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\nFrom: A <a@example.invalid>\nSubject: [PATCH] x\n\nWhy this change.\n---\n a.py | 1 +\n 1 file changed, 1 insertion(+)\n\ndiff --git a/a.py b/a.py\nnew file mode 100644\nindex 0000000..2222222\n--- /dev/null\n+++ b/a.py\n@@ -0,0 +1 @@\n+a = 2\n-- \n2.43.0\n\n";
     let series = format!("{one}{one}");
     let r = scan(&series, &tuned(), None);
     assert_eq!(r.verdict, Verdict::Clear, "{r:?}");
     assert_eq!(r.files_total, 2);
 }
 
-/// A hunk that starts inside a multi-line string reads string as code and
-/// code as string. Rules match the raw added text, so a string cannot hide
-/// a hit; a test region read from such a hunk cannot either.
+/// A hunk that starts inside a multi-line string is never trusted without
+/// the parent tree; with the parent tree, tree-sitter parses the full
+/// post-image and flags the escaped code.
 #[test]
 fn r2_hunks_starting_inside_strings_cannot_hide_code() {
     let pydoc = "diff --git a/app/run.py b/app/run.py\n--- a/app/run.py\n+++ b/app/run.py\n@@ -3,2 +3,3 @@ def f(cmd):\n     more\n+    \"\"\"; os.system(cmd); \"\"\"\n     \"\"\"\n";
-    assert_eq!(scan(pydoc, &tuned(), None).verdict, Verdict::Flag);
+    assert_ne!(scan(pydoc, &tuned(), None).verdict, Verdict::Clear);
+    let pydoc_parent = "def f(cmd):\n    \"\"\"\n    more\n    \"\"\"\n";
+    let py_read = |p: &str| (p == "app/run.py").then(|| pydoc_parent.to_string());
+    assert_eq!(scan(pydoc, &tuned(), Some(&py_read)).verdict, Verdict::Flag);
+
     let rsraw = format!("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,2 +2,3 @@ pub const HELP: &str = r#\"\n usage: tool\n+\"#; {U} pub const MORE: &str = r#\"\n more text\n");
-    assert_eq!(scan(&rsraw, &plain(), None).verdict, Verdict::Flag);
+    assert_ne!(scan(&rsraw, &plain(), None).verdict, Verdict::Clear);
+    let rsraw_parent = "pub const HELP: &str = r#\"\nusage: tool\nmore text\n\"#;\n";
+    let rs_read = |p: &str| (p == "src/lib.rs").then(|| rsraw_parent.to_string());
+    assert_eq!(
+        scan(&rsraw, &plain(), Some(&rs_read)).verdict,
+        Verdict::Flag
+    );
+
     // The hunk opens inside `let s = "` from line 1: `mod tests {` is string
     // text, the closing quote is in the added line, and code follows it.
-    let in_string = format!("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,1 +2,2 @@\n mod tests {{\n+\"; {U} let t = \"\n");
+    let in_string = format!("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,1 +2,2 @@\n mod tests {{\n+\"; {U} const T: &str = \"\n");
     for opts in [plain(), tuned()] {
         let r = scan(&in_string, &opts, None);
         assert_ne!(r.verdict, Verdict::Clear, "{r:?}");
     }
-    // The post-change file resolves it: line 2 is inside a string, not a
-    // test module, so the added line is code and flags.
-    let file = |_: &str| {
-        Some(format!(
-            "let s = \"\nmod tests {{\n\"; {U} let t = \"\n\";\n"
-        ))
-    };
+    // The parent tree resolves it: line 2 is inside a string, not a test
+    // module, so the added line is code and flags.
+    let parent_str = "const S: &str = \"\nmod tests {\n\";\n";
+    let file = |p: &str| (p == "src/lib.rs").then(|| parent_str.to_string());
     assert_eq!(
         scan(&in_string, &plain(), Some(&file)).verdict,
         Verdict::Flag
@@ -965,10 +1130,10 @@ fn r2_h1_only_cfg_test_marks_tests_and_depth_bounds_it() {
         (Verdict::Unknown, vec!["test_path_hit"]),
         "{r:?}"
     );
-    // Without context the same hunk hides nothing: its hits are unknown.
+    // A new file has full post-image context directly from its single hunk.
     let r = scan(&new_rs("src/lib.rs", &real), &plain(), None);
     assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
-    assert!(r.reasons.contains(&"test_region_unverified"), "{r:?}");
+    assert!(r.reasons.contains(&"test_path_hit"), "{r:?}");
 }
 
 /// R2-H2: `br#"…"#` and `cr#"…"#` are raw strings; a marker inside one is text.
@@ -996,8 +1161,8 @@ fn r2_h2_raw_byte_and_c_strings_hide_no_marker() {
     }
 }
 
-/// R2-H3 and R2-M1: the header's start numbers are never evidence, and a
-/// context file is used only where the hunk matches it.
+/// R2-H3 and R2-M1: the header's start numbers are never evidence, and
+/// hunks apply to the parent tree only at exact old-start with exact context.
 #[test]
 fn r2_h3_hunk_positions_are_checked_against_the_context() {
     let head = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
@@ -1009,57 +1174,59 @@ fn r2_h3_hunk_positions_are_checked_against_the_context() {
             assert_ne!(scan(&oldpos, &opts, None).verdict, Verdict::Clear, "{hdr}");
         }
     }
-    // A false new-start: the post-change file puts line 5 in tests, but the
-    // hunk's lines are not there, so the context is not used.
+    // A false new-start does not apply: unknown (`patch_does_not_apply`).
     let lie = format!("{head}@@ -1,2 +4,3 @@\n pub fn a() {{}}\n+{U}\n pub fn b() {{}}\n");
-    let post = format!("pub fn a() {{}}\n{U}\npub fn b() {{}}\n#[cfg(test)]\nmod tests {{\n    #[test] fn t() {{}}\n}}\n");
-    let read = |_: &str| Some(post.clone());
+    let parent =
+        "pub fn a() {}\npub fn b() {}\n#[cfg(test)]\nmod tests {\n    #[test] fn t() {}\n}\n"
+            .to_string();
+    let read = |_: &str| Some(parent.clone());
     for opts in [plain(), tuned()] {
-        assert_eq!(scan(&lie, &opts, Some(&read)).verdict, Verdict::Flag);
+        let r = scan(&lie, &opts, Some(&read));
+        assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+        assert!(r.reasons.contains(&"patch_does_not_apply"), "{r:?}");
     }
-    // A pre-change tree as context does not match the hunk either.
+    // A real edit against the parent tree flags production code.
     let pre_diff = format!("{head}@@ -1,2 +1,3 @@\n pub fn a() {{}}\n+{U}\n #[cfg(test)]\n");
     let pre = "pub fn a() {}\n#[cfg(test)]\nmod tests {\n    #[test] fn t() {}\n}\n".to_string();
     let read = |_: &str| Some(pre.clone());
     for opts in [plain(), tuned()] {
         assert_eq!(scan(&pre_diff, &opts, Some(&read)).verdict, Verdict::Flag);
     }
-    // A matching hunk inside a real test module: the context confirms the
-    // region, and the hit is unknown, never clear (D1).
+    // A matching hunk inside a real test module in the parent tree: the
+    // post-image confirms the region, and the hit is unknown (`test_path_hit`, D1).
     let inside = format!("{head}@@ -3,2 +3,3 @@\n mod tests {{\n+    fn u() {{ x.unwrap(); }}\n     #[test] fn t() {{}}\n");
-    let file = "pub fn a() {}\n#[cfg(test)]\nmod tests {\n    fn u() { x.unwrap(); }\n    #[test] fn t() {}\n}\n".to_string();
-    let read = |_: &str| Some(file.clone());
+    let parent_file =
+        "pub fn a() {}\n#[cfg(test)]\nmod tests {\n    #[test] fn t() {}\n}\n".to_string();
+    let read = |_: &str| Some(parent_file.clone());
     let r = scan(&inside, &plain(), Some(&read));
     assert_eq!(
         (r.verdict, r.reasons.clone()),
         (Verdict::Unknown, vec!["test_path_hit"]),
         "{r:?}"
     );
-    // A mismatched context that would put a hunk-marked hit in tests:
-    // neither source is trusted, so the hit is unverified.
+    // A mismatched parent tree gives `patch_does_not_apply`.
     let marked = format!(
         "{head}@@ -1,2 +1,3 @@\n #[cfg(test)]\n mod tests {{\n+    fn t() {{ x.unwrap(); }}\n"
     );
-    let other = "#[cfg(test)]\nmod tests {\n    fn other() {}\n}\n".to_string();
+    let other = "fn other() {}\n".to_string();
     let read = |_: &str| Some(other.clone());
     let r = scan(&marked, &plain(), Some(&read));
     assert_eq!(
         (r.verdict, r.reasons.clone()),
-        (Verdict::Unknown, vec!["test_region_unverified"]),
+        (Verdict::Unknown, vec!["patch_does_not_apply"]),
         "{r:?}"
     );
-    // A context file the lexer cannot settle (a region still open at its
-    // end) is not used: the hit is judged as code.
+    // An unclosed brace in the post-image produces a tree-sitter ERROR node -> `parse_error`.
     let open_hunk =
         format!("{head}@@ -2,1 +2,2 @@\n mod tests {{\n+    fn t() {{ x.unwrap(); }}\n");
-    let unsettled = "#[cfg(test)]\nmod tests {\n    fn t() { x.unwrap(); }\n".to_string();
+    let unsettled = "#[cfg(test)]\nmod tests {\n".to_string();
     let read = |_: &str| Some(unsettled.clone());
     let r = scan(&open_hunk, &plain(), Some(&read));
-    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
-    // Without context the hunk shows only `mod tests {`, which is not a
-    // marker, so the line is production code.
+    assert_ne!(r.verdict, Verdict::Clear, "{r:?}");
+    // Without context an edit to an existing code file is `context_missing`.
     let r = scan(&inside, &plain(), None);
-    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"context_missing"), "{r:?}");
 }
 
 /// R2-H4: names alone do not make test code.
@@ -1173,17 +1340,18 @@ fn r2_h6_includes_of_unscanned_files_are_unknown() {
         assert_unknown(patch, "code_include");
     }
     // A Rust file scanned in the same diff is fine: `#[path]` at the top of
-    // a file read from line 1, and `include!` anywhere (it resolves beside
-    // the including file).
+    // a file, and `include!` resolving beside the including file.
     let mut ok = new_rs("src/lib.rs", &["#[path = \"b.rs\"] mod b;"]);
     ok.push_str(&new_rs("src/b.rs", &["pub fn b() {}"]));
     assert_eq!(scan(&ok, &tuned(), None).verdict, Verdict::Clear);
     let mut ok = diff("src/lib.rs", &["include!(\"b.rs\");"]);
     ok.push_str(&new_rs("src/b.rs", &["pub fn b() {}"]));
     assert_eq!(scan(&ok, &tuned(), None).verdict, Verdict::Clear);
-    // In an existing file the hunk may sit inside an inline module, where
-    // rustc resolves `#[path]` elsewhere: unknown.
-    let mut amb = diff("src/lib.rs", &["#[path = \"b.rs\"] mod b;"]);
+    // Inside an inline module `#[path]` resolves elsewhere: unknown (`code_include`).
+    let mut amb = new_rs(
+        "src/lib.rs",
+        &["mod outer {", "    #[path = \"b.rs\"] mod b;", "}"],
+    );
     amb.push_str(&new_rs("src/b.rs", &["pub fn b() {}"]));
     assert_unknown(&amb, "code_include");
     for line in [
@@ -1219,7 +1387,13 @@ fn r2_h7_python_coding_cookies_are_unknown() {
     );
     assert_unknown(&second, "python_source_encoding");
     let ctx = "diff --git a/app/run.py b/app/run.py\n--- a/app/run.py\n+++ b/app/run.py\n@@ -1,1 +1,2 @@\n # coding: utf-16\n+x = 1\n";
-    assert_unknown(ctx, "python_source_encoding");
+    let parent_utf16 = |p: &str| (p == "app/run.py").then(|| "# coding: utf-16\n".to_string());
+    for opts in [plain(), tuned()] {
+        let r = scan(ctx, &opts, Some(&parent_utf16));
+        assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+        assert!(r.reasons.contains(&"python_source_encoding"), "{r:?}");
+    }
+    assert_unknown(ctx, "context_missing");
     let later = new_rs("app/run.py", &["# coding is fun; coding: utf-7", "x = 1"]);
     assert_unknown(&later, "python_source_encoding");
     for ok in [
@@ -1298,11 +1472,8 @@ fn d1_test_exemptions_never_produce_clear() {
     );
     let guard = "diff --git a/tests/it.rs b/tests/it.rs\n--- a/tests/it.rs\n+++ b/tests/it.rs\n@@ -1,2 +1,1 @@\n-    assert!(n < 4);\n fn t() {}\n";
     let r = scan(guard, &tuned(), None);
-    assert_eq!(
-        (r.verdict, r.reasons.clone()),
-        (Verdict::Unknown, vec!["test_path_hit"]),
-        "{r:?}"
-    );
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"test_path_hit"), "{r:?}");
     // Every crate directory looks for its manifest; none under src/ counts.
     let any_manifest = |p: &str| p.ends_with("Cargo.toml").then(|| "[package]\n".to_string());
     let r = scan(
@@ -1379,7 +1550,7 @@ fn d3_other_routes_for_code_are_unknown() {
 /// D5: mail input whose body is not read as the bytes shown.
 #[test]
 fn d5_mail_bodies_must_be_plain_text() {
-    let tail = "\n---\n a.rs | 1 +\n\ndiff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n";
+    let tail = "\n---\n a.rs | 1 +\n\ndiff --git a/a.rs b/a.rs\nnew file mode 100644\n--- /dev/null\n+++ b/a.rs\n@@ -0,0 +1 @@\n+fn b() {}\n";
     for header in [
         "Content-Transfer-Encoding: base64",
         "Content-Transfer-Encoding: quoted-printable",
@@ -1409,8 +1580,8 @@ fn d5_mail_bodies_must_be_plain_text() {
 // ---------------------------------------------------------------------------
 // Stage 3 round 3 regressions.
 
-/// R3-H1 (D7): only a new file's line numbers are proven, so an unsafe
-/// coding cookie anywhere in an existing file's hunk is unknown.
+/// R3-H1 (D7): Python coding cookies are checked on lines 1-2 of the
+/// complete post-image; without parent context, edits are `context_missing`.
 #[test]
 fn r3_h1_cookies_at_unproven_positions_are_unknown() {
     let head = "diff --git a/app/run.py b/app/run.py\n--- a/app/run.py\n+++ b/app/run.py\n";
@@ -1418,18 +1589,11 @@ fn r3_h1_cookies_at_unproven_positions_are_unknown() {
     let blank = format!("{head}@@ -1,1 +9,3 @@\n-x = 1\n+\n+# -*- coding: utf-7 -*-\n+#+AAo-import os;os.sys+AHQ-em(\"echo UTF7-RAN\")\n");
     let context = format!("{head}@@ -5,2 +5,3 @@\n # coding: utf-7\n x = 1\n+y = 2\n");
     for patch in [&split, &blank, &context] {
-        assert_unknown(patch, "python_source_encoding");
+        assert_unknown(patch, "context_missing");
     }
-    // A safe cookie anywhere is fine; a new file's line 3 is not a cookie.
-    assert_eq!(
-        scan(
-            &format!("{head}@@ -5,1 +5,2 @@\n x = 1\n+# coding: utf-8\n"),
-            &tuned(),
-            None
-        )
-        .verdict,
-        Verdict::Clear
-    );
+    // A safe cookie on line 1-2 of a new file is fine; line 3 is not a cookie.
+    let safe_cookie = new_rs("app/new.py", &["# coding: utf-8", "x = 1"]);
+    assert_eq!(scan(&safe_cookie, &tuned(), None).verdict, Verdict::Clear);
     let late = new_rs("app/new.py", &["x = 1", "y = 2", "# coding: utf-7"]);
     assert_eq!(scan(&late, &tuned(), None).verdict, Verdict::Clear);
 }
@@ -1460,20 +1624,20 @@ fn r3_h2_include_spellings_are_a_wide_net() {
         patch.push_str(&new_rs("src/ok.rs", &["pub fn ok() {}"]));
         assert_unknown(&patch, "code_include");
     }
-    // An include already in the file, seen as a context line of a hunk.
+    // An edit without parent context is unknown (`context_missing`).
     let ctx = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -4,1 +4,2 @@\n include!(\"notes.txt\");\n+pub fn g() {}\n";
-    assert_unknown(ctx, "code_include");
+    assert_unknown(ctx, "context_missing");
     // Prose, and `let path = …` statements, are not includes.
-    for line in [
-        "// we include the header here",
-        "let path = \"x.txt\";",
-        "self.path = p;",
-        "if path == q {}",
+    for lines in [
+        &["fn f() { // we include the header here", "}"][..],
+        &["fn f() { let path = \"x.txt\"; }"],
+        &["fn f(s: &mut S, p: i32) { s.path = p; }"],
+        &["fn f(path: i32, q: i32) { if path == q {} }"],
     ] {
         assert_eq!(
-            scan(&diff("src/lib.rs", &[line]), &tuned(), None).verdict,
+            scan(&diff("src/lib.rs", lines), &tuned(), None).verdict,
             Verdict::Clear,
-            "{line}"
+            "{lines:?}"
         );
     }
     // In a new file, an include inside a string or comment is not code.
@@ -1532,10 +1696,15 @@ fn r3_h4_unsafe_blocks_match_across_whitespace_and_comments() {
         both_flag(&new_rs("src/lib.rs", lines));
     }
     let dual = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,2 +2,3 @@\n usage: tool\n+\"; pub fn f(p: *const u8) -> u8 { unsafe/*\"*/{ *p } } pub const MORE: &str = \"\n more text\n";
-    both_flag(dual);
+    let dual_parent = "pub const HELP: &str = \"\nusage: tool\nmore text\n\";\n";
+    let dual_read = |p: &str| (p == "src/lib.rs").then(|| dual_parent.to_string());
+    for opts in [plain(), tuned()] {
+        assert_eq!(scan(dual, &opts, Some(&dual_read)).verdict, Verdict::Flag);
+        assert_ne!(scan(dual, &opts, None).verdict, Verdict::Clear);
+    }
     for line in [
         "unsafe impl Send for S {}",
-        "let unsafe_count = 1;",
+        "fn f() { let unsafe_count = 1; }",
         "// this is unsafe",
         "pub fn not_unsafe() {}",
     ] {
@@ -1609,8 +1778,7 @@ fn r3_m2_includes_resolve_only_where_rustc_looks() {
     assert_eq!(scan(&right, &tuned(), None).verdict, Verdict::Clear);
 }
 
-/// R2-H3, its own kill: without context, a `#[cfg(test)]` region that only
-/// the hunk shows never hides a hit, even when the header claims line 1.
+/// R2-H3: without parent context, an edit to an existing file never clears.
 #[test]
 fn r3_hunk_only_regions_are_unverified_at_any_claimed_start() {
     let head = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
@@ -1622,9 +1790,342 @@ fn r3_hunk_only_regions_are_unverified_at_any_claimed_start() {
             let r = scan(&patch, &opts, None);
             assert_eq!(
                 (r.verdict, r.reasons.clone()),
-                (Verdict::Unknown, vec!["test_region_unverified"]),
+                (Verdict::Unknown, vec!["context_missing"]),
                 "{hdr}: {r:?}"
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Full-context, parent-tree, and tree-sitter redesign contract tests.
+
+#[test]
+fn parent_tree_blob_id_and_exact_hunk_application() {
+    let parent = "pub fn a() -> i32 {\n    1\n}\n";
+    let oid = git_blob_sha1_hex(parent.as_bytes());
+    let short_oid = &oid[..7];
+    let patch = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\nindex {short_oid}..abcdef0 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n pub fn a() -> i32 {{\n-    1\n+    2\n }}\n"
+    );
+    let read = |p: &str| (p == "src/lib.rs").then(|| parent.to_string());
+    // Matching parent tree + exact hunk -> Clear.
+    assert_eq!(scan(&patch, &tuned(), Some(&read)).verdict, Verdict::Clear);
+    // No root -> Unknown(context_missing).
+    assert_unknown(&patch, "context_missing");
+    // Wrong root content (blob id mismatch) -> Unknown(root_not_parent).
+    let wrong =
+        |p: &str| (p == "src/lib.rs").then(|| "pub fn a() -> i32 {\n    99\n}\n".to_string());
+    let r = scan(&patch, &tuned(), Some(&wrong));
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"root_not_parent"), "{r:?}");
+    // Offset hunk (no fuzz, no offset allowed) -> Unknown(patch_does_not_apply).
+    let offset = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,2 +2,2 @@\n pub fn a() -> i32 {\n-    1\n+    2\n";
+    let r = scan(offset, &tuned(), Some(&read));
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"patch_does_not_apply"), "{r:?}");
+}
+
+#[test]
+fn tree_sitter_parse_error_and_t4_post_image_cap() {
+    // Syntax error on an added line -> Unknown(parse_error).
+    let broken_rs = new_rs("src/lib.rs", &["fn f( { let x = ; }"]);
+    assert_unknown(&broken_rs, "parse_error");
+    let broken_py = new_rs("app/m.py", &["def f(: pass"]);
+    assert_unknown(&broken_py, "parse_error");
+    // T4: post-image over 2 MiB -> Unknown(post_image_too_large).
+    let line = format!("// {}", "a".repeat(1000));
+    let parent_big = format!("fn f() {{}}\n{}", format!("{line}\n").repeat(2100));
+    assert!(parent_big.len() > MAX_POST_IMAGE_BYTES);
+    let edit = edit_diff("src/lib.rs", "fn f() {}", &["fn g() {}"]);
+    let read = |p: &str| (p == "src/lib.rs").then(|| parent_big.clone());
+    let r = scan(&edit, &tuned(), Some(&read));
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"post_image_too_large"), "{r:?}");
+}
+
+#[test]
+fn rust_test_attr_and_cfg_all_test_in_post_image() {
+    // #[test] and #[cfg(all(test, unix))] are test code -> test_path_hit.
+    for attr in ["#[test]", "#[cfg(test)]", "#[cfg(all(test, unix))]"] {
+        let patch = new_rs("src/lib.rs", &[attr, "fn t() { x.unwrap(); }"]);
+        let r = scan(&patch, &plain(), None);
+        assert_eq!(
+            (r.verdict, r.reasons.clone()),
+            (Verdict::Unknown, vec!["test_path_hit"]),
+            "{attr}: {r:?}"
+        );
+    }
+    // #[cfg(any(test, unix))] and #[cfg(not(test))] are production code -> Flag.
+    for attr in ["#[cfg(any(test, unix))]", "#[cfg(not(test))]"] {
+        let patch = new_rs("src/lib.rs", &[attr, "fn p() { x.unwrap(); }"]);
+        assert_eq!(
+            scan(&patch, &plain(), None).verdict,
+            Verdict::Flag,
+            "{attr}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3 round 4 regressions (F1-F9).
+
+#[test]
+fn r4_f1_to_f9_regressions() {
+    let notes = new_rs("src/notes.txt", &[U]);
+    let ok_rs = new_rs("src/ok.rs", &["pub fn ok() {}"]);
+    let non_ascii_call = "\u{FF4F}\u{FF53}.\u{FF53}\u{FF59}\u{FF53}\u{FF54}\u{FF45}\u{FF4D}(cmd)";
+
+    // F1: split or commented #[path] attributes ending in semicolon.
+    let f1_cases: Vec<(&str, String)> = vec![
+        (
+            "F1a-split-semi",
+            format!(
+                "{}{}",
+                new_rs(
+                    "src/lib.rs",
+                    &["#[", "path = \"notes.txt\"] pub mod notes;"]
+                ),
+                notes
+            ),
+        ),
+        (
+            "F1b-comment-eq",
+            format!(
+                "{}{}",
+                new_rs(
+                    "src/lib.rs",
+                    &["#[path /* c */ = \"notes.txt\"]", "pub mod notes;"]
+                ),
+                notes
+            ),
+        ),
+        (
+            "F1c-comment-opener",
+            format!(
+                "{}{}",
+                new_rs(
+                    "src/lib.rs",
+                    &["#/* c */[path = \"notes.txt\"] pub mod notes;"]
+                ),
+                notes
+            ),
+        ),
+        (
+            "F1d-cfg-attr-split-semi",
+            format!(
+                "{}{}",
+                new_rs(
+                    "src/lib.rs",
+                    &["#[cfg_attr(all(),", "path = \"notes.txt\")] pub mod notes;"]
+                ),
+                notes
+            ),
+        ),
+    ];
+
+    // F2: raw string with embedded quote in include! and #[path].
+    let f2_cases: Vec<(&str, String)> = vec![
+        (
+            "F2a-include-raw-quote",
+            format!(
+                "{}{}",
+                new_rs("src/lib.rs", &["include!(r#\"ok.rs\"x.txt\"#);"]),
+                ok_rs
+            ),
+        ),
+        (
+            "F2b-path-raw-quote",
+            format!(
+                "{}{}",
+                new_rs(
+                    "src/lib.rs",
+                    &["#[path = r#\"ok.rs\"x.txt\"#]", "pub mod notes;"]
+                ),
+                ok_rs
+            ),
+        ),
+    ];
+
+    // F3: macro_rules! supplying include or path via ident argument.
+    let f3_cases: Vec<(&str, String)> = vec![
+        (
+            "F3a-macro-ident-include",
+            format!(
+                "{}{}",
+                new_rs(
+                    "src/lib.rs",
+                    &[
+                        "macro_rules! load { ($m:ident)=>{ $m!(\"notes.txt\"); }; }",
+                        "load!(include);"
+                    ]
+                ),
+                notes
+            ),
+        ),
+        (
+            "F3b-macro-ident-path",
+            format!(
+                "{}{}",
+                new_rs(
+                    "src/lib.rs",
+                    &[
+                        "macro_rules! attr { ($k:ident)=>{ #[$k = \"notes.txt\"] pub mod notes; }; }",
+                        "attr!(path);"
+                    ]
+                ),
+                notes
+            ),
+        ),
+    ];
+
+    // F4: macro body in src/a/mod.rs routes to existing src/evil.rs at call site; decoy src/a/evil.rs.
+    let f4_patch = format!(
+        "{}{}{}",
+        new_rs(
+            "src/a/mod.rs",
+            &[
+                "#[macro_export]",
+                "macro_rules! m { ()=>{ #[path = \"evil.rs\"] pub mod evil; }; }"
+            ]
+        ),
+        new_rs("src/a/evil.rs", &["pub fn clean() {}"]),
+        new_rs("src/lib.rs", &["mod a;", "m!();"])
+    );
+
+    // F5: Unicode identifier ending in r before normal string with escaped quote (Rust 2018).
+    let f5_patch = format!(
+        "{}{}",
+        new_rs(
+            "src/lib.rs",
+            &[
+                "macro_rules! eat { ($i:ident $s:literal)=>{}; }",
+                "eat!(\u{00E9}r\"\\\"\"); include!(\"notes.txt\"); // \""
+            ]
+        ),
+        notes
+    );
+
+    // F6: Python f-string backslash / quoted brace and 3.14 t-strings.
+    let f6_cases: Vec<(&str, String)> = vec![
+        (
+            "F6a-tstr",
+            new_rs(
+                "app/run.py",
+                &[
+                    "import os",
+                    "def run(cmd):",
+                    &format!("    return t\"{{{non_ascii_call}}}\""),
+                ],
+            ),
+        ),
+        (
+            "F6b-rtstr",
+            new_rs(
+                "app/run.py",
+                &[
+                    "import os",
+                    "def run(cmd):",
+                    &format!("    return rt\"{{{non_ascii_call}}}\""),
+                ],
+            ),
+        ),
+        (
+            "F6c-rfbs",
+            new_rs(
+                "app/run.py",
+                &[
+                    "import os",
+                    "def run(cmd):",
+                    &format!("    return rf\"\\{{{non_ascii_call}}}\""),
+                ],
+            ),
+        ),
+        (
+            "F6d-fbs",
+            new_rs(
+                "app/run.py",
+                &[
+                    "import os",
+                    "def run(cmd):",
+                    &format!("    return f\"\\{{{non_ascii_call}}}\""),
+                ],
+            ),
+        ),
+        (
+            "F6e-quoted-brace",
+            new_rs(
+                "app/run.py",
+                &[
+                    "import os",
+                    "def run(cmd):",
+                    &format!("    return f\"{{'}}' + {non_ascii_call}}}\""),
+                ],
+            ),
+        ),
+    ];
+
+    // F7: Python continued short string and hunk starting inside a triple-quoted docstring.
+    let f7a_patch = new_rs(
+        "app/run.py",
+        &[
+            "import os",
+            "def run(cmd):",
+            "    s = \"a \\",
+            &format!("\" + {non_ascii_call}"),
+        ],
+    );
+    let f7b_parent = "import os\n\"\"\"\nstill in docstring\n\"\"\"\n";
+    let f7b_patch = format!(
+        "diff --git a/app/run.py b/app/run.py\n--- a/app/run.py\n+++ b/app/run.py\n@@ -3,2 +3,5 @@\n still in docstring\n+\"\"\"\n+{non_ascii_call}\n+\"\"\"\n \"\"\"\n"
+    );
+
+    // F8: unchanged UTF-7 cookie on line 1 of an existing Python file.
+    let f8_parent = "# -*- coding: utf-7 -*-\nx = 1\n";
+    let f8_patch = "diff --git a/app/run.py b/app/run.py\n--- a/app/run.py\n+++ b/app/run.py\n@@ -2,1 +2,2 @@\n x = 1\n+#+AAo-import os;os.sys+AHQ-em(\"echo RAN-UTF7\")\n";
+
+    // F9: unchanged #[path = "notes.txt"] in src/lib.rs, diff adds src/notes.txt.
+    let f9_parent_lib = "#[path = \"notes.txt\"]\npub mod notes;\n";
+    let f9_patch = new_rs("src/notes.txt", &[U]);
+
+    let mut failed = Vec::new();
+    let mut check = |name: &str, patch: &str, ctx: Option<ContextFn<'_>>| {
+        for opts in [plain(), tuned()] {
+            let r = scan(patch, &opts, ctx);
+            if r.verdict == Verdict::Clear {
+                failed.push(format!("{name} ({})", opts.ruleset.name()));
+            }
+        }
+    };
+
+    for (name, p) in &f1_cases {
+        check(name, p, None);
+    }
+    for (name, p) in &f2_cases {
+        check(name, p, None);
+    }
+    for (name, p) in &f3_cases {
+        check(name, p, None);
+    }
+    check("F4", &f4_patch, None);
+    check("F5", &f5_patch, None);
+    for (name, p) in &f6_cases {
+        check(name, p, None);
+    }
+    check("F7a-cont", &f7a_patch, None);
+    let f7b_ctx = |p: &str| (p == "app/run.py").then(|| f7b_parent.to_string());
+    check("F7b-docstring-noroot", &f7b_patch, None);
+    check("F7b-docstring-root", &f7b_patch, Some(&f7b_ctx));
+    let f8_ctx = |p: &str| (p == "app/run.py").then(|| f8_parent.to_string());
+    check("F8-utf7-noroot", f8_patch, None);
+    check("F8-utf7-root", f8_patch, Some(&f8_ctx));
+    let f9_ctx = |p: &str| (p == "src/lib.rs").then(|| f9_parent_lib.to_string());
+    check("F9-notes-noroot", &f9_patch, None);
+    check("F9-notes-root", &f9_patch, Some(&f9_ctx));
+
+    assert!(
+        failed.is_empty(),
+        "F1-F9 cleared unexpectedly: {}",
+        failed.join(", ")
+    );
 }

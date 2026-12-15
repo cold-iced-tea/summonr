@@ -12,13 +12,12 @@
 //! and the exit code always agrees with the verdict: 0 clear, 1 flag,
 //! 3 unknown, 2 a usage error (with nothing on stdout). Messages go to stderr.
 //!
-//! No core, grant, network or model is involved. The diff is never applied.
-//! `--repo DIR` is optional context and must be the post-change tree (the
-//! checkout with the diff applied): the checker may read, read-only, only
-//! the Rust files the diff names, the parent modules of Rust files named
-//! like tests, and crate `Cargo.toml` files, once each, and only through
-//! safe relative paths with no symlink anywhere along them. A context file
-//! counts only where the hunks match it line for line.
+//! No core, grant, network or model is involved. The diff is never applied
+//! to disk. `--repo DIR` is optional read-only context and names the
+//! **parent** tree (the checkout before the diff is applied): the checker
+//! reads only safe relative paths with no symlink anywhere along them,
+//! verifies `index <old>..<new>` blob ids against the parent file, and
+//! applies hunks in memory at exact old-start with no offset and no fuzz.
 
 use crate::grammar::Op;
 use serde_json::{json, Value};
@@ -255,11 +254,11 @@ mod tests {
     #[test]
     fn verdict_and_exit_code_agree_for_every_verdict() {
         let flag =
-            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+x.unwrap();\n";
+            "diff --git a/a.rs b/a.rs\n--- /dev/null\n+++ b/a.rs\n@@ -0,0 +1 @@\n+fn f() { x.unwrap(); }\n";
         let clear =
-            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+let y = 1;\n";
+            "diff --git a/a.rs b/a.rs\n--- /dev/null\n+++ b/a.rs\n@@ -0,0 +1 @@\n+fn f() { let y = 1; }\n";
         let unknown =
-            "diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -0,0 +1 @@\n+let y = 1;\n";
+            "diff --git a/a.js b/a.js\n--- /dev/null\n+++ b/a.js\n@@ -0,0 +1 @@\n+let y = 1;\n";
         let mut seen = Vec::new();
         for ruleset in Ruleset::ALL {
             for patch in [flag, clear, unknown, "", "not a diff"] {
@@ -342,12 +341,13 @@ mod tests {
         ] {
             assert_eq!(read_context(&root, bad), None, "{bad}");
         }
-        // Through the scanner: a symlinked file whose target would mark the
-        // added line as test code is not read, so the line is still flagged.
+        // Through the scanner: a symlinked file is refused as context, so the
+        // edit gets `unknown` (`context_missing`) and never `clear`.
         let patch = "diff --git a/src/link.rs b/src/link.rs\n--- a/src/link.rs\n+++ b/src/link.rs\n@@ -1 +1,2 @@\n x\n+y.parse().ok();\n";
         let read = |rel: &str| read_context(&root, rel);
         let r = diff_scan::scan(patch, &Options::new(Ruleset::BugScanTuned), Some(&read));
-        assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
+        assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+        assert!(r.reasons.contains(&"context_missing"), "{r:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
