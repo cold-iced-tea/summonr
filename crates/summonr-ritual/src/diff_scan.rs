@@ -4591,6 +4591,8 @@ struct S7Workspace {
     has_source_replacement: bool,
     /// True if build-graph expansion failed (unexpandable members glob, missing manifest, or unreadable `.rs`).
     build_graph_incomplete: bool,
+    /// R21: true if a real build-graph `.rs` file reached from a target root was unreadable or unparseable.
+    build_graph_unreadable_file: bool,
     /// True when the parent tree has a root `Cargo.toml` (R21 build-graph scoping applies).
     has_cargo_toml: bool,
     /// Crates declared as path deps, `[patch]`/`[replace]` targets, or workspace members.
@@ -5004,6 +5006,7 @@ fn build_s7_workspace(
         workspace_macros: HashMap::new(),
         has_source_replacement: false,
         build_graph_incomplete: false,
+        build_graph_unreadable_file: false,
         has_cargo_toml: false,
         workspace_crates: BTreeSet::new(),
         workspace_crate_dirs: HashMap::new(),
@@ -5143,10 +5146,12 @@ fn build_s7_workspace(
             .or_else(|| ctx.get(&rs_path));
         let Some(src) = src else {
             ws.build_graph_incomplete = true;
+            ws.build_graph_unreadable_file = true;
             continue;
         };
         let Ok(tree) = parse_tree(Language::Rust, &src, expired) else {
             ws.build_graph_incomplete = true;
+            ws.build_graph_unreadable_file = true;
             continue;
         };
         let rs_dir = parent_dir_of(&rs_path);
@@ -7106,7 +7111,7 @@ pub fn scan_bytes_with(patch: &[u8], opts: &Options, env: Env<'_>) -> Report {
 
     // R21: if any build-graph file reached from a Cargo target root is unreadable or unparseable,
     // the build graph is incomplete and the diff cannot clear.
-    if s7_ws.as_ref().is_some_and(|w| w.build_graph_incomplete) {
+    if s7_ws.as_ref().is_some_and(|w| w.build_graph_unreadable_file) {
         tier3.insert("code_reach_unproven");
     }
 
