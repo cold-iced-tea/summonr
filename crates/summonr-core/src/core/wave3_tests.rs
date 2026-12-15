@@ -7484,7 +7484,8 @@ reagents:
 requires:
   - {{reagent: file, action: write_text, on: {{root: "{root_str}"}}}}
 inputs:
-  tag: {{type: string}}
+  foil_id: {{type: string}}
+  sim: {{type: boolean}}
 mana:
   requests: 0
 steps:
@@ -7513,9 +7514,10 @@ return:
         }),
     )
     .unwrap();
-    // The caller also puts foil keys in the inputs: neither may suppress the seal.
+    // The caller also puts foil keys at the top level of the inputs: neither
+    // may suppress the seal.
     let inv = h
-        .call("invoke", json!({"target": "write-then-claim-sim", "args": {"tag": "{\"foil_id\": \"f-in\", \"sim\": true}"}}))
+        .call("invoke", json!({"target": "write-then-claim-sim", "args": {"foil_id": "f-in", "sim": true}}))
         .unwrap();
     let run = h.call("wait", json!({"summon": inv["summon"]})).unwrap();
     assert_eq!(
@@ -7524,6 +7526,7 @@ return:
         "the live write happened"
     );
     assert_eq!(run["outcome"], "returned", "{run}");
+    assert_eq!(run["inputs"], json!({"foil_id": "f-in", "sim": true}), "{run}");
     let id = inv["summon"].as_str().unwrap();
     let ep_count: i64 = h
         .core

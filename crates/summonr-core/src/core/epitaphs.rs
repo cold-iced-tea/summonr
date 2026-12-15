@@ -75,15 +75,10 @@ pub(super) fn write_epitaph(tx: &rusqlite::Transaction, core: &crate::keys::Keyp
                 (11..16).map(|i| r.get::<_, Option<String>>(i)).collect::<rusqlite::Result<Vec<_>>>()?))
         },
     )?;
-    // Simulation-Isolation Firewall: a run is a foil only by server-side run
-    // state, its core-generated id. Its inputs, result and ritual name are
-    // caller- or author-written data and never decide whether it is sealed.
-    if let Some(marker) = crate::inoculation::detect_foil_marker_str(run) {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "{}: simulation foil marker `{marker}` refused in real epitaph for `{run}`",
-            crate::inoculation::E_FOIL_IN_LIVE_PATH
-        )));
-    }
+    // Every ended run is sealed. Nothing in the run, neither its inputs,
+    // result or ritual name (caller- or author-written data) nor its id,
+    // decides whether it is: an error here would stop the core, and the
+    // live-write firewall refuses foil-marked writes before they dispatch.
     let mut fingerprints = Map::new();
     for (part, text) in PIECES.iter().zip(&pieces) {
         let fp = match text {
@@ -832,10 +827,11 @@ impl Core {
                     "hash": hash,
                     "mark": epitaph::mark(last.seq, &hash),
                     "merkle_root": merkle_root,
+                    "hash_scheme": epitaph::HASH_SCHEME,
                     "count": link_hashes.len(),
                 })
             }
-            None => json!({"seq": 0, "merkle_root": merkle_root, "count": 0}),
+            None => json!({"seq": 0, "merkle_root": merkle_root, "hash_scheme": epitaph::HASH_SCHEME, "count": 0}),
         })
     }
 
@@ -858,6 +854,7 @@ impl Core {
             "seq": all[idx].seq,
             "leaf_hash": link_hashes[idx],
             "merkle_root": merkle_root,
+            "hash_scheme": epitaph::HASH_SCHEME,
             "count": link_hashes.len(),
             "proof": proof,
         }))

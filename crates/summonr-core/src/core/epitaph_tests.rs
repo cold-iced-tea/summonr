@@ -1046,3 +1046,39 @@ fn p1_new_epitaphs_declare_their_hash_scheme_and_unknown_schemes_fail() {
     let reason = h2.call("chain_verify", json!({})).unwrap()["problem"]["reason"].to_string();
     assert!(reason.contains("events differ"), "{reason}");
 }
+
+#[test]
+fn p1_merkle_roots_and_proofs_name_their_hash_scheme() {
+    let (h, runs) = four_runs();
+    let head = h.call("chain_head", json!({})).unwrap();
+    assert_eq!(head["hash_scheme"], crate::epitaph::HASH_SCHEME, "{head}");
+    let p = h.call("epitaph_prove", json!({"run": runs[0]})).unwrap();
+    assert_eq!(p["hash_scheme"], crate::epitaph::HASH_SCHEME, "{p}");
+    let ndjson = h.call("audit_export", json!({"format": "ndjson"})).unwrap();
+    let manifest: Value =
+        serde_json::from_str(ndjson["ndjson"].as_str().unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(manifest["epitaph_hash_scheme"], crate::epitaph::HASH_SCHEME, "{manifest}");
+    // An empty chain says it too.
+    let empty = Home::new("");
+    assert_eq!(empty.call("chain_head", json!({})).unwrap()["hash_scheme"], crate::epitaph::HASH_SCHEME);
+}
+
+#[test]
+fn p1_a_run_id_never_stops_its_epitaph_or_the_core() {
+    // The seal used to error on a foil marker in the run id, which latched a
+    // storage error and stopped the core. No id decides whether a run is sealed.
+    let h = Home::new("");
+    let mut db = h.core.db.lock().unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO summons (id, ritual, version, hash, status, outcome, started, ended, requests, tokens, inputs, result)
+         VALUES ('s-@foil-sim', 'r', 1, 'h1', 'ended', 'returned', 1000, 1001, 0, 0, '{}', '{}')",
+        [],
+    )
+    .unwrap();
+    let sealed = super::epitaphs::write_epitaph(&tx, &h.core.key, "s-@foil-sim").map(|_| ());
+    tx.commit().unwrap();
+    drop(db);
+    sealed.expect("the run is sealed");
+    assert_eq!(h.call("chain_verify", json!({})).unwrap()["ok"], true);
+}

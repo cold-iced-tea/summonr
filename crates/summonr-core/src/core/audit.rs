@@ -767,6 +767,7 @@ impl Core {
                     "audit_entries": audit_count,
                     "epitaphs": epitaph_count,
                     "epitaph_merkle_root": merkle_root,
+                    "epitaph_hash_scheme": crate::epitaph::HASH_SCHEME,
                     "bundle_hash": bundle_hash,
                     "signature": sig,
                 }))
