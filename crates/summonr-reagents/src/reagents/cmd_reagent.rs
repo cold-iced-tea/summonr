@@ -363,7 +363,10 @@ pub fn is_allowlisted_token_binding_program(prog: &str) -> bool {
         let Ok(canon) = std::fs::canonicalize(&cand) else {
             continue;
         };
-        let in_sys = canon.starts_with("/usr/bin") || canon.starts_with("/bin");
+        let in_sys = canon.starts_with("/usr/bin")
+            || canon.starts_with("/bin")
+            || canon.starts_with("/usr/lib")
+            || canon.starts_with("/lib");
         if !in_sys {
             continue;
         }
