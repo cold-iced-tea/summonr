@@ -60,59 +60,6 @@ fn audit_head_in(tx: &rusqlite::Connection) -> rusqlite::Result<Value> {
     Ok(json!({"seq": seq, "hash": hash}))
 }
 
-/// Detect whether a summon row represents a genuine simulation `foil` run
-/// (foil-tagged run/ritual ID, or a structured top-level foil envelope in
-/// `inputs`/`result` carrying explicit `"sim": true` or `"foil_id"`/`"@foil"`
-/// keys), while allowing inert user text strings (such as diff audits or
-/// simulated drills) to complete cleanly without false positives.
-pub(super) fn detect_foil_in_summon_fields(
-    run: &str,
-    ritual: &str,
-    inputs: Option<&str>,
-    result: Option<&str>,
-) -> Option<&'static str> {
-    if let Some(marker) = crate::inoculation::detect_foil_marker_str(run)
-        .or_else(|| crate::inoculation::detect_foil_marker_str(ritual))
-    {
-        return Some(marker);
-    }
-    for raw in [inputs, result].into_iter().flatten() {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
-            for (k, v) in &map {
-                let kl = k.to_ascii_lowercase();
-                if (kl == "foil_id" || kl == "@foil") && !v.is_null() {
-                    return Some("foil_id");
-                }
-                if kl == "sim" {
-                    let is_true = v.as_bool() == Some(true)
-                        || v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("true"));
-                    if is_true {
-                        return Some("sim=true");
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Check whether summon `run` carries genuine foil markers before sealing.
-pub(super) fn detect_foil_in_summon_tx(
-    tx: &rusqlite::Transaction,
-    run: &str,
-) -> rusqlite::Result<Option<&'static str>> {
-    let row: Option<(String, Option<String>, Option<String>)> = tx
-        .query_row(
-            "SELECT ritual, inputs, result FROM summons WHERE id=?1",
-            params![run],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    Ok(row.and_then(|(ritual, inputs, result)| {
-        detect_foil_in_summon_fields(run, &ritual, inputs.as_deref(), result.as_deref())
-    }))
-}
-
 /// Seal `run`'s epitaph onto the chain. Call inside the transaction that
 /// records the run's end, after the end is written.
 pub(super) fn write_epitaph(tx: &rusqlite::Transaction, core: &crate::keys::Keypair, run: &str) -> rusqlite::Result<()> {
@@ -128,15 +75,10 @@ pub(super) fn write_epitaph(tx: &rusqlite::Transaction, core: &crate::keys::Keyp
                 (11..16).map(|i| r.get::<_, Option<String>>(i)).collect::<rusqlite::Result<Vec<_>>>()?))
         },
     )?;
-    // Pitch #7 Simulation-Isolation Firewall: never seal a genuine simulation
-    // `foil` run onto the real epitaph chain, while permitting inert user text
-    // (e.g., diff audits mentioning `sim=true` or simulated drill payloads).
-    if let Some(marker) = detect_foil_in_summon_fields(
-        run,
-        &ritual,
-        pieces.first().and_then(|o| o.as_deref()),
-        pieces.get(1).and_then(|o| o.as_deref()),
-    ) {
+    // Simulation-Isolation Firewall: a run is a foil only by server-side run
+    // state, its core-generated id. Its inputs, result and ritual name are
+    // caller- or author-written data and never decide whether it is sealed.
+    if let Some(marker) = crate::inoculation::detect_foil_marker_str(run) {
         return Err(rusqlite::Error::InvalidParameterName(format!(
             "{}: simulation foil marker `{marker}` refused in real epitaph for `{run}`",
             crate::inoculation::E_FOIL_IN_LIVE_PATH

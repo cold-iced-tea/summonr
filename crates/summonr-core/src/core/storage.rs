@@ -394,39 +394,10 @@ impl Core {
                 params![id, outcome, ended_ms, error],
             )?,
         };
-        // Pitch #7 Simulation-Isolation Firewall: if a genuine simulation foil
-        // envelope reaches live summon completion, refuse to write a real
-        // epitaph and mark the summon failed cleanly WITHOUT returning a SQLite
-        // error (which would otherwise poison durable storage_failed state).
-        if let Some(marker) = epitaphs::detect_foil_in_summon_tx(tx, id)? {
-            let foil_err = format!(
-                "{}: simulation foil marker `{marker}` refused in real epitaph for `{id}`",
-                crate::inoculation::E_FOIL_IN_LIVE_PATH
-            );
-            tx.execute(
-                "UPDATE summons SET status='ended', outcome='failed', ended=?2, error=?3 WHERE id=?1",
-                params![id, ended_ms, foil_err],
-            )?;
-            let (petitions, retries) = pools::summon_transaction_metrics_tx(tx, id)?;
-            let shadow_cost_microusd = self.cfg.shadow_costs.cost_microusd(petitions, retries, 0);
-            pools::finalize_draw_tx(tx, id, "", shadow_cost_microusd)?;
-            audit::append_audit_tx(
-                tx,
-                &self.key,
-                &actor,
-                "summon.finished",
-                id,
-                "failed",
-                &json!({
-                    "ritual": ritual_name,
-                    "epitaph_seq": 0,
-                    "epitaph_hash": "",
-                    "error": foil_err,
-                }),
-            )?;
-            return Ok(n);
-        }
-        // No run ends without its epitaph: both commit together or not at all.
+        // No run ends without its epitaph, whatever its inputs or result say:
+        // a `foil_id`/`sim` key there is caller data, not run state, and must
+        // never suppress the record of writes that already happened.
+        // Both commit together or not at all.
         epitaphs::write_epitaph(tx, &self.key, id)?;
         // Cross-anchor every completed execution record into the hash-chained audit_log.
         let (ep_seq, ep_hash): (i64, String) = tx

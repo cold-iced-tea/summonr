@@ -2970,9 +2970,9 @@ cases:
     assert_eq!(drill_res["failed"], 0, "{drill_res}");
     h.core.storage_health().expect("daemon must stay healthy after feint-drill");
 
-    // 3. A live summon whose top-level output IS a structured foil envelope
-    //    (`sim: true`, `foil_id`) fails closed with E_FOIL_IN_LIVE_PATH, writes
-    //    ZERO epitaph rows, and still keeps the daemon healthy!
+    // 3. A live summon whose top-level output is shaped like a foil envelope
+    //    (`sim: true`, `foil_id`) is still a live run: that shape is data the
+    //    ritual returned, not run state, so the run ends normally and is sealed.
     let evil_yaml = r#"
 ritual: foil-envelope-repro
 mana:
@@ -2990,11 +2990,7 @@ return:
     std::fs::write(&evil_path, evil_yaml).unwrap();
     h.call("inscribe", json!({"path": evil_path.to_string_lossy()})).unwrap();
     let evil_run = h.run(json!({"target": "foil-envelope-repro"}));
-    assert_eq!(evil_run["outcome"], "failed", "{evil_run}");
-    assert!(
-        evil_run["error"].as_str().unwrap_or("").contains("E_FOIL_IN_LIVE_PATH"),
-        "expected E_FOIL_IN_LIVE_PATH: {evil_run}"
-    );
+    assert_eq!(evil_run["outcome"], "returned", "{evil_run}");
     let evil_id = evil_run["id"].as_str().unwrap();
     let ep_count: i64 = h
         .core
@@ -3003,8 +2999,8 @@ return:
         .unwrap()
         .query_row("SELECT COUNT(*) FROM epitaphs WHERE run=?1", [evil_id], |r| r.get(0))
         .unwrap();
-    assert_eq!(ep_count, 0, "foil run must never write an epitaph row");
-    h.core.storage_health().expect("daemon must NOT brick after refusing foil epitaph");
+    assert_eq!(ep_count, 1, "a live run is always sealed");
+    h.core.storage_health().expect("daemon must stay healthy");
 }
 
 #[test]
@@ -7474,4 +7470,72 @@ fn r21_0005_core_chancery_writ_scoping_audit_redaction_unlimited_receipts_and_re
         err_anc.message.contains("symlink"),
         "expected ancestor symlink repo_root rejection: {err_anc:?}"
     );
+}
+
+#[test]
+fn p1_client_foil_or_sim_keys_never_suppress_a_live_writes_epitaph() {
+    let h = Home::new("");
+    let root_dir = h.root.join("live-root");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    let root_str = root_dir.to_string_lossy().to_string();
+    let ritual = format!(
+        r#"
+ritual: write-then-claim-sim
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_str}"}}}}
+inputs:
+  tag: {{type: string}}
+mana:
+  requests: 0
+steps:
+  - id: write
+    operation: file.write_text
+    arguments: {{root: "{root_str}", path: "live.txt", text: "written"}}
+  - id: claim
+    operation: data.value
+    arguments:
+      value: {{foil_id: "f-claimed", sim: true}}
+return:
+  foil_id: ${{steps.claim.output.foil_id}}
+  sim: ${{steps.claim.output.sim}}
+"#
+    );
+    let path = h.root.join("write-then-claim-sim.yaml");
+    std::fs::write(&path, &ritual).unwrap();
+    h.call("inscribe", json!({"path": path.to_string_lossy()})).unwrap();
+    h.call(
+        "grant",
+        json!({
+            "ritual": "write-then-claim-sim",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root_str},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    // The caller also puts foil keys in the inputs: neither may suppress the seal.
+    let inv = h
+        .call("invoke", json!({"target": "write-then-claim-sim", "args": {"tag": "{\"foil_id\": \"f-in\", \"sim\": true}"}}))
+        .unwrap();
+    let run = h.call("wait", json!({"summon": inv["summon"]})).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root_dir.join("live.txt")).unwrap(),
+        "written",
+        "the live write happened"
+    );
+    assert_eq!(run["outcome"], "returned", "{run}");
+    let id = inv["summon"].as_str().unwrap();
+    let ep_count: i64 = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM epitaphs WHERE run=?1", [id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ep_count, 1, "a run with live writes always gets its epitaph");
+    let verified = h.call("chain_verify", json!({})).unwrap();
+    assert_eq!(verified["ok"], true, "{verified}");
+    h.core.storage_health().expect("daemon stays healthy");
 }
