@@ -104,7 +104,7 @@ fn dev_self_install_installs_one_binary_and_links_the_stale_copy() {
     private_dir(&bin);
     let local = home.join(".local/bin");
     private_dir(&local);
-    std::fs::write(local.join("summonr"), b"a stale copy").unwrap();
+    std::fs::write(local.join("summonr"), b"\x7fELF a stale copy").unwrap();
     let path = format!("{}:/usr/bin:/bin", local.display());
     let out = home
         .cmd()

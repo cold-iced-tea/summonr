@@ -529,6 +529,27 @@ fn units_to_fix(report: &Report) -> Vec<&Site> {
     out
 }
 
+/// Copies `self-install` must not replace with a link: cargo build output
+/// (the next build rewrites it), and anything that is not a summonr binary,
+/// such as a wrapper script named `summonr`.
+fn leave_alone(link: &Path, parent: &Path) -> Option<String> {
+    if parent.parent().is_some_and(|target| target.join("CACHEDIR.TAG").is_file()) {
+        return Some("it is build output in a cargo target directory".into());
+    }
+    let meta = std::fs::symlink_metadata(link).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if !meta.file_type().is_file() {
+        return Some("it is not a regular file".into());
+    }
+    let mut magic = [0u8; 4];
+    let is_elf = std::fs::File::open(link)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .is_ok_and(|()| magic == *b"\x7fELF");
+    (!is_elf).then(|| "it is not a binary (a wrapper script?); point it at the canonical path yourself".into())
+}
+
 // ------------------------------------------------------------- the steps
 
 fn read_self() -> Result<(PathBuf, Vec<u8>, String), RpcErr> {
@@ -623,6 +644,9 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     if canonical_current {
         steps.push(format!("{} already holds this binary", canonical.display()));
     } else {
+        if !bin_dir.is_dir() {
+            return Err(refuse(format!("{} does not exist; create it first (owner-only writable)", bin_dir.display())));
+        }
         match SafeDir::open(&bin_dir, euid()) {
             Ok(dir) => {
                 if !op.dry_run {
@@ -682,6 +706,10 @@ fn user_step(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
             {
                 // A link (perhaps relative, or via another link) that already
                 // reaches the canonical binary.
+                continue;
+            }
+            if let Some(why) = leave_alone(&link, &parent) {
+                notes.push(format!("left {} alone: {why}", link.display()));
                 continue;
             }
             match SafeDir::open(&parent, euid()) {
@@ -998,6 +1026,23 @@ mod tests {
         assert!(cmds[0].starts_with("sudo install -d -m 0755 "), "{cmds:?}");
         assert!(cmds[1].contains("'ExecStart=/usr/local/bin/summonr core'") && cmds[1].contains("| sudo tee "), "{cmds:?}");
         assert_eq!(cmds[2], "sudo systemctl daemon-reload");
+    }
+
+    #[test]
+    fn wrappers_and_build_output_are_left_alone() {
+        let fx = Fixture::new("leave");
+        let bin = fx.dir("bin");
+        let wrapper = fx.file("bin/summonr", b"#!/bin/sh\nexec /opt/summonr \"$@\"\n");
+        assert!(leave_alone(&wrapper, &bin).unwrap().contains("not a binary"));
+        let elf = fx.file("bin2/summonr", b"\x7fELF and the rest");
+        assert_eq!(leave_alone(&elf, &fx.root.join("bin2")), None);
+        fx.file("target/CACHEDIR.TAG", b"Signature: 8a477f597d28d172789f06886806bc55");
+        let built = fx.file("target/debug/summonr", b"\x7fELF");
+        assert!(leave_alone(&built, &fx.root.join("target/debug")).unwrap().contains("cargo target"));
+        let link = fx.root.join("bin3/summonr");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/elsewhere/summonr", &link).unwrap();
+        assert_eq!(leave_alone(&link, &fx.root.join("bin3")), None);
     }
 
     #[test]
