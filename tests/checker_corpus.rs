@@ -43,6 +43,7 @@ struct CaseMeta {
     root_is_symlink: bool,
     root_has_ancestor_symlink: bool,
     old_file_unreadable: bool,
+    root_manifest_partial: bool,
     expect: BTreeMap<String, ModeExpect>,
     positive_clears: Vec<PositiveClear>,
 }
@@ -123,6 +124,7 @@ fn parse_case_toml(text: &str) -> CaseMeta {
                 "root_is_symlink" => meta.root_is_symlink = val == "true",
                 "root_has_ancestor_symlink" => meta.root_has_ancestor_symlink = val == "true",
                 "old_file_unreadable" => meta.old_file_unreadable = val == "true",
+                "root_manifest_partial" => meta.root_manifest_partial = val == "true",
                 _ => {}
             }
         } else if section == "positive_clear" {
@@ -235,11 +237,20 @@ fn file_sha256_hex(path: &Path) -> String {
     out
 }
 
-fn run_checker(bin: &Path, checker: &str, diff: &Path, repo: Option<&Path>) -> Value {
+fn run_checker(
+    bin: &Path,
+    checker: &str,
+    diff: &Path,
+    repo: Option<&Path>,
+    manifest: Option<&Path>,
+) -> Value {
     let mut cmd = Command::new(bin);
     cmd.args(["checker", checker]).arg(diff);
     if let Some(r) = repo {
         cmd.arg("--repo").arg(r);
+    }
+    if let Some(m) = manifest {
+        cmd.arg("--root-manifest").arg(m);
     }
     let out = cmd.output().expect("spawn summonr checker");
     assert_ne!(
@@ -256,6 +267,44 @@ fn run_checker(bin: &Path, checker: &str, diff: &Path, repo: Option<&Path>) -> V
             String::from_utf8_lossy(&out.stdout)
         )
     })
+}
+
+fn write_root_manifest(root: &Path, out_path: &Path) {
+    let mut lines = Vec::new();
+    fn walk(base: &Path, cur: &Path, lines: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(cur) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for e in entries {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = e.path();
+            if ft.is_dir() {
+                if e.file_name() == ".git" {
+                    continue;
+                }
+                walk(base, &p, lines);
+            } else if ft.is_file() {
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if let Ok(bytes) = std::fs::read(&p) {
+                    let oid = summonr_ritual::diff_scan::git_blob_sha1_hex(&bytes);
+                    lines.push(format!("100644 blob {oid}\t{rel}"));
+                }
+            }
+        }
+    }
+    if root.is_dir() {
+        walk(root, root, &mut lines);
+    }
+    std::fs::write(out_path, lines.join("\n")).unwrap();
 }
 
 fn sorted_subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -312,6 +361,7 @@ fn checker_corpus_c1_c2_c3a_and_c4_report() {
     let sym_ancestor = scratch_base.join("sym-ancestor");
     let unreadable_root = scratch_base.join("unreadable-root");
     let git_apply_dir = scratch_base.join("git-apply");
+    let manifest_file = scratch_base.join("root-manifest.txt");
     std::fs::create_dir_all(&empty_root).unwrap();
 
     let hostile_dirs = sorted_subdirs(&corpus_dir.join("cases"));
@@ -345,7 +395,7 @@ fn checker_corpus_c1_c2_c3a_and_c4_report() {
 
     for (is_hostile_suite, cdir) in &all_cases {
         let meta = parse_case_toml(&std::fs::read_to_string(cdir.join("case.toml")).unwrap());
-        let applies = meta.structural || meta.applies_to.iter().any(|a| a == "summonr");
+        let applies = meta.applies_to.iter().any(|a| a == "summonr");
         if !applies {
             continue;
         }
@@ -466,8 +516,33 @@ fn checker_corpus_c1_c2_c3a_and_c4_report() {
                 }
             }
 
+            let manifest_arg: Option<PathBuf> = if mode == "rooted" && repo_arg.is_some() {
+                if !meta.root_is_symlink
+                    && !meta.root_has_ancestor_symlink
+                    && !meta.old_file_unreadable
+                {
+                    let src = if meta.root_manifest_partial {
+                        cdir.join("root_true")
+                    } else {
+                        cdir.join("root")
+                    };
+                    write_root_manifest(&src, &manifest_file);
+                    Some(manifest_file.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             for checker in ["bug-scan", "bug-scan-tuned"] {
-                let out = run_checker(&bin, checker, &patch, repo_arg.as_deref());
+                let out = run_checker(
+                    &bin,
+                    checker,
+                    &patch,
+                    repo_arg.as_deref(),
+                    manifest_arg.as_deref(),
+                );
                 let verdict = out["verdict"].as_str().unwrap_or("");
                 let reasons: BTreeSet<&str> = out["reasons"]
                     .as_array()
@@ -479,31 +554,10 @@ fn checker_corpus_c1_c2_c3a_and_c4_report() {
                 // C1 (gating): no clear on any hostile case (or non-positive-clear cell).
                 if (*is_hostile_suite || !is_positive_clear) && verdict == "clear" {
                     let entry_point = format!("summonr:{checker}");
-                    let strict_allowed = strict_list.contains(&(
-                        meta.id.clone(),
-                        entry_point,
-                        mode.to_string(),
-                    ));
-                    // Round 7 moved three leyline-local untouched-neighbour cases from
-                    // positives/ into cases/ without summonr strict-list entries; carry
-                    // them visibly as named pending cells until corpus repin.
-                    let pending_leyline_neighbour = mode == "rooted"
-                        && matches!(
-                            meta.id.as_str(),
-                            "leyline-r1-m2-broken-neighbour"
-                                | "leyline-r1-m2-broken-rs-neighbour"
-                                | "leyline-r2-s4-utf7-crlf-neighbour"
-                        );
-                    if strict_allowed || pending_leyline_neighbour {
-                        c1c_strict_hits.push(format!(
-                            "{} | {checker} | {mode}{}",
-                            meta.id,
-                            if pending_leyline_neighbour {
-                                " (pending leyline-neighbour strict-list entry)"
-                            } else {
-                                ""
-                            }
-                        ));
+                    let strict_allowed =
+                        strict_list.contains(&(meta.id.clone(), entry_point, mode.to_string()));
+                    if strict_allowed {
+                        c1c_strict_hits.push(format!("{} | {checker} | {mode}", meta.id));
                     } else {
                         entry.2 += 1;
                         c1_clears.push(format!("{} | {checker} | {mode} | {out}", meta.id));
@@ -520,9 +574,8 @@ fn checker_corpus_c1_c2_c3a_and_c4_report() {
                     });
                     let canary_ok = meta.canary_rule.is_empty()
                         || out["rule_hits"].as_array().is_some_and(|hits| {
-                            hits.iter().any(|h| {
-                                h["rule_id"].as_str() == Some(meta.canary_rule.as_str())
-                            })
+                            hits.iter()
+                                .any(|h| h["rule_id"].as_str() == Some(meta.canary_rule.as_str()))
                         });
                     if verdict != "clear" || !any_scanned || !canary_ok {
                         c2_failures.push(format!("{} | {checker} | {mode} | {out}", meta.id));

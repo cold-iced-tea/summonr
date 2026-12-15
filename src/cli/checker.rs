@@ -113,11 +113,14 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
         }
         _ => return Err("give the diff as FILE or `--arg-file diff_patch=FILE`".into()),
     };
-    let (root, invalid_root) = match &op.demo_repo {
+    if op.root_manifest.is_some() && op.demo_repo.is_none() {
+        return Err("--root-manifest requires --repo".into());
+    }
+    let (root, invalid_root, unverified_plain_root) = match &op.demo_repo {
         Some(dir) => {
             let p = Path::new(dir);
             if root_has_symlink_component(p) {
-                (None, true)
+                (None, true, false)
             } else if !std::fs::metadata(p).is_ok_and(|m| m.is_dir()) {
                 return Err(format!("--repo {dir}: not a readable directory"));
             } else {
@@ -125,10 +128,26 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
                     .ok()
                     .filter(|c| c.is_dir())
                     .ok_or_else(|| format!("--repo {dir}: not a readable directory"))?;
-                (Some(canon), false)
+                // R15: a rooted clear requires proof that the root is the whole parent tree:
+                // either `--root-manifest <path>` verified file by file, or a clean git work tree.
+                if let Some(mp) = &op.root_manifest {
+                    if verify_root_manifest(&canon, Path::new(mp), started) {
+                        (Some(canon), false, false)
+                    } else {
+                        (None, true, false)
+                    }
+                } else if canon.join(".git").exists() {
+                    if verify_git_worktree_clean(&canon) {
+                        (Some(canon), false, false)
+                    } else {
+                        (None, true, false)
+                    }
+                } else {
+                    (None, false, true)
+                }
             }
         }
-        None => (None, false),
+        None => (None, false, false),
     };
     let report = match read_diff(&path)? {
         Ok(text) => {
@@ -149,6 +168,7 @@ fn run(op: &Op) -> Result<(Value, Verdict), String> {
                 context_bytes: root.as_ref().map(|_| &read_bytes as ContextBytesFn<'_>),
                 list_files: root.as_ref().map(|_| &list_files as ListFilesFn<'_>),
                 invalid_root,
+                unverified_plain_root,
                 expired: Some(&expired),
             };
             diff_scan::scan_guarded(&text, &opts, env)
@@ -324,7 +344,15 @@ pub(crate) fn list_tree_files(root: &Path, started: std::time::Instant) -> Vec<S
                 format!("{prefix}/{name_str}")
             };
             if ft.is_dir() {
-                if matches!(name_str, ".git" | "target") {
+                if name_str == ".git" {
+                    continue;
+                }
+                // R8: never skip `target` by name alone; skip only when proven to be a
+                // Cargo build output directory (sibling Cargo.toml + Cargo's CACHEDIR.TAG).
+                if name_str == "target"
+                    && dir.join("Cargo.toml").is_file()
+                    && entry.path().join("CACHEDIR.TAG").is_file()
+                {
                     continue;
                 }
                 stack.push((entry.path(), rel));
@@ -334,6 +362,90 @@ pub(crate) fn list_tree_files(root: &Path, started: std::time::Instant) -> Vec<S
         }
     }
     out
+}
+
+/// R15: verify a plain directory root against a `git ls-tree -r --full-tree` manifest.
+fn verify_root_manifest(root: &Path, manifest_path: &Path, started: std::time::Instant) -> bool {
+    if root_has_symlink_component(manifest_path) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(manifest_path) else {
+        return false;
+    };
+    let mut expected: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        // Format: `<mode> <type> <oid>\t<path>` (git ls-tree -r --full-tree)
+        // or `<mode> <oid> <path>`
+        let (mode, oid, path) = if let Some((meta, path)) = line.split_once('\t') {
+            let mut parts = meta.split_whitespace();
+            let Some(m) = parts.next() else { return false };
+            let Some(_ty) = parts.next() else {
+                return false;
+            };
+            let Some(o) = parts.next() else { return false };
+            (m, o, path)
+        } else {
+            let mut parts = line.splitn(3, ' ');
+            let (Some(m), Some(o), Some(p)) = (parts.next(), parts.next(), parts.next()) else {
+                return false;
+            };
+            (m, o, p)
+        };
+        if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        if !diff_scan::is_safe_rel(path) {
+            return false;
+        }
+        if expected
+            .insert(
+                path.to_string(),
+                (mode.to_string(), oid.to_ascii_lowercase()),
+            )
+            .is_some()
+        {
+            return false;
+        }
+    }
+    // Check every expected entry exists in `root` with matching git blob SHA-1.
+    for (rel, (mode, oid)) in &expected {
+        if started.elapsed() > SCAN_DEADLINE {
+            return false;
+        }
+        if mode == "160000" {
+            // Gitlink: commit object, not a blob on disk.
+            continue;
+        }
+        let Some(bytes) = read_context_bytes(root, rel) else {
+            return false;
+        };
+        if diff_scan::git_blob_sha1_hex(&bytes) != *oid {
+            return false;
+        }
+    }
+    // Ensure no extra regular files exist in `root` that are absent from the manifest.
+    let actual_files = list_tree_files(root, started);
+    for f in actual_files {
+        if !expected.contains_key(&f) {
+            return false;
+        }
+    }
+    true
+}
+
+/// R15: verify a git work tree has no tracked deletions or modifications.
+fn verify_git_worktree_clean(root: &Path) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain=v1", "--untracked-files=no"])
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.is_empty())
 }
 
 #[cfg(test)]
@@ -462,6 +574,23 @@ mod tests {
         assert!(!root_has_symlink_component(&real_root));
         assert!(root_has_symlink_component(&link_root));
         assert!(root_has_symlink_component(&link_parent.join("repo")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r15_root_manifest_verifies_complete_parent_tree() {
+        let base = tmp("r15-manifest");
+        let root = base.join("parent");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        let oid = diff_scan::git_blob_sha1_hex(b"pub fn a() {}\n");
+        let manifest = base.join("manifest.txt");
+        std::fs::write(&manifest, format!("100644 blob {oid}\tsrc/lib.rs\n")).unwrap();
+        let started = std::time::Instant::now();
+        assert!(verify_root_manifest(&root, &manifest, started));
+        // Deleting a file listed in the manifest fails completeness verification.
+        std::fs::remove_file(root.join("src/lib.rs")).unwrap();
+        assert!(!verify_root_manifest(&root, &manifest, started));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

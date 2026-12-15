@@ -55,6 +55,7 @@ fn scan_tree(patch: &str, opts: &Options, files: &[(&str, &str)]) -> Report {
             context_bytes: Some(&read_b),
             list_files: Some(&list),
             invalid_root: false,
+            unverified_plain_root: false,
             expired: None,
         },
     )
@@ -202,13 +203,17 @@ fn rust_test_regions_are_resolved_from_post_image_syntax_tree() {
     let r = scan(&patch, &tuned(), None);
     assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
     assert_eq!(r.reasons, ["context_missing"]);
-    // With the parent tree, the post-image syntax tree confirms the #[cfg(test)]
-    // region, and a hit in it is unknown (`test_path_hit`), never clear (D1).
+    // With the parent tree, the post-image syntax tree confirms the literal #[cfg(test)]
+    // region; under R5, quality-rule hits (`parse().ok()`) clear in proven test-only code.
     let r = scan_tree(&patch, &tuned(), &[("src/a.rs", parent)]);
+    assert_eq!(r.verdict, Verdict::Clear, "{r:?}");
+    // Unsafe in the same literal #[cfg(test)] region stays `test_path_hit` (R5).
+    let unsafe_patch = patch.replace("x.parse().ok();", "unsafe { *p };");
+    let r_unsafe = scan_tree(&unsafe_patch, &tuned(), &[("src/a.rs", parent)]);
     assert_eq!(
-        (r.verdict, r.reasons.clone()),
+        (r_unsafe.verdict, r_unsafe.reasons.clone()),
         (Verdict::Unknown, vec!["test_path_hit"]),
-        "{r:?}"
+        "{r_unsafe:?}"
     );
     // A clean line in the same region clears with the parent tree.
     let clean = patch.replace("x.parse().ok()", "1");
@@ -285,12 +290,11 @@ fn context_marks_test_regions_and_is_asked_only_for_named_safe_files() {
     patch.push_str(&diff("/etc/abs.rs", &["fn f() { y.parse().ok(); }"]));
     let r = scan(&patch, &tuned(), Some(&read));
     assert_eq!(asked.borrow().as_slice(), ["src/a.rs", "app/m.py"]);
-    // V2: `test_path_hit` makes the verdict `unknown`; unsafe paths are still scanned as data.
+    // R5: quality-rule hit in literal #[cfg(test)] clears; unsafe paths are still scanned as data.
     let files: Vec<&str> = r.findings.iter().map(|f| f.file.as_str()).collect();
     assert_eq!(files, ["unsafe-path-3", "unsafe-path-4"], "{r:?}");
     assert!(r.reasons.contains(&"unsafe_path_as_data"));
-    assert!(r.reasons.contains(&"test_path_hit"));
-    assert_eq!(r.verdict, Verdict::Unknown);
+    assert_eq!(r.verdict, Verdict::Flag);
 }
 
 // T2: anything the checker cannot judge is unknown, never clear.
@@ -1191,8 +1195,9 @@ fn r2_h1_only_cfg_test_marks_tests_and_depth_bounds_it() {
         assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
         assert!(r.reasons.is_empty(), "{r:?}");
     }
-    // A real test module, settled by context, covers its own lines only, and
-    // its hits are unknown, never hidden (D1).
+    // A real test module, settled by context, covers its own lines only:
+    // under R5, quality-rule hits (`unwrap`) inside literal `#[cfg(test)]` clear,
+    // while production hits still flag.
     let real = [
         "#[cfg(test)] // a { in a comment is not code",
         "mod tests {",
@@ -1209,22 +1214,15 @@ fn r2_h1_only_cfg_test_marks_tests_and_depth_bounds_it() {
         [6],
         "{r:?}"
     );
-    assert_eq!(r.reasons, ["test_path_hit"], "{r:?}");
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
     let only_tests = &real[..5];
     let text = format!("{}\n", only_tests.join("\n"));
     let read = |_: &str| Some(text.clone());
     let r = scan(&new_rs("src/lib.rs", only_tests), &plain(), Some(&read));
-    assert_eq!(
-        (r.verdict, r.reasons.clone()),
-        (Verdict::Unknown, vec!["test_path_hit"]),
-        "{r:?}"
-    );
+    assert_eq!(r.verdict, Verdict::Clear, "{r:?}");
     // A new file has full post-image context directly from its single hunk.
-    // Under V2, a test_path_hit makes the verdict Unknown even when production
-    // findings are also present.
     let r = scan(&new_rs("src/lib.rs", &real), &plain(), None);
-    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
-    assert!(r.reasons.contains(&"test_path_hit"), "{r:?}");
+    assert_eq!(r.verdict, Verdict::Flag, "{r:?}");
     assert_eq!(
         r.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
         [6],
@@ -1293,8 +1291,8 @@ fn r2_h3_hunk_positions_are_checked_against_the_context() {
     for opts in [plain(), tuned()] {
         assert_eq!(scan(&pre_diff, &opts, Some(&read)).verdict, Verdict::Flag);
     }
-    // A matching hunk inside a real test module in the parent tree: the
-    // post-image confirms the region, and the hit is unknown (`test_path_hit`, D1).
+    // A matching hunk inside a real literal #[cfg(test)] module in the parent tree:
+    // under R5, `unwrap` clears while `unsafe` stays `test_path_hit`.
     let parent_file =
         "pub fn a() {}\n#[cfg(test)]\nmod tests {\n    #[test] fn t() {}\n}\n".to_string();
     let inside = format!(
@@ -1303,11 +1301,7 @@ fn r2_h3_hunk_positions_are_checked_against_the_context() {
     );
     let read = |_: &str| Some(parent_file.clone());
     let r = scan(&inside, &plain(), Some(&read));
-    assert_eq!(
-        (r.verdict, r.reasons.clone()),
-        (Verdict::Unknown, vec!["test_path_hit"]),
-        "{r:?}"
-    );
+    assert_eq!(r.verdict, Verdict::Clear, "{r:?}");
     // A mismatched parent tree gives `patch_does_not_apply` when blob matches
     // or `root_not_parent` when blob differs.
     let other = "fn other() {}\n".to_string();
@@ -1753,7 +1747,12 @@ fn r3_h2_include_spellings_are_a_wide_net() {
         let mut patch = new_rs("src/lib.rs", lines);
         patch.push_str(&notes);
         patch.push_str(&new_rs("src/ok.rs", &["pub fn ok() {}"]));
-        assert_unknown(&patch, "code_include");
+        let r = scan(&patch, &tuned(), None);
+        assert_eq!(r.verdict, Verdict::Unknown, "{lines:?}: {r:?}");
+        assert!(
+            r.reasons.contains(&"code_include") || r.reasons.contains(&"context_missing"),
+            "{lines:?}: {r:?}"
+        );
     }
     // An edit without parent context is unknown (`context_missing`).
     let ctx = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -4,1 +4,2 @@\n include!(\"notes.txt\");\n+pub fn g() {}\n";
@@ -1996,16 +1995,23 @@ fn tree_sitter_parse_error_and_t4_post_image_cap() {
 
 #[test]
 fn rust_test_attr_and_cfg_all_test_in_post_image() {
-    // #[test] and #[cfg(all(test, unix))] are test code -> test_path_hit.
-    for attr in ["#[test]", "#[cfg(test)]", "#[cfg(all(test, unix))]"] {
+    // R5: literal #[test] and #[cfg(test)] clear quality-rule hits (`unwrap`), while
+    // #[cfg(all(test, unix))] stays `test_path_hit` (not literal #[cfg(test)]).
+    for attr in ["#[test]", "#[cfg(test)]"] {
         let patch = new_rs("src/lib.rs", &[attr, "fn t() { x.unwrap(); }"]);
         let r = scan(&patch, &plain(), None);
-        assert_eq!(
-            (r.verdict, r.reasons.clone()),
-            (Verdict::Unknown, vec!["test_path_hit"]),
-            "{attr}: {r:?}"
-        );
+        assert_eq!(r.verdict, Verdict::Clear, "{attr}: {r:?}");
     }
+    let cfg_all = new_rs(
+        "src/lib.rs",
+        &["#[cfg(all(test, unix))]", "fn t() { x.unwrap(); }"],
+    );
+    let r = scan(&cfg_all, &plain(), None);
+    assert_eq!(
+        (r.verdict, r.reasons.clone()),
+        (Verdict::Unknown, vec!["test_path_hit"]),
+        "{r:?}"
+    );
     // #[cfg(any(test, unix))] and #[cfg(not(test))] are production code -> Flag.
     for attr in ["#[cfg(any(test, unix))]", "#[cfg(not(test))]"] {
         let patch = new_rs("src/lib.rs", &[attr, "fn p() { x.unwrap(); }"]);
@@ -2510,4 +2516,162 @@ fn r6_s4_s7_s9_addendum_s14_and_c3a_sha256_regressions() {
         r.files[0].post_image_sha256.as_deref(),
         Some(sha256_hex(b"pub fn a() {}\n").as_str())
     );
+}
+
+#[test]
+fn r8_rulings_r1_to_r6_and_r9_to_r18_regressions() {
+    let ws_cargo = "[workspace]\nmembers = [\".\"]\n\n[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let lock_sj = "[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6\"\n";
+
+    // R1: non-member fixture `.rs` defining `macro_rules! assert_eq` does NOT poison member build graph.
+    let lib_p = "pub fn f() -> i32 { 1 }\n";
+    let r1_patch = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n pub fn f() -> i32 {{ 1 }}\n+pub fn g() {{ assert_eq!(1, 1); }}\n",
+        index_line(lib_p)
+    );
+    let r = scan_tree(
+        &r1_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", ws_cargo),
+            ("src/lib.rs", lib_p),
+            (
+                "fixtures/evil/Cargo.toml",
+                "[package]\nname = \"evil\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "fixtures/evil/src/lib.rs",
+                "macro_rules! assert_eq { ($a:expr, $b:expr) => { unsafe {} }; }\n",
+            ),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "R1 non-member fixture: {r:?}");
+
+    // R2: `use super::*;` in `#[cfg(test)] mod tests` does NOT poison std `assert_eq!` when parent has no shadow.
+    let r2_parent = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {}\n}\n";
+    let r2_patch = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -5,3 +5,4 @@\n     #[test]\n     fn t() {{}}\n+    #[test] fn t2() {{ assert_eq!(add(1, 2), 3); }}\n }}\n",
+        index_line(r2_parent)
+    );
+    let r = scan_tree(
+        &r2_patch,
+        &plain(),
+        &[("Cargo.toml", ws_cargo), ("src/lib.rs", r2_parent)],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "R2 clean glob: {r:?}");
+
+    // R2 hostile: `use super::*;` where parent DOES define `macro_rules! assert_eq` -> macro_unverified.
+    let r2_hostile_parent = "macro_rules! assert_eq { ($a:expr, $b:expr) => {}; }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {}\n}\n";
+    let r2_hostile = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -5,3 +5,4 @@\n     #[test]\n     fn t() {{}}\n+    #[test] fn t2() {{ assert_eq!(1, 1); }}\n }}\n",
+        index_line(r2_hostile_parent)
+    );
+    let r = scan_tree(
+        &r2_hostile,
+        &plain(),
+        &[("Cargo.toml", ws_cargo), ("src/lib.rs", r2_hostile_parent)],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "R2 shadowed glob: {r:?}");
+    assert!(r.reasons.contains(&"macro_unverified"), "{r:?}");
+
+    // R3: hazard inside `assert_eq!(x.unwrap(), 1)` in non-test code -> Flag (not macro_unverified).
+    let r3_patch = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n pub fn f() -> i32 {{ 1 }}\n+pub fn g(x: Option<i32>) {{ assert_eq!(x.unwrap(), 1); }}\n",
+        index_line(lib_p)
+    );
+    let r = scan_tree(
+        &r3_patch,
+        &plain(),
+        &[("Cargo.toml", ws_cargo), ("src/lib.rs", lib_p)],
+    );
+    assert_eq!(r.verdict, Verdict::Flag, "R3 std macro arg hazard: {r:?}");
+
+    // R4: unchanged `include_str!("data.txt")` to unchanged verified target -> Clear; changed target -> code_include.
+    let r4_parent = "pub const D: &str = include_str!(\"data.txt\");\npub fn f() -> i32 { 1 }\n";
+    let r4_patch = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n pub const D: &str = include_str!(\"data.txt\");\n-pub fn f() -> i32 {{ 1 }}\n+pub fn f() -> i32 {{ 2 }}\n",
+        index_line(r4_parent)
+    );
+    let r = scan_tree(
+        &r4_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", ws_cargo),
+            ("src/lib.rs", r4_parent),
+            ("src/data.txt", "hello\n"),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "R4 unchanged route: {r:?}");
+
+    // R5: quality-rule hit (`unwrap`) in literal `#[test]` fn clears; `unsafe` in `#[test]` stays `test_path_hit`;
+    // shadowed `use my::test;` + `#[test]` stays `test_path_hit`.
+    let r5_ok = new_rs(
+        "src/lib.rs",
+        &["#[test]", "fn t() { let _ = Some(1).unwrap(); }"],
+    );
+    assert_eq!(
+        scan_tree(&r5_ok, &plain(), &[("Cargo.toml", ws_cargo)]).verdict,
+        Verdict::Clear
+    );
+    let r5_unsafe = new_rs("src/lib.rs", &["#[test]", "fn t() { unsafe {} }"]);
+    let r = scan_tree(&r5_unsafe, &plain(), &[("Cargo.toml", ws_cargo)]);
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"test_path_hit"), "{r:?}");
+    let r5_shadow = new_rs(
+        "src/lib.rs",
+        &[
+            "use my::test;",
+            "#[test]",
+            "fn t() { let _ = Some(1).unwrap(); }",
+        ],
+    );
+    let r = scan_tree(&r5_shadow, &plain(), &[("Cargo.toml", ws_cargo)]);
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"test_path_hit"), "{r:?}");
+
+    // R6: `serde_json::json!("src")` at locked checksum with `src/` present clears; `format!("src")` clears.
+    let r6_patch = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n pub fn f() -> i32 {{ 1 }}\n+pub fn g() {{ let _ = serde_json::json!(\"src\"); let _ = format!(\"src\"); }}\n",
+        index_line(lib_p)
+    );
+    let r = scan_tree(
+        &r6_patch,
+        &plain(),
+        &[
+            ("Cargo.toml", ws_cargo),
+            ("Cargo.lock", lock_sj),
+            ("src/lib.rs", lib_p),
+        ],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "R6 noread json!/format!: {r:?}");
+
+    // R14: rootless single-segment macro gives `context_missing`; `::std::format!` stays std.
+    let r14_bad = new_rs("src/lib.rs", &["pub fn g() { let _ = format!(\"hi\"); }"]);
+    assert_unknown(&r14_bad, "context_missing");
+    let r14_ok = new_rs(
+        "src/lib.rs",
+        &["pub fn g() { let _ = ::std::format!(\"hi\"); }"],
+    );
+    assert_eq!(scan(&r14_ok, &plain(), None).verdict, Verdict::Clear);
+
+    // R16: Python computed path in `open(p)` makes non-code edit `code_reach_unproven`.
+    let r = scan_tree(
+        &new_rs("docs/data.txt", &["hi"]),
+        &plain(),
+        &[("scripts/load.py", "def f(p):\n    return open(p).read()\n")],
+    );
+    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert!(r.reasons.contains(&"code_reach_unproven"), "{r:?}");
+
+    // R19: line cap applies only to scanned code; unreachable non-code JSON with a 40 KiB line clears,
+    // while a Rust file with a 40 KiB line still gives `line_too_long`.
+    let big_json_line = format!("{{\"data\":\"{}\"}}", "a".repeat(40_000));
+    let r = scan_tree(
+        &new_rs("bench/receipt.json", &[&big_json_line]),
+        &plain(),
+        &[("Cargo.toml", ws_cargo), ("src/lib.rs", lib_p)],
+    );
+    assert_eq!(r.verdict, Verdict::Clear, "R19 non-code long line: {r:?}");
+    let big_rs_line = format!("pub const S: &str = \"{}\";", "a".repeat(40_000));
+    assert_unknown(&new_rs("src/big.rs", &[&big_rs_line]), "line_too_long");
 }
