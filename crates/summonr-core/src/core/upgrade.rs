@@ -138,7 +138,7 @@ fn fill_and_verify_backup(db: &Connection, partial: &Path, path: &Path, current:
             .query_row("PRAGMA quick_check", [], |row| row.get(0))
             .map_err(|e| format!("cannot check the backup {target}: {e}"))?;
         #[cfg(test)]
-        let check = if FAIL_BACKUP_CHECK.with(|f| f.get()) { "injected failure".to_string() } else { check };
+        let check = if FAIL_BACKUP_CHECK.with(std::cell::Cell::get) { "injected failure".to_string() } else { check };
         if copied != current || check != "ok" {
             return Err(format!(
                 "the backup {target} did not verify (schema {copied}, check {check}); nothing was migrated"
