@@ -212,11 +212,15 @@ impl Core {
     /// Authorize `Act::WritePath` (both lexically and after canonicalizing the
     /// parent directory) and reject symlinks or non-regular target files before
     /// recording a cassette to a host path.
+    /// Authorize a host cassette path and pin its directory. The directory
+    /// is resolved once, opened by handle, and the canonical target inside
+    /// it authorized; the recording then writes only through that handle, so
+    /// a parent swapped for a symlink mid-run cannot redirect it.
     pub(super) fn authorize_cassette_write_path(
         &self,
         who: &principal::PrincipalId,
         path: &Path,
-    ) -> Result<PathBuf, RpcErr> {
+    ) -> Result<(crate::pinned_dir::PinnedDir, std::ffi::OsString), RpcErr> {
         self.authorize(
             who,
             &principal::Act::WritePath {
@@ -224,19 +228,9 @@ impl Core {
                 path,
             },
         )?;
-        let file_name = path.file_name().ok_or_else(|| {
-            RpcErr::invalid(format!(
-                "cannot record to {}: missing file name",
-                path.display()
-            ))
-        })?;
-        let raw_parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let canon_parent = std::fs::canonicalize(raw_parent)
+        let (dir, file_name) = crate::pinned_dir::PinnedDir::parent_of(path)
             .map_err(|e| RpcErr::invalid(format!("cannot record to {}: {e}", path.display())))?;
-        let canon_target = canon_parent.join(file_name);
+        let canon_target = dir.display_path(&file_name);
         self.authorize(
             who,
             &principal::Act::WritePath {
@@ -244,15 +238,15 @@ impl Core {
                 path: &canon_target,
             },
         )?;
-        if let Ok(meta) = std::fs::symlink_metadata(&canon_target) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        if let Ok(Some(kind)) = dir.entry_kind(&file_name) {
+            if kind != crate::pinned_dir::EntryKind::File {
                 return Err(RpcErr::invalid(format!(
                     "refusing to record over symlink or non-regular file: {}",
                     path.display()
                 )));
             }
         }
-        Ok(canon_target)
+        Ok((dir, file_name))
     }
 
     /// An embedded definition is passed only by the core's pact acceptance
@@ -365,7 +359,9 @@ impl Core {
             let dir = self.cassette_dir(&spec.caller);
             std::fs::create_dir_all(&dir)
                 .map_err(|e| RpcErr::storage(e.to_string()))?;
-            Some(dir.join(format!("{name}.json")))
+            let pinned = crate::pinned_dir::PinnedDir::open_canonicalized(&dir)
+                .map_err(|e| RpcErr::storage(format!("{}: {e}", dir.display())))?;
+            Some((pinned, std::ffi::OsString::from(format!("{name}.json"))))
         } else {
             None
         };
@@ -390,8 +386,8 @@ impl Core {
                     "replaying cannot be combined with recording",
                 ))
             }
-            (Some(path), None) => Some(Arc::new(
-                crate::io::Recording::new(Arc::new(crate::io::Live), path)
+            (Some((dir, name)), None) => Some(Arc::new(
+                crate::io::Recording::new_in(Arc::new(crate::io::Live), dir, name)
                     .map_err(RpcErr::invalid)?,
             )),
             (None, Some(ReplaySource::Host(path))) => {

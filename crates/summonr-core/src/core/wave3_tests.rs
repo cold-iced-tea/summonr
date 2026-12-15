@@ -7619,3 +7619,80 @@ steps:
         .is_none());
 }
 
+/// A path-scoped familiar's host read/export is checked once; swapping a
+/// parent directory for a symlink to somewhere outside its scope, right after
+/// the check, must not redirect the read or the write.
+#[cfg(unix)]
+#[test]
+fn p1_host_read_and_export_survive_a_parent_symlink_swap_after_the_check() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    let h = Home::new("");
+    let base = std::fs::canonicalize(&h.core.paths.state).unwrap().join("host-swap-test");
+    let allowed = base.join("allowed");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(allowed.join("out")).unwrap();
+    std::fs::create_dir_all(outside.join("out")).unwrap();
+    std::fs::write(allowed.join("out/notes.txt"), "inside").unwrap();
+    std::fs::write(outside.join("out/notes.txt"), "outside-secret").unwrap();
+    std::fs::write(outside.join("out/report.txt"), "owner data").unwrap();
+
+    h.call("familiar_new", json!({"name": "swap-fam"})).unwrap();
+    {
+        let db = h.core.db.lock().unwrap();
+        let s: String = db
+            .query_row("SELECT local_scope_json FROM principals WHERE id='familiar:swap-fam'", [], |r| r.get(0))
+            .unwrap();
+        let mut local: summonr_authority::scope::LocalScope = serde_json::from_str(&s).unwrap();
+        local.paths = vec![allowed.to_string_lossy().into_owned()];
+        db.execute(
+            "UPDATE principals SET local_scope_json=?1 WHERE id='familiar:swap-fam'",
+            rusqlite::params![serde_json::to_string(&local).unwrap()],
+        )
+        .unwrap();
+    }
+    let who = PrincipalId::Familiar("swap-fam".into());
+    let swap = {
+        let (allowed, outside) = (allowed.clone(), outside.clone());
+        move || {
+            std::fs::rename(allowed.join("out"), allowed.join("out-checked")).unwrap();
+            symlink(outside.join("out"), allowed.join("out")).unwrap();
+        }
+    };
+    let unswap = |allowed: &Path| {
+        std::fs::remove_file(allowed.join("out")).unwrap();
+        std::fs::rename(allowed.join("out-checked"), allowed.join("out")).unwrap();
+    };
+
+    // Read: the swap lands between the check and the open.
+    Core::set_after_host_path_check(swap.clone());
+    let read = h.core.read_host_file(&who, &allowed.join("out/notes.txt"));
+    assert_eq!(read.ok().as_deref(), Some("inside"), "the read followed the swapped-in symlink");
+    unswap(&allowed);
+
+    // Export: the swap lands between the check and the temp file and publish.
+    Core::set_after_host_path_check(swap);
+    let _ = h.core.write_host_export(
+        &who,
+        crate::core::storage::HostExport {
+            method: "reliquary_export",
+            path: &allowed.join("out/report.txt"),
+            tmp_prefix: ".swap-export-",
+            replace: true,
+        },
+        |f| {
+            f.write_all(b"exported").unwrap();
+            Ok(())
+        },
+        |_| None,
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("out/report.txt")).unwrap(),
+        "owner data",
+        "the export overwrote a file outside the familiar's scope"
+    );
+    assert_eq!(std::fs::read_to_string(allowed.join("out-checked/report.txt")).unwrap(), "exported");
+    let strays: Vec<_> = std::fs::read_dir(outside.join("out")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(strays.len(), 2, "nothing was staged outside the scope: {strays:?}");
+}

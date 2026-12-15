@@ -66,52 +66,48 @@ impl Core {
             RpcErr::invalid(format!("cannot write {}: {e}", spec.path.display()))
         };
 
-        let file_name = spec.path.file_name().ok_or_else(|| {
-            RpcErr::invalid(format!(
+        if spec.path.file_name().is_none() {
+            return Err(RpcErr::invalid(format!(
                 "cannot write {}: missing file name",
                 spec.path.display()
-            ))
-        })?;
-        let raw_parent = spec
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let canon_parent = std::fs::canonicalize(raw_parent).map_err(write_err)?;
-        let canon_target = canon_parent.join(file_name);
+            )));
+        }
+        // Resolve the parent once and pin it by handle: every later step
+        // (existence check, temp file, publish, fsync) is relative to that
+        // handle, so a parent swapped for a symlink after the check cannot
+        // redirect the write.
+        let (dir, file_name) =
+            crate::pinned_dir::PinnedDir::parent_of(spec.path).map_err(write_err)?;
+        let canon_target = dir.display_path(&file_name);
 
         // Re-authorize against the canonicalized destination so symlinks in
         // ancestor directories cannot escape `local_scope.paths`.
         auth_write(&canon_target)?;
 
-        match std::fs::symlink_metadata(&canon_target) {
-            Ok(_) if !spec.replace => return Err(conflict()),
-            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+        match dir.entry_kind(&file_name) {
+            Ok(Some(_)) if !spec.replace => return Err(conflict()),
+            Ok(Some(kind)) if kind != crate::pinned_dir::EntryKind::File => {
                 return Err(RpcErr::invalid(format!(
                     "refusing to overwrite symlink or non-regular file: {}",
                     spec.path.display()
                 )));
             }
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(write_err(e)),
         }
+        #[cfg(test)]
+        Self::after_host_path_check();
 
-        struct StagedHostExport(PathBuf);
-        impl Drop for StagedHostExport {
+        struct StagedHostExport<'d>(&'d crate::pinned_dir::PinnedDir, std::ffi::OsString);
+        impl Drop for StagedHostExport<'_> {
             fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
+                let _ = self.0.unlink(&self.1);
             }
         }
 
-        let temp_path = canon_parent.join(new_id(spec.tmp_prefix));
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temp_path)
-            .map_err(write_err)?;
-        let staged = StagedHostExport(temp_path);
+        let temp_name = std::ffi::OsString::from(new_id(spec.tmp_prefix));
+        let mut file = dir.create_new(&temp_name, 0o600).map_err(write_err)?;
+        let staged = StagedHostExport(&dir, temp_name);
 
         let result = write(&mut file)?;
         file.sync_all().map_err(write_err)?;
@@ -119,18 +115,18 @@ impl Core {
 
         let publish = || -> Result<(), RpcErr> {
             if spec.replace {
-                std::fs::rename(&staged.0, &canon_target).map_err(write_err)?;
+                dir.rename(&staged.1, &file_name).map_err(write_err)?;
             } else {
-                std::fs::hard_link(&staged.0, &canon_target).map_err(|e| {
+                dir.hard_link(&staged.1, &file_name).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::AlreadyExists {
                         conflict()
                     } else {
                         write_err(e)
                     }
                 })?;
-                let _ = std::fs::remove_file(&staged.0);
+                let _ = dir.unlink(&staged.1);
             }
-            let _ = std::fs::File::open(&canon_parent).and_then(|d| d.sync_all());
+            let _ = dir.sync();
             Ok(())
         };
 

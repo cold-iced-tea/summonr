@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use crate::pinned_dir::{EntryKind, PinnedDir};
+use std::ffi::OsStr;
 
 pub const CASSETTE_VERSION_V1: u32 = 1;
 pub const CASSETTE_VERSION_CURRENT: u32 = 2;
@@ -172,26 +174,33 @@ pub fn tool_hash_with_root(root: Option<&str>, operation: &str, args: &Value) ->
 }
 
 pub fn load(path: &Path) -> Result<Cassette, LoadError> {
-    let meta = std::fs::symlink_metadata(path)
+    let (dir, name) = PinnedDir::parent_of(path)
         .map_err(|e| LoadError::Unreadable(format!("{}: {e}", path.display())))?;
-    if meta.file_type().is_symlink() {
-        return Err(LoadError::Invalid(format!(
-            "{}: refusing to read symlink",
-            path.display()
-        )));
+    load_in(&dir, &name)
+}
+
+/// Load the cassette `name` from a pinned directory, refusing a symlink or
+/// non-regular file, without re-resolving the directory's path.
+pub fn load_in(dir: &PinnedDir, name: &OsStr) -> Result<Cassette, LoadError> {
+    let path = dir.display_path(name);
+    match dir.entry_kind(name) {
+        Ok(Some(EntryKind::File)) => {}
+        Ok(Some(EntryKind::Symlink)) => {
+            return Err(LoadError::Invalid(format!("{}: refusing to read symlink", path.display())));
+        }
+        Ok(Some(_)) => {
+            return Err(LoadError::Invalid(format!(
+                "{}: refusing to read non-regular file",
+                path.display()
+            )));
+        }
+        Ok(None) => {
+            return Err(LoadError::Unreadable(format!("{}: No such file or directory", path.display())));
+        }
+        Err(e) => return Err(LoadError::Unreadable(format!("{}: {e}", path.display()))),
     }
-    if !meta.file_type().is_file() {
-        return Err(LoadError::Invalid(format!(
-            "{}: refusing to read non-regular file",
-            path.display()
-        )));
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = opts
-        .open(path)
+    let file = dir
+        .open_read(name)
         .map_err(|e| LoadError::Unreadable(format!("{}: {e}", path.display())))?;
     let fd_meta = file
         .metadata()
@@ -214,7 +223,7 @@ pub fn load(path: &Path) -> Result<Cassette, LoadError> {
     }
     let text = String::from_utf8(buf)
         .map_err(|e| LoadError::Invalid(format!("{}: invalid UTF-8: {e}", path.display())))?;
-    parse_str(path, &text)
+    parse_str(&path, &text)
 }
 
 pub fn parse_str(path: &Path, text: &str) -> Result<Cassette, LoadError> {
@@ -267,34 +276,40 @@ pub fn parse_str(path: &Path, text: &str) -> Result<Cassette, LoadError> {
 }
 
 /// Write a unique temp file (mode 0600 from creation, `O_CREAT | O_EXCL | O_NOFOLLOW`),
-/// fsync, and rename over `path`.
+/// fsync, and rename over `path`. The parent is resolved once.
 pub fn save(path: &Path, c: &Cassette) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let (dir, name) = PinnedDir::parent_of(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    save_in(&dir, &name, c)
+}
+
+/// [`save`] into a pinned directory: the temp file is created and renamed
+/// relative to the directory handle, so swapping a parent directory for a
+/// symlink after it was pinned cannot redirect the write.
+pub fn save_in(dir: &PinnedDir, name: &OsStr, c: &Cassette) -> Result<(), String> {
+    let path = dir.display_path(name);
+    match dir.entry_kind(name) {
+        Ok(None | Some(EntryKind::File)) => {}
+        Ok(Some(_)) => {
             return Err(format!(
                 "{}: refusing to overwrite symlink or non-regular file",
                 path.display()
             ));
         }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     }
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut tmp: PathBuf = path.as_os_str().to_owned().into();
-    tmp.as_mut_os_string()
-        .push(format!(".tmp.{}.{seq}", std::process::id()));
+    let mut tmp = name.to_os_string();
+    tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
     let body = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
     let write = || -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true).mode(0o600);
-        #[cfg(unix)]
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        let mut f = opts.open(&tmp)?;
+        let mut f = dir.create_new(&tmp, 0o600)?;
         f.write_all(&body)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        dir.rename(&tmp, name)
     };
     write().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = dir.unlink(&tmp);
         format!("{}: {e}", path.display())
     })
 }

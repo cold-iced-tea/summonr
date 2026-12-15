@@ -447,6 +447,21 @@ impl Core {
         Ok(core)
     }
 
+    /// Test seam: runs once, on this thread, right after a host path has been
+    /// checked and before the file is opened, so a test can swap a parent
+    /// directory for a symlink in exactly the window a race would use.
+    #[cfg(test)]
+    pub(crate) fn set_after_host_path_check(f: impl FnOnce() + 'static) {
+        AFTER_HOST_PATH_CHECK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_host_path_check() {
+        if let Some(f) = AFTER_HOST_PATH_CHECK.with(|h| h.borrow_mut().take()) {
+            f();
+        }
+    }
+
     /// Authorize `Act::ReadPath` (both lexically and after canonicalization),
     /// reject symlinks and non-regular files (such as FIFOs), and read a host
     /// file up to a bounded byte cap.
@@ -456,8 +471,6 @@ impl Core {
         path: &Path,
     ) -> Result<String, RpcErr> {
         use std::io::Read;
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
 
         const MAX_HOST_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -483,16 +496,18 @@ impl Core {
             )));
         }
 
-        let canon = std::fs::canonicalize(path)
+        // Resolve the parent once and open the file relative to that handle,
+        // so swapping a parent directory for a symlink after the check cannot
+        // redirect the read; `O_NOFOLLOW` covers the last component.
+        let (dir, name) = crate::pinned_dir::PinnedDir::parent_of(path)
             .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        let canon = dir.display_path(&name);
         self.authorize(who, &principal::Act::ReadPath { path: &canon })?;
+        #[cfg(test)]
+        Self::after_host_path_check();
 
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let file = opts
-            .open(&canon)
+        let file = dir
+            .open_read(&name)
             .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
         let fd_meta = file
             .metadata()
@@ -1767,3 +1782,8 @@ mod authority_regression_tests;
 #[cfg(test)]
 pub(crate) mod repo_tests;
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_HOST_PATH_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
