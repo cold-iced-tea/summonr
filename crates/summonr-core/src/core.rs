@@ -47,6 +47,7 @@ mod runs;
 mod tools;
 mod host;
 mod schema;
+pub mod upgrade;
 
 use crate::backend;
 use crate::exec::{Finished, Meter, Run};
@@ -292,7 +293,7 @@ impl Core {
             .read(true)
             .write(true)
             .mode(0o600)
-            .open(paths.state.join("core.lock"))
+            .open(paths.lock_path())
             .map_err(|e| e.to_string())?;
         // A child process started by another thread holds a copy of a closed
         // core's lock until it execs, so a reopen may briefly find it taken.
@@ -322,15 +323,19 @@ impl Core {
         }
         let mut db = Connection::open(&db_path)
             .map_err(|e| format!("cannot open the state database: {e}"))?;
+        upgrade::check_schema_not_newer(&db)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|e| startup_recovery(format!("cannot initialize state database: {e}")))?;
         let key = load_or_create_core_key(&paths)?;
+        // Never migrate without a verified copy of the database as it was.
+        if let Some(backup) = upgrade::backup_before_migration(&db, &paths)? {
+            eprintln!(
+                "summonr core: backed up the state database to {} before migrating it",
+                backup.display()
+            );
+        }
         schema::migrate_schema(&mut db, &key, &cfg)?;
-        db.execute(
-            "INSERT INTO core_meta (key, value) VALUES ('last_written_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [env!("CARGO_PKG_VERSION")],
-        ).map_err(|e| format!("cannot record the database writer version: {e}"))?;
+        upgrade::record_writer(&db)?;
         for suffix in ["", "-wal", "-shm"] {
             let f = PathBuf::from(format!("{}{suffix}", db_path.display()));
             if crate::util::tighten_private_file(&f)? {
@@ -1133,13 +1138,27 @@ pub fn check_mcp_start_version(paths: &Paths, version: &str) -> Result<(), RpcEr
     })? {
         return Ok(());
     }
-    let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(storage_error)?;
+    let db = upgrade::open_state_db_with_flags(&paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(RpcErr::storage)?;
     if let Some(last) = recorded_writer_version(&db).map_err(storage_error)?.filter(|last| last != version) {
+        let writer = upgrade::recorded_writer(&db).map_err(storage_error)?.unwrap_or(last);
         return Err(RpcErr::new("core_version_mismatch", 8, format!(
-            "MCP binary version {version} differs from database writer version {last}\nnext: {}",
+            "MCP binary version {version} (build {}) differs from database writer version {writer}\nnext: {}",
+            crate::build_info::label(),
             crate::rpc::VERSION_FIX,
         )));
+    }
+    // Same crate version, different builds: the case version numbers alone
+    // could not tell apart. Builds without a recorded commit are not compared.
+    let mine = crate::build_info::label();
+    if let Some(writer) = upgrade::recorded_writer(&db).map_err(storage_error)? {
+        let known = |b: &str| !b.ends_with("+unknown") && !b.contains("(build not recorded)");
+        if known(&writer) && known(&mine) && writer != mine {
+            return Err(RpcErr::new("core_version_mismatch", 8, format!(
+                "MCP binary build {mine} differs from database writer build {writer}\nnext: {}",
+                crate::rpc::VERSION_FIX,
+            )));
+        }
     }
     Ok(())
 }
@@ -1163,7 +1182,9 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 21;
+/// The state database schema this binary reads and writes. Changing it
+/// requires a crate version bump (see `schema_release_tests`).
+pub const SCHEMA_VERSION: i64 = 21;
 
 /// Migration 16: record canonical principals on runs, jobs, rites, and pacts.
 ///

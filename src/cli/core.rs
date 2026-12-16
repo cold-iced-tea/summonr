@@ -442,9 +442,20 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                 }
             })
         }
+        Some("migrate") => finish(migrate(paths), op.json, |d| {
+            let from = d["from"].as_i64().unwrap_or(0);
+            let to = d["to"].as_i64().unwrap_or(0);
+            match d["backup"].as_str() {
+                Some(b) => {
+                    println!("Backed up the state database to {}.", sanitize_terminal_strict(b));
+                    println!("Migrated schema {from} to {to}; writer is now {}.", sanitize_terminal_strict(s(d, "writer")));
+                }
+                None => println!("The state database is at schema {to}; nothing to migrate."),
+            }
+        }),
         Some(other) => finish(
             Err(crate::syntax_at(1, format!(
-                "unknown core operation `{}`; use `core`, `core status`, `core stop`, or `core restart`",
+                "unknown core operation `{}`; use `core`, `core status`, `core stop`, `core restart`, or `core migrate`",
                 sanitize_terminal_strict(other)
             ))),
             op.json,
@@ -512,6 +523,25 @@ pub(crate) fn help(style: Style, all: bool) {
     }
     println!("\nGlobal flags: `--home PATH` (anywhere on the line, overrides SUMMONR_HOME), `--json`, `--full`, `--help`.");
     println!("Start here: `summonr help ritual` (YAML template), `summonr tools <reagent>` (schemas), `summonr help COMMAND`, or `summonr help all`.");
+}
+
+/// `core migrate`: back up and migrate the state database with no core
+/// running, so a core never starts against a database it must first change.
+fn migrate(paths: &Paths) -> Result<Value, RpcErr> {
+    if std::os::unix::net::UnixStream::connect(paths.socket()).is_ok() {
+        return Err(RpcErr::new(
+            "conflict",
+            5,
+            "a core is running on this state directory; stop it first (`summonr core stop`, or `systemctl stop` its unit)",
+        ));
+    }
+    match core::upgrade::migrate_offline(paths) {
+        Ok(report) => Ok(serde_json::to_value(report).expect("migrate report")),
+        Err(e) if e.contains("a core is running") || e.contains("is newer than schema version") => {
+            Err(RpcErr::new("conflict", 5, e))
+        }
+        Err(e) => Err(RpcErr::new("failed", 11, e)),
+    }
 }
 
 #[cfg(test)]
@@ -657,7 +687,7 @@ mod tests {
         let log = paths.state.join("core.log");
 
         // Case 1: another starter holds `core.start.lock`.
-        let start_guard = summonr_core::util::try_lock_file(&paths.state.join("core.start.lock"), true)
+        let start_guard = summonr_core::util::try_lock_file(&paths.start_lock_path(), true)
             .unwrap()
             .expect("acquired start lock");
         let Err(err) = connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) else {
@@ -670,7 +700,7 @@ mod tests {
         drop(start_guard);
 
         // Case 2: a starting core holds `core.lock` without binding a socket yet.
-        let core_guard = summonr_core::util::try_lock_file(&paths.state.join("core.lock"), true)
+        let core_guard = summonr_core::util::try_lock_file(&paths.lock_path(), true)
             .unwrap()
             .expect("acquired core lock");
         let Err(err) = connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) else {
@@ -794,3 +824,4 @@ mod tests {
         assert_eq!(sess.familiar, "scout");
     }
 }
+

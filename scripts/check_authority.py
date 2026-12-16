@@ -46,6 +46,10 @@ ALLOWLIST = [
     ("crates/summonr-core/src/core/runs.rs", "authorize_cassette_write_path", "host_write", 1, "pins a host cassette directory after Act::WritePath, then authorizes its canonical target"),
     ("crates/summonr-core/src/core/runs.rs", "invoke_spec", "host_write", 1, "pins the core-owned named-cassette directory for recording"),
     ("crates/summonr-core/src/core/org.rs", "org_init", "host_write", 1, "core config/root.pub pin creation"),
+    ("crates/summonr-core/src/core/upgrade.rs", "migrate_offline", "host_write", 1, "core migrate: open state/core.lock (O_NOFOLLOW, 0600) to exclude a running core"),
+    ("crates/summonr-core/src/core/upgrade.rs", "open_plain", "host_write", 1, "read-only O_NOFOLLOW|O_NONBLOCK open of the database header and its -wal (no write flags)"),
+    ("crates/summonr-core/src/core/upgrade.rs", "backup_before_migration", "host_write", 1, "owner-only O_EXCL|O_NOFOLLOW backup file under state/backups before migration"),
+    ("src/cli/install.rs", "euid", "geteuid", 1, "CLI helper: self-install picks the user step or the root-only --system step by effective UID"),
 ]
 
 

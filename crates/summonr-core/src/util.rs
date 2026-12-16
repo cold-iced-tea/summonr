@@ -45,10 +45,65 @@ fn resolve_paths_from_env(
                 ));
             }
         }
+        let current = h.join("current");
+        let has_current = match std::fs::symlink_metadata(&current) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(crate::rpc::RpcErr::new(
+                    "backend_unavailable",
+                    8,
+                    format!("cannot inspect {}: {e}", current.display()),
+                ));
+            }
+        };
+        let flat_state_meta = std::fs::symlink_metadata(h.join("state")).ok();
+        let flat_config_meta = std::fs::symlink_metadata(h.join("config")).ok();
+        let has_flat_state = flat_state_meta.is_some();
+        let has_flat_config = flat_config_meta.is_some();
+        if has_current && (has_flat_state || has_flat_config) {
+            return Err(crate::rpc::RpcErr::new(
+                "backend_unavailable",
+                8,
+                format!(
+                    "ambiguous home {}: both current/ and flat state/ or config/ exist; refusing to guess layout",
+                    h.display()
+                ),
+            ));
+        }
+        let (state, config) = if has_current {
+            if !current.join("state").is_dir() || !current.join("config").is_dir() {
+                return Err(crate::rpc::RpcErr::new(
+                    "backend_unavailable",
+                    8,
+                    format!(
+                        "half-migrated home {}: {} must contain both current/state and current/config; refusing to create a fresh DB or key",
+                        h.display(),
+                        current.display()
+                    ),
+                ));
+            }
+            (current.join("state"), current.join("config"))
+        } else {
+            // Refuse non-directory placeholders (e.g. root-owned 0000 regular files during transition).
+            if flat_state_meta.as_ref().is_some_and(|m| !m.is_dir())
+                || flat_config_meta.as_ref().is_some_and(|m| !m.is_dir())
+            {
+                return Err(crate::rpc::RpcErr::new(
+                    "backend_unavailable",
+                    8,
+                    format!(
+                        "home {} has a non-directory placeholder at state or config; refusing to open state",
+                        h.display()
+                    ),
+                ));
+            }
+            (h.join("state"), h.join("config"))
+        };
         return Ok(Paths {
             runtime,
-            state: h.join("state"),
-            config: h.join("config"),
+            state,
+            config,
         });
     }
     let home = xdg_abs_path(home_env).unwrap_or_else(|| PathBuf::from("."));

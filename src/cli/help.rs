@@ -599,7 +599,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "core",
-        usage: "core [status | stop | restart] [--json]",
+        usage: "core [status | stop | restart | migrate] [--json]",
         flags: &["--json"],
         examples: &["summonr core status --json", "summonr --home ./lab core status --json"],
         data: &[
@@ -614,6 +614,36 @@ const SPECS: &[Spec] = &[
             ("pid", "the core's process id, when running"),
         ],
         exits: &[(8, "the core is unavailable")],
+    },
+    Spec {
+        verb: "doctor",
+        usage: "doctor [--bin-dir DIR] [--json]",
+        flags: &["--bin-dir", "--json"],
+        examples: &["summonr doctor", "summonr doctor --json"],
+        data: &[
+            ("canonical", "the one path every copy should resolve to"),
+            ("running", "this binary: path, sha256 and build"),
+            ("sites", "every place that names a summonr: PATH entries, systemd units (user and system), MCP client configs"),
+            ("binaries", "each distinct file those sites resolve to, with sha256 and the build read from its bytes"),
+            ("problems", "drift found: differing copies, sites not on the canonical path, processes running a replaced binary"),
+        ],
+        exits: &[(12, "drifted: copies differ or do not resolve to the canonical binary")],
+    },
+    Spec {
+        verb: "self-install",
+        usage: "self-install [--dev] [--repo PATH] [--bin-dir DIR] [--allow-downgrade] [--force-unknown-schema] [--dry-run] [--json] | self-install --system --sha256 HEX [--bin-dir DIR] [--dev] [--allow-downgrade] [--force-unknown-schema] [--dry-run]",
+        flags: &["--dev", "--repo", "--bin-dir", "--system", "--sha256", "--allow-downgrade", "--force-unknown-schema", "--dry-run", "--json"],
+        examples: &[
+            "cargo build --release --locked -j 4 && ./target/release/summonr self-install",
+            "./target/release/summonr self-install --dry-run",
+        ],
+        data: &[
+            ("binary", "the binary being installed, its sha256 and build"),
+            ("canonical", "the canonical path and whether it already holds this binary"),
+            ("steps", "what was done, or with --dry-run what would be done"),
+            ("root_commands", "exact commands the owner must run as root, in order"),
+        ],
+        exits: &[(2, "refused: dirty tree, not a tagged master commit, hash mismatch, unsafe path"), (5, "refused: a state database is newer than this binary or its schema cannot be read, or the installed binary is a newer version")],
     },
     Spec {
         verb: "mcp",
@@ -1014,5 +1044,18 @@ mod tests {
         assert!(flag_text.contains("--presence PATH"), "{flag_text}");
         let kw_text = text("pool", Style::Keyword).unwrap().join("\n");
         assert!(kw_text.contains("presence PATH"), "{kw_text}");
+    }
+
+    #[test]
+    fn no_help_example_runs_sudo_on_a_build_tree_binary() {
+        for spec in SPECS {
+            for ex in spec.examples {
+                assert!(
+                    !(ex.contains("sudo ") && (ex.contains("./target/") || ex.contains("target/release/") || ex.contains("target/debug/"))),
+                    "help example for `{}` must never advise sudo on a build-tree binary: {ex}",
+                    spec.verb
+                );
+            }
+        }
     }
 }

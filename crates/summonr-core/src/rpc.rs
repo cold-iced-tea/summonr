@@ -70,7 +70,7 @@ pub struct Client {
 
 const MAX_CORE_PUB_BYTES: u64 = 4096;
 
-pub const VERSION_FIX: &str = "install the same binary everywhere, then `summonr core restart`";
+pub const VERSION_FIX: &str = "install one binary everywhere (`summonr doctor` lists every copy; `summonr self-install` links them to one), then `summonr core restart`";
 pub const MCP_AUTOSTART: &str = "SUMMONR_INTERNAL_MCP_AUTOSTART";
 
 /// Warnings about the environment, added to every envelope (and stderr).
@@ -142,7 +142,7 @@ fn read_bounded_regular_file(path: &std::path::Path, max_bytes: u64) -> std::io:
 
 pub(crate) fn open_core_log(paths: &Paths) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let path = paths.state.join("core.log");
+    let path = paths.log_path();
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -160,7 +160,7 @@ pub(crate) fn open_core_log(paths: &Paths) -> std::io::Result<std::fs::File> {
 
 fn startup_refusal(paths: &Paths, offset: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut log = open_regular_nofollow(&paths.state.join("core.log")).ok()?;
+    let mut log = open_regular_nofollow(&paths.log_path()).ok()?;
     log.seek(SeekFrom::Start(offset)).ok()?;
     let mut text = String::new();
     log.take(8192).read_to_string(&mut text).ok()?;
@@ -201,7 +201,7 @@ pub fn report_core_version(status: &Value) {
 
 fn core_lock_held(paths: &Paths) -> bool {
     matches!(
-        crate::util::try_lock_file(&paths.state.join("core.lock"), false),
+        crate::util::try_lock_file(&paths.lock_path(), false),
         Ok(None)
     )
 }
@@ -243,15 +243,29 @@ pub fn connect_cold_with_timeout(
     // `core.lock` is acquired by the spawned `summonr core` child only after
     // exec, so a separate `core.start.lock` serializes cold-start callers
     // during the spawn window without blocking the child from taking `core.lock`.
-    let start_lock = paths.state.join("core.start.lock");
+    let start_lock = paths.start_lock_path();
     let mut start_guard = None;
     while Instant::now() < deadline {
         if let Some(client) = Client::try_connect(paths) {
             return Ok(client);
         }
         if start_guard.is_none() {
-            if let Ok(Some(g)) = crate::util::try_lock_file(&start_lock, true) {
-                start_guard = Some(g);
+            match crate::util::try_lock_file(&start_lock, true) {
+                Ok(Some(g)) => start_guard = Some(g),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let h = paths
+                        .home()
+                        .unwrap_or_else(|| paths.state.clone());
+                    return Err(RpcErr::new(
+                        "backend_unavailable",
+                        8,
+                        format!(
+                            "home {} is root-owned (transition in progress) or not writable ({e}); rerun upgrade-summonr.sh",
+                            h.display()
+                        ),
+                    ));
+                }
+                Ok(None) | Err(_) => {}
             }
         }
         if start_guard.is_some() && !core_lock_held(paths) {
@@ -271,7 +285,7 @@ pub fn connect_cold_with_timeout(
         crate::util::with_runtime_dir_hint(format!(
             "the core did not answer on {}; see {}",
             sock.display(),
-            paths.state.join("core.log").display()
+            paths.log_path().display()
         )),
     ))
 }
@@ -552,7 +566,7 @@ impl Client {
             crate::util::with_runtime_dir_hint(format!(
                 "the core did not answer on {}; see {}",
                 sock.display(),
-                paths.state.join("core.log").display()
+                paths.log_path().display()
             )),
         ))
     }

@@ -25,6 +25,10 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # build.rs marks a build as a release only when the tagged commit
+          # is on origin/master, so the build needs the full history.
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -32,6 +36,23 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Refuse to package a dev build, or one whose version is not the tag
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          "target/${TARGET}/release/summonr" --version
+          "target/${TARGET}/release/summonr" --version --json | python3 -c '
+          import json, os, sys
+          d = json.load(sys.stdin)["data"]
+          if d["channel"] != "release":
+              sys.exit("dev build: " + str(d["dev_reason"]))
+          if "v" + d["version"] != os.environ["TAG"]:
+              sys.exit("version %s is not the tag %s" % (d["version"], os.environ["TAG"]))
+          if d["sha"] != os.environ["GITHUB_SHA"]:
+              sys.exit("built from %s, not the tagged commit %s" % (d["sha"], os.environ["GITHUB_SHA"]))
+          '
 
       - name: Package tarball
         env:
@@ -62,9 +83,26 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # SHA256SUMS lists each tarball and the binary inside it
+      # (`summonr-<tag>-<target>/summonr`), so an install can check the
+      # binary itself against this published hash (the hall's
+      # upgrade-summonr.sh does).
       - name: Generate SHA256SUMS
         working-directory: dist
-        run: sha256sum summonr-*.tar.gz > SHA256SUMS
+        run: |
+          for t in summonr-*.tar.gz; do tar -xzf "$t" --wildcards '*/summonr'; done
+          sha256sum summonr-*.tar.gz summonr-*/summonr > SHA256SUMS
+          cat SHA256SUMS
+
+      # Upload SHA256SUMS as a workflow artifact so upgrade-summonr.sh can
+      # bind the checksums directly to this verified release.yml run's digest.
+      # Explicit 90-day retention: upgrade-summonr.sh refuses expired artifacts.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS
+          retention-days: 90
+          if-no-files-found: error
 
       - uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
         with:

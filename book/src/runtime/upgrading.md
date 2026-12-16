@@ -6,9 +6,25 @@
 
 ## Upgrade the core and its clients
 
-1. Check `summonr --version`, `type -a summonr`, and `summonr core status`. Compare the core's running binary path with the paths used by your shell, your service manager, and each MCP client's configuration. For example, alice might have copies in `/home/alice/.cargo/bin/summonr` and `/usr/local/bin/summonr`.
-2. Close the MCP clients that use Summonr and stop any leftover `summonr mcp` processes. A process keeps running its loaded binary after the file is replaced and may try to start a core when it next needs one.
-3. Install the same binary everywhere, then run `summonr core restart`. Reopen the MCP clients and confirm the running version and path with `summonr core status`. If `systemd` supervises the core, `core status` reports the unit and `core stop`/`core restart` refuse with the `systemctl` command to run instead (for example `sudo systemctl restart summonr-core`).
+An upgrade never leaves a reader older than the database it reads. The order is: **stop** every core, **install** one binary, **back up** the state database, **migrate**, **start**, **verify**.
+
+1. **Look.** `summonr doctor` lists every summonr on `PATH`, in systemd units and in MCP client configs, with each copy's hash and build, and flags copies that differ. `summonr --version` shows this binary's version, commit and schema.
+2. **Build** the release you are installing, as your user: check out its tag (`v<version>`, on `origin/master`) and run `cargo build --release --locked -j 4`.
+3. **Stop** every core that will run the new binary, and close the MCP clients that start `summonr mcp` (a process keeps running its old binary after the file is replaced). For a core you started: `summonr core stop`. For a core under systemd: `sudo systemctl stop UNIT` (and any unit that depends on it, such as a `listen` service).
+4. **Install**: `./target/release/summonr self-install`. It refuses a dirty, untagged or off-master build (unless `--dev`) and refuses when any state database it can see is at a newer schema than the binary. If the canonical directory is root's, run the root commands it prints, then run `self-install` again to link the other copies. See [Install one binary](../start/install.md#install-one-binary).
+5. **Back up and migrate**, with the core still stopped: `summonr core migrate` (for a service's database, run it as the service's user with its `SUMMONR_HOME`). It refuses while a core holds the database, refuses a database newer than the binary (naming both builds), copies the database to `state/backups/summonr-schema<N>-<writer>-<time>.db` (owner-only) and checks the copy before it migrates anything. The copy is written under a `.partial` name and renamed only after it verifies and is on disk, so an interrupted backup never looks like a real one; use the exact path it prints. If nothing needs migrating it says so and copies nothing, so take a full copy of the state home (database, keys, config) yourself before an upgrade, with the core stopped. A core that starts on an older database does the same backup itself before migrating, so skipping this step never skips the backup.
+6. **Start** the cores again (`summonr core restart`, or `sudo systemctl start UNIT`), then reopen the MCP clients.
+7. **Verify**: `summonr doctor` exits `0` when every copy is the one binary and no process still runs a replaced one; `summonr core status` shows the running core's version and path.
+
+Backups are full copies; delete old ones from `state/backups/` when you no longer need them.
+
+### Downgrades
+
+A binary refuses a database written at a newer schema, and the error names both builds: the database's last writer (version and commit) and the binary that refused. Install a build at least as new as the writer. To go back to an older release after a migration, restore the backup taken before it (with every core stopped) together with the previous binary (`self-install` keeps it as `summonr.prev-<sha12>` next to the canonical one, and never overwrites it). Restore each by copying to a temporary name in the same directory and renaming it over the live file, never by copying onto a binary that may be running.
+
+### Versions and schemas
+
+`summonr --version` prints `summonr 0.6.0 (1a2b3c4d5e6f, schema 21)` for a release build. A build from a dirty, untagged or off-master checkout says `0.6.0-dev`, and `dirty` when the tree had changes. The core records its build in the database it writes, so a mismatch error can tell two builds of the same version apart. Every change to the database schema comes with a crate version bump; a test fails otherwise.
 
 When Linux user lingering is enabled (`Linger=yes`), logging out leaves the user service manager running with its old groups. Reboot to refresh group membership for lingering services, or use `newgrp GROUP` to start a shell with the new group and launch the affected command from that shell.
 
@@ -18,6 +34,6 @@ Run `summonr inscribe --check-all` or `summonr inscribe check all`. The command 
 
 ## Recovery
 
-If startup reports a version mismatch, align the binaries and restart as described above. Databases first written by releases that predate version tracking may report an unknown writer.
+If startup reports a version mismatch, run `summonr doctor`, install one binary everywhere and restart as described above. Databases first written by releases that predate version tracking may report an unknown writer.
 
-If the core reports an audit or epitaph integrity failure, run `summonr audit verify --json` for the recorded failure details. Preserve the state directory and its SQLite files before making repairs. If a migration prevents the core from starting, inspect `core.log` and keep the database and the migration error for recovery from a verified backup.
+If the core reports an audit or epitaph integrity failure, run `summonr audit verify --json` for the recorded failure details. Preserve the state directory and its SQLite files before making repairs. If a migration prevents the core from starting, inspect `core.log` and keep the database and the migration error. The copy in `state/backups/` was taken and checked before the migration began; restore it with every core stopped.

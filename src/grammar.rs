@@ -83,6 +83,18 @@ pub struct Op {
     pub since: Option<String>,
     pub boundaries: bool,
     pub benchmark: bool,
+    /// `self-install dev` / `--dev`: allow installing a dev build (dirty, untagged or off master).
+    pub dev: bool,
+    /// `self-install system` / `--system`: the root step, which writes only the canonical binary.
+    pub system: bool,
+    /// `bin-dir DIR` / `--bin-dir DIR`: where the one canonical `summonr` lives.
+    pub bin_dir: Option<String>,
+    /// `sha256 HEX` / `--sha256 HEX`: the hash the root step must find in the binary it installs.
+    pub sha256: Option<String>,
+    /// `self-install allow-downgrade` / `--allow-downgrade`: replace a newer installed binary.
+    pub allow_downgrade: bool,
+    /// `self-install force-unknown-schema` / `--force-unknown-schema`: install although a state database's schema cannot be read.
+    pub force_unknown_schema: bool,
     pub argv: Vec<String>,
     pub dataset_ritual: Option<String>,
     pub dataset_until: Option<String>,
@@ -340,7 +352,9 @@ pub const VERBS: &[VerbDef] = &[
     VerbDef::new("whet", "sharpen", HelpGroup::Permissions, TargetKind::Required("a lapse ID"), Arity::Max(1, "takes one lapse ID"), "Inoculation sharpening pipeline: feeds a caught lapse into a synthetic bane routed through temper (proof | gilt) without auto-activating"),
     VerbDef::new("glean", "sample", HelpGroup::Testing, TargetKind::Required("a ritual name"), Arity::Max(2, "takes a ritual name and an optional count"), "Sample real runs of a ritual as unlabeled assay cases"),
     VerbDef::new("mcp", "", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Contextual, "Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR`"),
-    VerbDef::new("core", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(1, "takes at most one action: status, stop, or restart"), "Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it").no_clauses(),
+    VerbDef::new("core", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(1, "takes at most one action: status, stop, restart, or migrate"), "Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it; `core migrate` backs up and migrates the database with no core running").no_clauses(),
+    VerbDef::new("doctor", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(0, "takes no positional arguments"), "Find every installed summonr (PATH, systemd units, MCP client configs) and flag copies that differ; read-only"),
+    VerbDef::new("self-install", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(0, "takes no positional arguments"), "Install this binary as the one canonical summonr and link the other copies to it"),
     VerbDef::new("help", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(1, "takes at most one command name"), "Show this help").no_clauses(),
     VerbDef::new("version", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(0, "takes no positional arguments"), "Print the version").no_clauses(),
 ];
@@ -684,7 +698,13 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::bool_flag("r-core", Some("r-core"), "r-core", ClauseScope::Verb("exhume"), |op| op.r_core, |op| &mut op.r_core, "r-core", "r-core", "--r-core", "Export only verify-clean, leyline_claims == TRUE, S7-scrubbed R_core trajectories"),
     ClauseDef::bool_flag("explaining", Some("explaining"), "explain", ClauseScope::Verb("petition"), |op| op.explain, |op| &mut op.explain, "explaining", "explaining", "--explain", "Include an advisory-only petition-brief/1 explanation"),
     ClauseDef::bool_flag("yes", Some("yes"), "yes", ClauseScope::Verb("demo"), |op| op.yes, |op| &mut op.yes, "yes", "yes", "--yes", "Approve the held demo write without prompting"),
-    ClauseDef::value("repo", "repo", "repo", ClauseScope::Verbs(&["demo", "temper", "inquest", "brace", "apert", "whet"]), |op| &op.demo_repo, |op| &mut op.demo_repo, "repo PATH", "the repository path", "repo PATH", "--repo PATH", "Repository path for demo, temper, inquest, brace, apert, or whet"),
+    ClauseDef::value("repo", "repo", "repo", ClauseScope::Verbs(&["demo", "temper", "inquest", "brace", "apert", "whet", "self-install"]), |op| &op.demo_repo, |op| &mut op.demo_repo, "repo PATH", "the repository path", "repo PATH", "--repo PATH", "Repository path for demo, temper, inquest, brace, apert, whet, or self-install (the checkout the binary was built from)"),
+    ClauseDef::bool_flag("dev", Some("dev"), "dev", ClauseScope::Verb("self-install"), |op| op.dev, |op| &mut op.dev, "dev", "dev", "--dev", "Allow installing a dev build (dirty, untagged or off master); its version says dev"),
+    ClauseDef::bool_flag("system", Some("system"), "system", ClauseScope::Verb("self-install"), |op| op.system, |op| &mut op.system, "system", "system", "--system", "The root step: write only the canonical binary, after checking its hash"),
+    ClauseDef::value("bin-dir", "bin-dir", "bin-dir", ClauseScope::Verbs(&["self-install", "doctor"]), |op| &op.bin_dir, |op| &mut op.bin_dir, "bin-dir /usr/local/bin", "the directory", "bin-dir DIR", "--bin-dir DIR", "Directory of the one canonical summonr (default /usr/local/bin)"),
+    ClauseDef::bool_flag("allow-downgrade", Some("allow-downgrade"), "allow-downgrade", ClauseScope::Verb("self-install"), |op| op.allow_downgrade, |op| &mut op.allow_downgrade, "allow-downgrade", "allow-downgrade", "--allow-downgrade", "Replace an installed binary of a newer version"),
+    ClauseDef::bool_flag("force-unknown-schema", Some("force-unknown-schema"), "force-unknown-schema", ClauseScope::Verb("self-install"), |op| op.force_unknown_schema, |op| &mut op.force_unknown_schema, "force-unknown-schema", "force-unknown-schema", "--force-unknown-schema", "Install although a state database's schema cannot be read (you know it is not newer)"),
+    ClauseDef::value("sha256", "sha256", "sha256", ClauseScope::Verb("self-install"), |op| &op.sha256, |op| &mut op.sha256, "sha256 HEX", "the expected SHA-256", "sha256 HEX", "--sha256 HEX", "The SHA-256 the root step must find in the binary it installs"),
     ClauseDef::bool_flag("boundaries", Some("boundaries"), "boundaries", ClauseScope::Verb("demo"), |op| op.boundaries, |op| &mut op.boundaries, "boundaries", "boundaries", "--boundaries", "Run the prompt injection and budget demo"),
     ClauseDef::bool_flag("benchmark", Some("benchmark"), "benchmark", ClauseScope::Verb("demo"), |op| op.benchmark, |op| &mut op.benchmark, "benchmark", "benchmark", "--benchmark", "Run the 5-question TAT-QA arithmetic benchmark live with your model"),
     ClauseDef::bool_flag("unbound", Some("unbound"), "unbound", ClauseScope::VerbSub("petition", &["permit"]), |op| op.unbound, |op| &mut op.unbound, "unbound", "unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
@@ -2037,6 +2057,10 @@ mod tests {
         ("demo yes", "demo --yes"),
         ("demo repo ./checkout since 2026-12-01", "demo --repo ./checkout --since 2026-12-01"),
         ("demo boundaries", "demo --boundaries"),
+        ("self-install dev repo ./checkout bin-dir /opt/bin returning json", "self-install --dev --repo ./checkout --bin-dir /opt/bin --json"),
+        ("self-install system sha256 abc123 bin-dir /usr/local/bin", "self-install --system --sha256 abc123 --bin-dir /usr/local/bin"),
+        ("self-install allow-downgrade force-unknown-schema", "self-install --allow-downgrade --force-unknown-schema"),
+        ("doctor bin-dir /usr/local/bin returning json", "doctor --bin-dir /usr/local/bin --json"),
         ("demo benchmark", "demo --benchmark"),
         ("possess lilith -- claude -c", "launch lilith -- claude -c"),
         ("possess list returning json", "launch list --json"),
@@ -3028,6 +3052,40 @@ mod tests {
         let fl_rc = p("dataset export ./out.jsonl --r-core").unwrap();
         assert_eq!(kw_rc, fl_rc);
         assert!(kw_rc.r_core);
+    }
+
+    #[test]
+    fn self_install_and_doctor_have_paired_keyword_and_flag_spellings() {
+        let kw = p("self-install dev repo ./checkout bin-dir /opt/bin sha256 ab12").unwrap();
+        let fl = p("self-install --dev --repo ./checkout --bin-dir /opt/bin --sha256 ab12").unwrap();
+        assert_eq!(kw, fl);
+        assert_eq!(kw.verb, "self-install");
+        assert!(kw.dev && !kw.system);
+        assert_eq!(kw.demo_repo.as_deref(), Some("./checkout"));
+        assert_eq!(kw.bin_dir.as_deref(), Some("/opt/bin"));
+        assert_eq!(kw.sha256.as_deref(), Some("ab12"));
+        let sys = p("self-install --system --sha256 ab12 --dry-run").unwrap();
+        assert!(sys.system && sys.dry_run);
+        let forced = p("self-install allow-downgrade force-unknown-schema").unwrap();
+        assert_eq!(forced, p("self-install --allow-downgrade --force-unknown-schema").unwrap());
+        assert!(forced.allow_downgrade && forced.force_unknown_schema);
+        assert!(p("doctor --allow-downgrade").is_err());
+        assert!(p("doctor --force-unknown-schema").is_err());
+        assert_eq!(p("doctor bin-dir /opt/bin").unwrap(), p("doctor --bin-dir /opt/bin").unwrap());
+        // Scoped: these words are clauses only on their commands.
+        assert!(p("doctor --dev").is_err());
+        assert!(p("doctor --system").is_err());
+        assert!(p("run --sha256 x").is_err());
+        assert_eq!(p("run dev").unwrap().positionals, ["dev"]);
+        assert_eq!(p("run system").unwrap().positionals, ["system"]);
+        assert!(p("doctor extra").is_err(), "doctor takes no positionals");
+        for cmd in ["self-install dev repo ./checkout bin-dir /opt/bin sha256 ab12", "doctor bin-dir /opt/bin"] {
+            let op = p(cmd).unwrap();
+            for style in [Style::Keyword, Style::Flag] {
+                let again = parse(&render(&op, style)).unwrap_or_else(|e| panic!("{cmd} {style:?}: {e}"));
+                assert_eq!(again, op, "{cmd} {style:?}");
+            }
+        }
     }
 
     #[test]

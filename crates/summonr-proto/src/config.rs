@@ -22,10 +22,26 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// Whether this home uses the single-unit generation layout
+    /// (`<home>/current/{state,config}`), where non-restored files (`backups/`,
+    /// `core.lock`, `core.start.lock`, `core.log`, `run/`) live in `<home>`.
+    pub fn is_generation_layout(&self) -> bool {
+        self.state
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "current")
+            && self.config.parent() == self.state.parent()
+            && self.state.file_name() == Some("state".as_ref())
+            && self.config.file_name() == Some("config".as_ref())
+    }
+
     /// The single home directory when one is in use (`SUMMONR_HOME` or
     /// `--home`), or `None` for the XDG layout.
     pub fn home(&self) -> Option<PathBuf> {
         let parent = self.state.parent()?;
+        if self.is_generation_layout() {
+            return parent.parent().map(std::path::Path::to_path_buf);
+        }
         (self.config.parent() == Some(parent)
             && self.state.file_name() == Some("state".as_ref())
             && self.config.file_name() == Some("config".as_ref()))
@@ -38,6 +54,45 @@ impl Paths {
 
     pub fn db(&self) -> PathBuf {
         self.state.join("summonr.db")
+    }
+
+    /// One fixed core lock path (`<home>/core.lock`) for both flat and
+    /// generation layouts so two binaries on one home always exclude each other.
+    pub fn lock_path(&self) -> PathBuf {
+        if let Some(h) = self.home() {
+            return h.join("core.lock");
+        }
+        self.state.join("core.lock")
+    }
+
+    /// Cold-start serialization lock path: one fixed path (`<home>/core.start.lock`)
+    /// for both flat and generation layouts.
+    pub fn start_lock_path(&self) -> PathBuf {
+        if let Some(h) = self.home() {
+            return h.join("core.start.lock");
+        }
+        self.state.join("core.start.lock")
+    }
+
+    /// Core stderr log path.
+    pub fn log_path(&self) -> PathBuf {
+        if self.is_generation_layout() {
+            if let Some(h) = self.home() {
+                return h.join("core.log");
+            }
+        }
+        self.state.join("core.log")
+    }
+
+    /// Pre-migration DB backups directory: outside `current/` in generation
+    /// layout so rollbacks never touch pre-migration copies.
+    pub fn backups_dir(&self) -> PathBuf {
+        if self.is_generation_layout() {
+            if let Some(h) = self.home() {
+                return h.join("backups");
+            }
+        }
+        self.state.join("backups")
     }
 
     /// Directory for the group-accessible `agent.sock` (mode `0750`), kept
@@ -1504,5 +1559,27 @@ mod whet_tests {
             zero_cached.cost_microusd_with_cache(1000, 500, 1000),
             Ok(1500)
         );
+    }
+
+    #[test]
+    fn flat_and_generation_homes_use_fixed_lock_and_start_lock_paths() {
+        let home = PathBuf::from("/tmp/summonr-lock-test");
+        let flat = Paths {
+            runtime: home.join("run"),
+            state: home.join("state"),
+            config: home.join("config"),
+        };
+        assert!(!flat.is_generation_layout());
+        assert_eq!(flat.lock_path(), home.join("core.lock"));
+        assert_eq!(flat.start_lock_path(), home.join("core.start.lock"));
+
+        let gen = Paths {
+            runtime: home.join("run"),
+            state: home.join("current/state"),
+            config: home.join("current/config"),
+        };
+        assert!(gen.is_generation_layout());
+        assert_eq!(gen.lock_path(), home.join("core.lock"));
+        assert_eq!(gen.start_lock_path(), home.join("core.start.lock"));
     }
 }

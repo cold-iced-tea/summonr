@@ -304,13 +304,7 @@ pub(super) fn migrate_schema(
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(err)?;
         if current > SCHEMA_VERSION {
-            let writer = recorded_writer_version(&tx).map_err(err)?;
-            return Err(format!(
-                "state database schema version {current} (writer version {}) is newer than schema version {SCHEMA_VERSION} supported by binary {}\nnext: {}",
-                writer.as_deref().unwrap_or("unknown"),
-                env!("CARGO_PKG_VERSION"),
-                crate::rpc::VERSION_FIX,
-            ));
+            return Err(super::upgrade::newer_schema_error(&tx, current));
         }
         if current < version {
             migrate(&tx, key, cfg)

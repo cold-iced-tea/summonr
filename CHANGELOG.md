@@ -4,6 +4,15 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+### Install and upgrade
+
+- **One install command: `summonr self-install`.** Run from a release build (`cargo build --release --locked && ./target/release/summonr self-install`), it installs one canonical binary (`/usr/local/bin/summonr` by default, `--bin-dir DIR` otherwise) and replaces every other copy on `PATH`, in `~/.local/bin`, `~/.cargo/bin` and MCP client configs with a link to it. It refuses a build from a dirty tree, an untagged commit or a commit not on `origin/master` unless `--dev` is given, and refuses when a state database it would serve is newer than the binary. It never runs `sudo`: when the canonical directory is root's it prints exact commands, and the root step (`--system --sha256 HEX`) only writes the canonical file after checking its hash, through symlink-refusing directory handles, with an atomic rename and a read-back check. Systemd units that start summonr from another path get exact drop-in commands.
+- **`summonr doctor`** (read-only, exit `12` on drift) finds every summonr on `PATH`, in user and system systemd units, in MCP client configs (Claude Code, Claude Desktop, Gemini CLI, Antigravity, Codex, Cursor) and among this user's processes, and flags copies that differ by content or build, units and configs not on the canonical binary, and processes still running a replaced binary. It reads each copy's build from its bytes and never executes it.
+- **`summonr core migrate`** backs up and migrates the state database with no core running. A core that starts on an older database now backs it up first too: a checked, owner-only copy in `state/backups/` is taken before any migration step.
+- **`summonr --version`** shows the crate version, the git commit, a `dirty`/`-dev` marker and the schema: `summonr 0.6.0 (1a2b3c4d5e6f, schema 21)`. `--version --json` returns the same fields. A build is a release only from a clean checkout at the tag `v<version>` on `origin/master`; any other build says `-dev`.
+- The core records its build (version and commit) in the database. A database newer than the binary is refused with both builds named, and an MCP server whose build differs from the database's writer refuses to start a core even when the version numbers match.
+- The crate version is now 0.6.0, since the database schema changed (16 to 21) after 0.5.0. A test fails when `SCHEMA_VERSION` changes without a crate version bump.
+
 ### Breaking (three-valued logic)
 
 - **Abstained output is withheld.** A step that abstains keeps its `status` only. Its output is stripped from the frame, loop item envelopes, checkpoints, petitions, `result.partial`, child returns and pact deliveries, and stays in the run record for the owner. An abstained run no longer renders `return`: its result is exactly `{"withheld": true}`. Callers other than the owner get the abstaining step's events without what the model said.
