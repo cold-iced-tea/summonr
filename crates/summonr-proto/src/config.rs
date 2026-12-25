@@ -174,8 +174,9 @@ pub struct Config {
     pub petition_ttl: Option<String>,
     /// Optional TLS certificate/key paths for `summonr listen` and `summonr mcp http`.
     pub tls: Option<TlsConfig>,
-    /// Certificates trusted when calling one pinned peer over HTTPS, by peer name
+    /// The one certificate trusted when calling a pinned peer over HTTPS, by peer name
     /// (`peer_tls: {NAME: {ca: PATH}}`). Peers not listed use the bundled public roots.
+    /// The entry belongs to the name: it outlives the peer record and any change of URL.
     #[serde(default)]
     pub peer_tls: BTreeMap<String, PeerTlsConfig>,
     /// Optional OAuth 2.1 Bearer JWT authentication for `summonr mcp http`.
@@ -653,8 +654,9 @@ pub struct TlsConfig {
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PeerTlsConfig {
-    /// Absolute path of a PEM file: the peer's own self-signed certificate, or
-    /// the private CA that issued it. It replaces the public roots for this peer.
+    /// Absolute path of a PEM file holding exactly one certificate: the peer's own
+    /// self-signed one, or the private CA that issued it. It replaces the public
+    /// roots for this peer.
     pub ca: String,
 }
 

@@ -101,6 +101,25 @@ fn a_home_made_certificate_works_only_for_the_peer_that_names_it() {
     let (code, message) = push("office");
     assert_eq!(code, 0, "{message}");
 
+    // One name, one certificate: neither a bundle holding the right one nor
+    // anything else beside it in the file is accepted, whichever comes first.
+    let bundle = caller.join("bundle.pem");
+    configure(&caller, &format!("peer_tls: {{office: {{ca: {}}}}}\n", bundle.display()));
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    for parts in [[&cert, &other], [&other, &cert], [&cert, &cert], [&cert, &key], [&key, &cert]] {
+        std::fs::write(&bundle, format!("{}{}", read(parts[0]), read(parts[1]))).unwrap();
+        let (code, message) = push("office");
+        assert_eq!(code, 2, "{parts:?}: {message}");
+        assert!(message.contains("exactly one certificate"), "{message}");
+    }
+    std::fs::write(&bundle, read(&key)).unwrap();
+    let (code, message) = push("office");
+    assert_eq!(code, 2, "a key is not a certificate: {message}");
+    std::fs::write(&bundle, read(&cert)).unwrap();
+    let (code, message) = push("office");
+    assert_eq!(code, 0, "{message}");
+
+    configure(&caller, &format!("peer_tls: {{office: {{ca: {0}}}, plain: {{ca: {0}}}}}\n", cert.display()));
     // A peer meant to be encrypted is never called in the clear.
     let (code, message) = push("plain");
     assert_eq!(code, 2, "{message}");
@@ -111,6 +130,41 @@ fn a_home_made_certificate_works_only_for_the_peer_that_names_it() {
     let (code, message) = push("office");
     assert_eq!(code, 2, "{message}");
     assert!(message.contains("gone.pem"), "{message}");
+}
+
+/// The setting belongs to the name: it outlives the peer record and follows the
+/// name to a new address, where only the same certificate is accepted.
+#[test]
+fn the_setting_stays_with_the_name_when_the_address_changes() {
+    let caller = CliHome::new("summonr-ptls-n");
+    caller.ok_json(&["save", common::repo_root().join("tests/fixtures/rituals/total-receipt.yaml").to_str().unwrap()]);
+    caller.ok_json(&["run", "total-receipt", "--arg", "text={\"amounts_minor\":[1]}", "--wait"]);
+    let serve = |name: &str, cert: &Path, key: &Path| {
+        let home = CliHome::new(name);
+        home.write_config(&format!("tls: {{cert: {}, key: {}}}\n", cert.display(), key.display()));
+        home.ok_json(&["witness", "accept", "caller", "--key", &key_of(&caller)]);
+        let (listener, port) = listen(&home);
+        let peer = (format!("https://127.0.0.1:{port}"), key_of(&home));
+        (home, listener, peer)
+    };
+    let (first_cert, first_key) = self_signed(caller.path(), "first");
+    let (new_cert, new_key) = self_signed(caller.path(), "new");
+    let first = serve("summonr-ptls-1", &first_cert, &first_key);
+    let same_cert = serve("summonr-ptls-2", &first_cert, &first_key);
+    let new_one = serve("summonr-ptls-3", &new_cert, &new_key);
+    configure(&caller, &format!("peer_tls: {{office: {{ca: {}}}}}\n", first_cert.display()));
+
+    let move_to = |(url, key): &(String, String)| {
+        let _ = caller.run_json(&["peer", "remove", "office"]);
+        caller.ok_json(&["peer", "add", "office", "--url", url, "--key", key]);
+        let (code, body) = caller.run_json(&["witness", "office"]);
+        (code, body["error"]["message"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(move_to(&first.2).0, 0);
+    let (code, message) = move_to(&same_cert.2);
+    assert_eq!(code, 0, "still trusted under the same name: {message}");
+    let (code, message) = move_to(&new_one.2);
+    assert_eq!(code, 8, "a new certificate needs a new setting: {message}");
 }
 
 #[test]

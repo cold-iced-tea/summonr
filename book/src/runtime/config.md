@@ -97,11 +97,18 @@ peer_tls:
     ca: /etc/summonr/office.pem
 ```
 
-- `ca` is the absolute path of a PEM file: the peer's own self-signed certificate, or the certificate of the authority that issued it. The file holds no secret.
+- `ca` is the absolute path of a PEM file that holds exactly one certificate and nothing else. A second certificate, or a key beside it, is an error. The file holds no secret.
+- Name the peer's own self-signed certificate and the peer must show one made with that certificate's key. Name the certificate of an authority and the peer may show any certificate that authority issued for its host, so do that only for an authority you run.
 - For that peer it replaces the public authorities. Every other peer, and every other HTTPS request, is checked as before.
-- The certificate must still be in date and name the host in the peer's URL. A peer reached by IP address needs that address as an `IP:` alternative name.
+- The certificate must be in date and name the host in the peer's URL. A peer reached by IP address needs that address as an `IP:` alternative name.
 - A missing or unreadable file, or a peer pinned at an `http://` URL, is an error. Summonr never falls back to the public authorities or to plain HTTP.
-- The core reads the file's path at start, so restart it after changing this setting.
+- The core reads the setting at start, so restart it after a change. It reads the certificate file at each call, so a file that is missing or wrong shows up when the peer is called, not at start.
+
+**How long the trust lasts.** The setting belongs to the peer's *name*, not to its address or its signing key. It stays in force until you take it out of `config.yaml`:
+
+- `summonr peer remove office` leaves it in place, and a peer added later under the name `office`, at any address, is checked against the same certificate.
+- Moving a peer to a new address (remove, then add) therefore keeps the trust. The certificate still has to name the new host, so a peer reached by IP address needs a new certificate.
+- When a name goes to a different machine, replace the certificate or remove the setting first. The peer's signing key is pinned separately, by `peer add`.
 
 To make a certificate for a listener at `192.0.2.10`, valid for about two years:
 

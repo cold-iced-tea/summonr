@@ -276,32 +276,38 @@ pub fn require_tls_for_listener(
     }
 }
 
-fn load_certificates(path: &str, kind: &str) -> Result<Vec<CertificateDer<'static>>, String> {
-    let pem = read_bounded_pem(path, MAX_TLS_CERT_BYTES, false, kind)?;
-    let certs: Vec<CertificateDer<'static>> = pem_blocks(&pem.0)?
+/// A client that trusts the one certificate in a PEM file and nothing else.
+/// The file must hold that certificate alone: a second one would widen what a
+/// peer's name accepts without the setting saying so. Names, dates and
+/// signatures are checked as for any other certificate.
+pub fn load_client_config(ca_path: &str) -> Result<Arc<ClientConfig>, String> {
+    let pem = read_bounded_pem(ca_path, MAX_TLS_CERT_BYTES, false, "peer certificate")?;
+    let blocks = pem_blocks(&pem.0)?;
+    let count = blocks.len();
+    let mut blocks = blocks.into_iter();
+    let der = match (blocks.next(), count) {
+        (Some((label, der)), 1) if label == "CERTIFICATE" => CertificateDer::from(der.into_vec()),
+        (Some((label, _)), 1) => {
+            return Err(format!("{ca_path} must hold one CERTIFICATE, but holds a `{label}` block"))
+        }
+        _ => return Err(format!("{ca_path} must hold exactly one certificate and nothing else, but holds {count} PEM blocks")),
+    };
+    let mut roots = RootCertStore::empty();
+    roots.add(der).map_err(|e| format!("invalid certificate in {ca_path}: {e}"))?;
+    Ok(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()))
+}
+
+pub fn load_server_config(cert_path: &str, key_path: &str) -> Result<Arc<ServerConfig>, String> {
+    let cert_pem = read_bounded_pem(cert_path, MAX_TLS_CERT_BYTES, false, "TLS certificate")?;
+    let key_pem = read_bounded_pem(key_path, MAX_TLS_KEY_BYTES, true, "TLS private key")?;
+    let certs: Vec<CertificateDer<'static>> = pem_blocks(&cert_pem.0)?
         .into_iter()
         .filter(|(label, _)| label == "CERTIFICATE")
         .map(|(_, der)| CertificateDer::from(der.into_vec()))
         .collect();
     if certs.is_empty() {
-        return Err(format!("no CERTIFICATE block found in {path}"));
+        return Err(format!("no CERTIFICATE block found in {cert_path}"));
     }
-    Ok(certs)
-}
-
-/// A client that trusts the certificates in one PEM file and nothing else.
-/// Names, dates and signatures are checked as for any other certificate.
-pub fn load_client_config(ca_path: &str) -> Result<Arc<ClientConfig>, String> {
-    let mut roots = RootCertStore::empty();
-    for cert in load_certificates(ca_path, "peer certificate")? {
-        roots.add(cert).map_err(|e| format!("invalid certificate in {ca_path}: {e}"))?;
-    }
-    Ok(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()))
-}
-
-pub fn load_server_config(cert_path: &str, key_path: &str) -> Result<Arc<ServerConfig>, String> {
-    let certs = load_certificates(cert_path, "TLS certificate")?;
-    let key_pem = read_bounded_pem(key_path, MAX_TLS_KEY_BYTES, true, "TLS private key")?;
     let mut keys: Vec<PrivateKeyDer<'static>> = Vec::new();
     for (label, der) in pem_blocks(&key_pem.0)? {
         match label.as_str() {
