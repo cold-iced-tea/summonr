@@ -17,6 +17,16 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec::idempotent_write("http", "delete", "Authenticated idempotent HTTP DELETE to an explicitly granted origin; redirects refused", &["url", "auth", "headers"]).bindable(),
 ];
 pub fn parse_url(text: &str) -> Result<url::Url, String> {
+    let trimmed = text.trim_start();
+    let is_http = trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if !is_http {
+        return Err("URL must be HTTP(S), with a host and no credentials or fragment".into());
+    }
     let u = url::Url::parse(text).map_err(|e| e.to_string())?;
     if !matches!(u.scheme(), "http" | "https")
         || u.host_str().is_none()

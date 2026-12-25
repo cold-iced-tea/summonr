@@ -7,7 +7,7 @@ pub(super) fn is_ended_event_refusal(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(code, Some(message))
-            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+            if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
                 && message == "cannot append an event to an ended summon"
     )
 }
