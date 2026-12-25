@@ -108,6 +108,7 @@ peer_tls:
 
 - `summonr peer remove office` leaves it in place, and a peer added later under the name `office`, at any address, is checked against the same certificate.
 - Moving a peer to a new address (remove, then add) therefore keeps the trust. The certificate still has to name the new host, so a peer reached by IP address needs a new certificate.
+- Add the peer back before the core restarts if it has ever witnessed your history. A core that starts without that peer's key cannot check its countersignatures and refuses every request, `peer add` included.
 - When a name goes to a different machine, replace the certificate or remove the setting first. The peer's signing key is pinned separately, by `peer add`.
 
 To make a certificate for a listener at `192.0.2.10`, valid for about two years:
