@@ -219,7 +219,7 @@ fn step_scope_for_args(
         }
         Some(reagent::ScopeKind::Origin) => {
             if let Some(raw_url) = resolve_scope_str(args.get("url"), inputs) {
-                if let Ok(u) = url::Url::parse(&raw_url) {
+                if let Ok(u) = summonr_reagents::reagents::http_reagent::parse_url(&raw_url) {
                     on.insert("origin".into(), u.origin().ascii_serialization());
                 }
             }
@@ -1299,4 +1299,55 @@ pub(super) fn group_allow_commands(ritual: &str, grants: &[Grant]) -> Vec<String
             c
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn http_args(url: &str) -> BTreeMap<String, Value> {
+        let mut args = BTreeMap::new();
+        args.insert("url".into(), json!(url));
+        args
+    }
+
+    #[test]
+    fn step_scope_preview_requires_valid_http_or_https_url() {
+        let (on, into) = step_scope_for_args(
+            "http.get_text",
+            Some(&http_args("https://api.example.com/v1/items")),
+            None,
+        );
+        assert_eq!(on.get("origin").map(String::as_str), Some("https://api.example.com"));
+        assert!(into.is_empty());
+
+        let (on_upper, _) = step_scope_for_args(
+            "http.get_text",
+            Some(&http_args("HTTP://Example.COM:8080/path")),
+            None,
+        );
+        assert_eq!(
+            on_upper.get("origin").map(String::as_str),
+            Some("http://example.com:8080")
+        );
+
+        let nested_blob = format!("{}https://api.example.com/item", "blob:".repeat(64));
+        for rejected in [
+            "blob:https://api.example.com/item",
+            nested_blob.as_str(),
+            "ftp://files.example.com/archive.tar",
+            "file:///etc/hosts",
+            "javascript:alert(1)",
+            "https://user:pass@api.example.com/v1",
+            "https://api.example.com/v1#frag",
+        ] {
+            let (on_bad, into_bad) =
+                step_scope_for_args("http.get_text", Some(&http_args(rejected)), None);
+            assert!(
+                on_bad.is_empty() && into_bad.is_empty(),
+                "non-HTTP(S) or invalid URL `{rejected}` must not produce a scope origin, got {on_bad:?}"
+            );
+        }
+    }
 }
