@@ -116,42 +116,83 @@ pub fn validate_peer_endpoint(url: &str) -> Result<String, RpcErr> {
     Ok(format!("{base}/summonr/v1/signed"))
 }
 
-/// POST a signed frame to a peer core's `listen` endpoint.
-pub fn http_send(url: &str, frame: &Value) -> Result<Value, RpcErr> {
-    use std::io::Read;
-    let endpoint = validate_peer_endpoint(url)?;
-    let unavailable = |e: String| RpcErr::new("backend_unavailable", 8, format!("cannot reach {endpoint}: {e}"));
-    let resp = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(330))
-        .try_proxy_from_env(false)
-        .redirects(0)
-        .build()
-        .post(&endpoint)
-        .set("Content-Type", "application/json")
-        .send_string(&frame.to_string());
-    let mut buf = Vec::new();
-    match resp {
-        Ok(r) => {
-            r.into_reader()
-                .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .map_err(|e| unavailable(e.to_string()))?;
-            if buf.len() > MAX_HTTP_RESPONSE_BYTES {
-                return Err(unavailable(format!(
-                    "response body exceeds {MAX_HTTP_RESPONSE_BYTES} byte cap"
+/// How to reach one pinned peer core's `listen` endpoint.
+#[derive(Clone)]
+pub struct PeerRoute {
+    peer: String,
+    endpoint: String,
+    /// Set when `peer_tls` names this peer: its certificate instead of the public roots.
+    tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl PeerRoute {
+    pub fn new(cfg: &crate::util::Config, peer: &str, url: &str) -> Result<PeerRoute, RpcErr> {
+        let endpoint = validate_peer_endpoint(url)?;
+        let tls = match cfg.peer_tls.get(peer) {
+            Some(_) if !endpoint.starts_with("https://") => {
+                return Err(RpcErr::invalid(format!(
+                    "peer_tls.{peer} is set, but peer `{peer}` is pinned at `{url}`; use an https:// URL or remove the setting"
                 )));
             }
-        }
-        Err(ureq::Error::Status(code, _)) => return Err(unavailable(format!("HTTP {code}"))),
-        Err(e) => return Err(unavailable(e.to_string())),
+            Some(t) => Some(
+                crate::tls::load_client_config(&t.ca)
+                    .map_err(|e| RpcErr::invalid(format!("peer_tls.{peer}.ca: {e}")))?,
+            ),
+            None => None,
+        };
+        Ok(PeerRoute { peer: peer.to_string(), endpoint, tls })
     }
-    serde_json::from_slice(&buf).map_err(|e| unavailable(format!("not JSON: {e}")))
+
+    /// POST a signed frame and return the peer's reply frame.
+    pub fn send(&self, frame: &Value) -> Result<Value, RpcErr> {
+        use std::io::Read;
+        let endpoint = &self.endpoint;
+        let unavailable = |e: String| RpcErr::new("backend_unavailable", 8, format!("cannot reach {endpoint}: {e}"));
+        let mut agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(330))
+            .try_proxy_from_env(false)
+            .redirects(0);
+        if let Some(tls) = &self.tls {
+            agent = agent.tls_config(Arc::clone(tls));
+        }
+        let resp = agent
+            .build()
+            .post(endpoint)
+            .set("Content-Type", "application/json")
+            .send_string(&frame.to_string());
+        let mut buf = Vec::new();
+        match resp {
+            Ok(r) => {
+                r.into_reader()
+                    .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| unavailable(e.to_string()))?;
+                if buf.len() > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(unavailable(format!(
+                        "response body exceeds {MAX_HTTP_RESPONSE_BYTES} byte cap"
+                    )));
+                }
+            }
+            Err(ureq::Error::Status(code, _)) => return Err(unavailable(format!("HTTP {code}"))),
+            Err(e) => {
+                let mut why = e.to_string();
+                if self.tls.is_none() && why.contains("UnknownIssuer") {
+                    why.push_str(&format!(
+                        "; for a self-signed or private certificate, name it in config.yaml under peer_tls.{}.ca",
+                        self.peer
+                    ));
+                }
+                return Err(unavailable(why));
+            }
+        }
+        serde_json::from_slice(&buf).map_err(|e| unavailable(format!("not JSON: {e}")))
+    }
 }
 
 enum ResolvedTarget {
     LocalSocket(Paths),
-    PeerHttp(String),
+    PeerHttp(PeerRoute),
 }
 
 fn resolve_signed_target(
@@ -180,8 +221,8 @@ fn resolve_signed_target(
                 .ok_or_else(|| format!("no pinned peer `{peer}`; add it with `summonr peer add {peer} url URL key K`"))?;
             let core = PublicKey::parse(pinned["key"].as_str().unwrap_or(""))?;
             let url = pinned["url"].as_str().unwrap_or("").to_string();
-            validate_peer_endpoint(&url).map_err(|e| e.message)?;
-            Ok((key, core, ResolvedTarget::PeerHttp(url)))
+            let route = PeerRoute::new(&crate::util::load_config(paths)?, peer, &url).map_err(|e| e.message)?;
+            Ok((key, core, ResolvedTarget::PeerHttp(route)))
         }
     }
 }
@@ -204,7 +245,7 @@ pub fn link_for(paths: &Paths, name: Option<&str>, peer: Option<&str>) -> Result
     let (key, core, target) = resolve_signed_target(paths, name, peer)?;
     let send: Sender = match target {
         ResolvedTarget::LocalSocket(p) => Box::new(move |f: &Value| socket_send(&p, f)),
-        ResolvedTarget::PeerHttp(url) => Box::new(move |f: &Value| http_send(&url, f)),
+        ResolvedTarget::PeerHttp(route) => Box::new(move |f: &Value| route.send(f)),
     };
     Ok(Box::new(SignedLink::new_shared(key, core, send)))
 }
@@ -395,12 +436,12 @@ pub fn factory(paths: &Paths, name: Option<&str>, peer: Option<&str>) -> Result<
             return Err("no core is running and no state database exists".into());
         }
         let (key, core, target) = resolve_signed_target(paths, name, peer)?;
-        if let ResolvedTarget::PeerHttp(ref url) = target {
-            let url_ping = url.clone();
+        if let ResolvedTarget::PeerHttp(ref route) = target {
+            let ping = route.clone();
             let mut link = SignedLink::new_shared(
                 Arc::clone(&key),
                 core,
-                Box::new(move |f: &Value| http_send(&url_ping, f)),
+                Box::new(move |f: &Value| ping.send(f)),
             );
             if let Ok(status) = link.call("ping", json!({})) {
                 crate::rpc::report_core_version(&status);
@@ -414,9 +455,9 @@ pub fn factory(paths: &Paths, name: Option<&str>, peer: Option<&str>) -> Result<
                     let p = p.clone();
                     Box::new(move |f: &Value| socket_send(&p, f))
                 }
-                ResolvedTarget::PeerHttp(url) => {
-                    let url = url.clone();
-                    Box::new(move |f: &Value| http_send(&url, f))
+                ResolvedTarget::PeerHttp(route) => {
+                    let route = route.clone();
+                    Box::new(move |f: &Value| route.send(f))
                 }
             };
             Ok(Box::new(SignedLink::new_shared(key, core, send)))
@@ -602,7 +643,7 @@ mod tests {
                 "expected invalid peer URL `{bad_url}` to be rejected"
             );
             assert!(
-                http_send(bad_url, &json!({})).is_err(),
+                PeerRoute::new(&Default::default(), "p", bad_url).is_err(),
                 "expected http_send to reject `{bad_url}`"
             );
         }
@@ -642,7 +683,7 @@ mod tests {
                 let _ = stream.flush();
             }
         });
-        let cap_err = http_send(&format!("http://{addr}"), &json!({"signed": null})).unwrap_err();
+        let cap_err = PeerRoute::new(&Default::default(), "p", &format!("http://{addr}")).unwrap().send(&json!({"signed": null})).unwrap_err();
         assert!(
             cap_err.message.contains("exceeds"),
             "expected oversized HTTP response cap error: {cap_err:?}"

@@ -4,7 +4,7 @@ use base64::Engine;
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -274,6 +274,27 @@ pub fn require_tls_for_listener(
         Ok(sa) if sa.ip().is_loopback() => Ok(()),
         _ => Err(plaintext_refusal_message(addr)),
     }
+}
+
+/// A client that trusts the one certificate in a PEM file and nothing else.
+/// The file must hold that certificate alone: a second one would widen what a
+/// peer's name accepts without the setting saying so. Names, dates and
+/// signatures are checked as for any other certificate.
+pub fn load_client_config(ca_path: &str) -> Result<Arc<ClientConfig>, String> {
+    let pem = read_bounded_pem(ca_path, MAX_TLS_CERT_BYTES, false, "peer certificate")?;
+    let blocks = pem_blocks(&pem.0)?;
+    let count = blocks.len();
+    let mut blocks = blocks.into_iter();
+    let der = match (blocks.next(), count) {
+        (Some((label, der)), 1) if label == "CERTIFICATE" => CertificateDer::from(der.into_vec()),
+        (Some((label, _)), 1) => {
+            return Err(format!("{ca_path} must hold one CERTIFICATE, but holds a `{label}` block"))
+        }
+        _ => return Err(format!("{ca_path} must hold exactly one certificate and nothing else, but holds {count} PEM blocks")),
+    };
+    let mut roots = RootCertStore::empty();
+    roots.add(der).map_err(|e| format!("invalid certificate in {ca_path}: {e}"))?;
+    Ok(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()))
 }
 
 pub fn load_server_config(cert_path: &str, key_path: &str) -> Result<Arc<ServerConfig>, String> {

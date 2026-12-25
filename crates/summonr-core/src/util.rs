@@ -439,6 +439,11 @@ pub fn load_config(paths: &Paths) -> Result<Config, String> {
     };
     cfg.petition_expires(now_ms())
         .map_err(|e| format!("{}: {e}", p.display()))?;
+    for (peer, tls) in &cfg.peer_tls {
+        if !std::path::Path::new(&tls.ca).is_absolute() {
+            return Err(format!("{}: peer_tls.{peer}.ca: `{}` must be an absolute path", p.display(), tls.ca));
+        }
+    }
     if let Some(auth) = &cfg.mcp_auth {
         if auth.issuer.trim().is_empty() || auth.audience.trim().is_empty() {
             return Err(format!(

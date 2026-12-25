@@ -343,8 +343,8 @@ impl Core {
         let (url, peer_key) = pinned.ok_or_else(|| RpcErr::not_found(format!("no pinned peer `{peer}`; add it with `summonr peer add {peer} url URL key K`")))?;
         let peer_key = crate::keys::PublicKey::parse(&peer_key).map_err(RpcErr::invalid)?;
         let me = crate::keys::load(&self.paths.config.join("core.key")).map_err(RpcErr::storage)?;
-        let target = url.clone();
-        let mut link = crate::link::SignedLink::new(me, peer_key, Box::new(move |f: &Value| crate::link::http_send(&target, f)));
+        let route = crate::link::PeerRoute::new(&self.cfg, peer, &url)?;
+        let mut link = crate::link::SignedLink::new(me, peer_key, Box::new(move |f: &Value| route.send(f)));
         link.call(method, params).map_err(|e| RpcErr::new(&e.code, e.exit, format!("peer `{peer}` ({url}): {}", e.message)).with(e.data.clone()))
     }
 }

@@ -41,6 +41,39 @@ fn sqlite_at_schema(path: &Path, version: i32) {
     std::fs::write(path, page).unwrap();
 }
 
+/// Running these tests used to replace the developer's own `~/.local/bin/summonr`.
+#[test]
+fn a_test_never_sees_the_summonr_installed_on_this_machine() {
+    let home = CliHome::new("summonr-real-path");
+    let (real, tools) = (home.join("real/bin"), home.join("tools"));
+    private_dir(&real);
+    private_dir(&tools);
+    // A dangling link counts too: that is what the old tests left behind.
+    std::os::unix::fs::symlink(home.join("gone"), real.join("summonr")).unwrap();
+    let path = std::env::join_paths([&real, &tools]).unwrap();
+    assert_eq!(common::path_without_summonr(Some(&path)), tools.as_os_str());
+
+    let cmd = home.cmd();
+    let path = cmd.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).expect("cmd() sets PATH");
+    for dir in std::env::split_paths(path) {
+        assert!(dir.join("summonr").symlink_metadata().is_err(), "{} holds a summonr", dir.display());
+    }
+}
+
+#[test]
+fn the_version_is_reported_while_a_home_is_half_switched() {
+    let home = CliHome::new("summonr-version-mid");
+    for dir in ["state", "config", "current/state", "current/config"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    assert_eq!(version_json(&home)["layout"], "generation");
+    let out = home.cmd().arg("--version").output().unwrap();
+    assert!(out.status.success() && out.stdout.starts_with(b"summonr "), "{out:?}");
+    // Anything that would open the home still refuses.
+    let (code, body) = home.run_json(&["identity"]);
+    assert_eq!(code, 8, "{body}");
+}
+
 #[test]
 fn version_reports_crate_version_commit_and_schema() {
     let home = CliHome::new("summonr-version");
