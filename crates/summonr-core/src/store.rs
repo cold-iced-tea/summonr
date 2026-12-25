@@ -802,4 +802,15 @@ mod bb_r17_0003_tests {
         );
         assert!(dup.is_err(), "partial unique index must reject duplicate NULL-hash rows");
     }
+
+    #[test]
+    fn bundled_sqlite_is_at_least_3_54_0() {
+        // RUSTSEC-2026-0459 is fixed in SQLite >= 3.54.0 (libsqlite3-sys >= 0.39.0).
+        assert!(
+            rusqlite::version_number() >= 3_054_000,
+            "bundled SQLite {} ({}) is older than 3.54.0",
+            rusqlite::version(),
+            rusqlite::version_number()
+        );
+    }
 }
