@@ -4,6 +4,16 @@
 >
 > — Michael Moorcock, *Elric of Melniboné*
 
+## Before installing on hosts with remote listeners or HTTP MCP
+
+`summonr listen` and `summonr mcp http` now refuse unencrypted binds on non-loopback addresses (exiting with status `2`), and `summonr mcp http` no longer prints the secret-bearing `/mcp/<token>` URL to stdout. Complete these checks on each machine before installing an upgrade over a live deployment:
+
+1. **Inventory every listener.** List the actual bind addresses, service users, and configuration directories for all `summonr listen` and `summonr mcp http` processes, including peer and witness links. Wildcard binds (`0.0.0.0`, `[::]`), private or non-loopback interfaces, hostnames with mixed DNS answers, and IPv4-mapped IPv6 loopback (`[::ffff:127.0.0.1]`) all require TLS. Plain HTTP still works on `127.0.0.0/8`, `::1`, and hostnames resolving exclusively to loopback when `tls` is unset. Note that a shared `config.yaml` enables TLS for both `listen` and `mcp http`, including any local consumers of those listeners.
+2. **Stage TLS certificates and keys.** On each remote listener, place regular PEM files for a certificate chain matching the hostname clients connect to and an owner-only private key (`chmod 0600`) readable by the service account, then set `tls: {cert: /path/to/chain.pem, key: /path/to/key.pem}` in the effective `config.yaml` (see [Configuration and providers](config.md)). Alternatively, switch local-only services to an actual loopback bind address.
+3. **Coordinate HTTPS across every caller.** Update reverse proxies, MCP clients, and pinned peers in both directions from `http://` to `https://`. Preserve and verify each peer's original Ed25519 public key—changing a named peer's URL via the CLI requires removing and re-adding the peer. Summonr's peer HTTP client uses `ureq`'s bundled WebPKI root certificates, so installing a private CA in the OS trust store alone may not suffice; test the actual certificate chain from each client before cutting over.
+4. **Stop scraping `summonr mcp http` startup output.** In token mode, have the client read and trim `mcp_token` directly from the effective config directory and assemble `https://host:port/mcp/<token>` in memory; avoid printing it, passing it in command-line arguments, or logging URL paths in access logs. OAuth clients use `/mcp`. Effective config directories are `$SUMMONR_HOME/config` for flat homes, `$SUMMONR_HOME/current/config` for generation homes, and the resolved XDG config directory for default homes.
+5. **Stop, back up, migrate offline, and verify.** Stop the old cores, dependent listeners, and MCP clients, then back up each home including its keys. For custom flat homes, v0.5.0 used `state/core.lock` while current builds use `core.lock` at the home root—do not rely on cross-version lock exclusion. After installing, run `summonr core migrate` offline, restart the services, and verify both directions of each peer and witness link.
+
 ## Upgrade the core and its clients
 
 An upgrade never leaves a reader older than the database it reads. The order is: **stop** every core, **install** one binary, **back up** the state database, **migrate**, **start**, **verify**.
