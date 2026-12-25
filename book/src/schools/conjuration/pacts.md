@@ -54,7 +54,7 @@ Familiar MCP tools: `list_pacts`, `describe_pact`, `call_pact`, `check_pact_call
 
 ## Limits
 
-- **Transport encryption is opt-in:** configure `tls: {cert, key}` in `config.yaml` (or run over a private network); without TLS, payloads are signed and verified but sent over plain HTTP.
+- **TLS required beyond loopback:** `summonr listen` requires `tls: {cert, key}` in `config.yaml` when binding to any non-loopback address (plain HTTP is limited to loopback addresses).
 - **Execution happens on the callee:** its epitaph proves what its core recorded, not that its model backend was honest.
 - **Two parties per pact:** multi-party workflows use separate pacts; witnesses prove existence of entries without seeing contents.
 

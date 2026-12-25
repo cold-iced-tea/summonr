@@ -1949,3 +1949,18 @@ fn r22_0001_call_tool_case_insensitive_forbidden_and_fail_closed_rituals_rpc() {
     let err = call_tool(&failing_link, "ritual_safe-one", &json!({"x": 1})).unwrap_err();
     assert_eq!(err.code, "internal");
 }
+
+#[test]
+fn http_startup_banner_omits_secret_url_in_token_and_oauth_modes() {
+    let token_path = std::path::Path::new("/var/lib/summonr/config/mcp_token");
+
+    let token_banner = format_http_startup_banner("http", "127.0.0.1:7733", token_path, false);
+    assert!(token_banner.contains("http://127.0.0.1:7733/mcp/<token>"));
+    assert!(token_banner.contains("mcp_token"));
+    assert!(token_banner.contains("omitted from stdout"));
+
+    let oauth_banner = format_http_startup_banner("https", "0.0.0.0:7733", token_path, true);
+    assert!(oauth_banner.contains("https://0.0.0.0:7733/mcp"));
+    assert!(!oauth_banner.contains("/mcp/<token>"));
+    assert!(!oauth_banner.contains("(and "));
+}

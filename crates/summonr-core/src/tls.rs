@@ -7,7 +7,7 @@ use rustls::pki_types::{
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -230,6 +230,52 @@ fn pem_blocks(pem: &str) -> Result<Vec<(String, ZeroizingBytes)>, String> {
     Ok(blocks)
 }
 
+fn plaintext_refusal_message(addr: &str) -> String {
+    format!(
+        "refusing to listen without TLS on non-loopback address `{addr}`; configure `tls: {{cert, key}}` in config.yaml, or bind to a loopback address (such as 127.0.0.1)"
+    )
+}
+
+/// Refuse unencrypted binds on non-loopback addresses when TLS is not configured.
+///
+/// Checks literal socket addresses and any DNS-resolved addresses before binding.
+/// Unresolvable/malformed addresses are left to `TcpListener::bind` to report,
+/// and callers must also invoke [`require_tls_for_listener`] immediately after
+/// binding to prevent DNS-change races.
+pub fn require_tls_for_bind_addr(addr: &str, has_tls: bool) -> Result<(), String> {
+    if has_tls {
+        return Ok(());
+    }
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        if sa.ip().is_loopback() {
+            return Ok(());
+        }
+        return Err(plaintext_refusal_message(addr));
+    }
+    if let Ok(addrs) = addr.to_socket_addrs() {
+        let resolved: Vec<SocketAddr> = addrs.collect();
+        if !resolved.is_empty() && !resolved.iter().all(|sa| sa.ip().is_loopback()) {
+            return Err(plaintext_refusal_message(addr));
+        }
+    }
+    Ok(())
+}
+
+/// Post-bind check ensuring an unencrypted listener actually bound a loopback address.
+pub fn require_tls_for_listener(
+    listener: &TcpListener,
+    addr: &str,
+    has_tls: bool,
+) -> Result<(), String> {
+    if has_tls {
+        return Ok(());
+    }
+    match listener.local_addr() {
+        Ok(sa) if sa.ip().is_loopback() => Ok(()),
+        _ => Err(plaintext_refusal_message(addr)),
+    }
+}
+
 pub fn load_server_config(cert_path: &str, key_path: &str) -> Result<Arc<ServerConfig>, String> {
     let cert_pem = read_bounded_pem(cert_path, MAX_TLS_CERT_BYTES, false, "TLS certificate")?;
     let key_pem = read_bounded_pem(key_path, MAX_TLS_KEY_BYTES, true, "TLS private key")?;
@@ -392,5 +438,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn require_tls_allows_loopback_and_refuses_non_loopback_without_tls() {
+        for ok in ["127.0.0.1:7744", "127.0.0.2:7744", "[::1]:7744", "localhost:7744"] {
+            assert!(
+                require_tls_for_bind_addr(ok, false).is_ok(),
+                "loopback address {ok} should be allowed without TLS"
+            );
+        }
+        for bad in [
+            "0.0.0.0:7744",
+            "[::]:7744",
+            "192.0.2.10:7745",
+            "[::ffff:127.0.0.1]:7744",
+        ] {
+            let err = require_tls_for_bind_addr(bad, false).unwrap_err();
+            assert!(
+                err.contains("tls: {cert, key}"),
+                "refusal for {bad} must name tls config option: {err}"
+            );
+            assert!(
+                require_tls_for_bind_addr(bad, true).is_ok(),
+                "address {bad} must be allowed when TLS is configured"
+            );
+        }
+
+        let loopback_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(require_tls_for_listener(&loopback_listener, "127.0.0.1:0", false).is_ok());
+        let wildcard_listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let err = require_tls_for_listener(&wildcard_listener, "0.0.0.0:0", false).unwrap_err();
+        assert!(err.contains("tls: {cert, key}"), "{err}");
+        assert!(require_tls_for_listener(&wildcard_listener, "0.0.0.0:0", true).is_ok());
     }
 }
