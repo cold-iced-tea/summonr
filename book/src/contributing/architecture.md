@@ -1,6 +1,6 @@
 # Contributing: architecture, source map, and tests
 
-Summonr is a single Rust binary (edition 2021, Rust 1.88+, bundled SQLite) plus an optional GPUI panels workspace under `panels/`.
+Summonr is a single Rust binary (edition 2021, Rust 1.89+, bundled SQLite) plus an optional GPUI panels workspace under `panels/`.
 
 ## Architecture overview
 

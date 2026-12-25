@@ -4,7 +4,7 @@ Thank you for your interest in contributing to Summonr.
 
 ## Prerequisites
 
-- **Rust 1.88+** (install via [rustup](https://rustup.rs/))
+- **Rust 1.89+** (install via [rustup](https://rustup.rs/))
 - A **C compiler and linker** (for bundled SQLite)
 - **Git** and **Python 3** (for offline integration checks)
 - **mdBook** (optional, for building `book/`)
