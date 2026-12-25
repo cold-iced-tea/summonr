@@ -531,8 +531,8 @@ mod tests {
     fn forwards_and_returns_signed_reply() {
         let (p, core, url) = serving();
         let key = crate::keys::load(&p.config.join("familiars/alpha.key")).unwrap();
-        let target = url.clone();
-        let mut link = crate::link::SignedLink::new(key, core.key.public(), Box::new(move |f: &Value| crate::link::http_send(&target, f)));
+        let route = crate::link::PeerRoute::new(&crate::util::Config::default(), "self", &url).unwrap();
+        let mut link = crate::link::SignedLink::new(key, core.key.public(), Box::new(move |f: &Value| route.send(f)));
         use crate::link::CoreLink;
         let listed = link.call("rituals", json!({})).unwrap();
         assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
@@ -692,11 +692,11 @@ mod tests {
 
         // Confirm the listener process/thread is still healthy and serves a valid signed request.
         let key = crate::keys::load(&p.config.join("familiars/alpha.key")).unwrap();
-        let target = url.clone();
+        let route = crate::link::PeerRoute::new(&crate::util::Config::default(), "self", &url).unwrap();
         let mut link = crate::link::SignedLink::new(
             key,
             core.key.public(),
-            Box::new(move |f: &Value| crate::link::http_send(&target, f)),
+            Box::new(move |f: &Value| route.send(f)),
         );
         use crate::link::CoreLink;
         let listed = link.call("rituals", json!({})).unwrap();

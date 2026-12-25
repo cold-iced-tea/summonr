@@ -34,6 +34,7 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | `http_auth` | none | Named HTTP credential bindings (`NAME: {origin, header, prefix, token_env}`) |
 | `petition_ttl` | none | Optional default TTL for pending petitions (for example `"24h"`). It is also the ceiling for a held step's own [`petition_ttl`](../language/ritual-format.md#1-operation): a ritual whose step value exceeds it fails to compile |
 | `tls` | none | PEM `{cert, key}` paths for TLS on `summonr listen` and `summonr mcp http` (required for non-loopback addresses; plain HTTP is loopback-only) |
+| `peer_tls` | none | Which certificate to expect from a pinned peer: `PEER: {ca: /path/to/cert.pem}`. See [A home-made certificate for a peer](#a-home-made-certificate-for-a-peer-peer_tls) |
 | `mcp_auth` | none | Optional OAuth 2.1 Bearer JWT verification for `summonr mcp http` |
 | `mcp_allowed_hosts` | `[]` | Additional allowed `Host` headers for `summonr mcp http` |
 | `rbac` | `{enforce: false, require_independent_reviewer: false}` | Require Ed25519-signed operator requests and block self-approval of petitions |
@@ -85,6 +86,33 @@ providers:
 - `cwd`: absolute working directory (defaults to the system temporary directory).
 - `env`: allowlisted environment variable names. Summonr's own credentials (API keys, key passphrase, configured token vars) are always refused.
 - Output is read from stdout (max 4 MiB). A single ```` ```json ```` or ```` ``` ```` fence is unwrapped before local schema validation (`checked afterward only`). Token usage is estimated (~4 bytes/token), `max_output_tokens` is rejected in config, and `images:` steps are refused. On timeout or `stop`, the process group is killed.
+
+## A home-made certificate for a peer (`peer_tls`)
+
+Calls to a pinned peer over `https://` accept certificates from public authorities. To reach a peer that has a self-signed certificate, or one from your own authority, name that certificate for that one peer:
+
+```yaml
+peer_tls:
+  office:
+    ca: /etc/summonr/office.pem
+```
+
+- `ca` is the absolute path of a PEM file: the peer's own self-signed certificate, or the certificate of the authority that issued it. The file holds no secret.
+- For that peer it replaces the public authorities. Every other peer, and every other HTTPS request, is checked as before.
+- The certificate must still be in date and name the host in the peer's URL. A peer reached by IP address needs that address as an `IP:` alternative name.
+- A missing or unreadable file, or a peer pinned at an `http://` URL, is an error. Summonr never falls back to the public authorities or to plain HTTP.
+- The core reads the file's path at start, so restart it after changing this setting.
+
+To make a certificate for a listener at `192.0.2.10`, valid for about two years:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 800 \
+  -subj "/CN=summonr listener" -addext "subjectAltName=IP:192.0.2.10" \
+  -addext "basicConstraints=critical,CA:FALSE" -keyout listener.key -out listener.pem
+chmod 600 listener.key
+```
+
+The listener's config gets `tls: {cert, key}`; each caller gets a copy of `listener.pem` only. Note when it runs out: after that date calls to the peer fail until both sides have a new one.
 
 ## HTTP egress (`egress`) and MCP OAuth 2.1 (`mcp_auth`)
 

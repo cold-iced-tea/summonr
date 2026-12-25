@@ -101,7 +101,12 @@ fn main() {
     }
     let paths = match util::resolve_paths() {
         Ok(paths) => paths,
-        Err(e) => std::process::exit(finish(Err(e), wants_json, |_| {})),
+        // Which build this is does not depend on any home. An upgrade asks
+        // while the home is half switched, when no layout can be resolved.
+        Err(e) => std::process::exit(match grammar::parse_cli(&args) {
+            Ok(op) if op.verb == "version" => print_version(op.json),
+            _ => finish(Err(e), wants_json, |_| {}),
+        }),
     };
     if let Some(w) = misplaced_config(&paths) {
         note_warning(w, false);
@@ -140,6 +145,11 @@ fn main() {
         }
     };
     std::process::exit(run(op, &paths, style));
+}
+
+fn print_version(json_out: bool) -> i32 {
+    let schema = summonr_core::core::SCHEMA_VERSION;
+    finish(Ok(build_info::json(schema)), json_out, |_| println!("{}", build_info::version_line(schema)))
 }
 
 fn option_takes_value(tok: &str) -> bool {
@@ -836,12 +846,7 @@ return:
             help(style, op.all);
             return 0;
         }
-        "version" => {
-            let schema = summonr_core::core::SCHEMA_VERSION;
-            return finish(Ok(build_info::json(schema)), json_out, |_| {
-                println!("{}", build_info::version_line(schema));
-            });
-        }
+        "version" => return print_version(json_out),
         _ => {}
     }
 
