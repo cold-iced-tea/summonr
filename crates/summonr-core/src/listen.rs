@@ -643,4 +643,58 @@ mod tests {
         done(&p, &core);
     }
 
+    #[test]
+    fn deeply_nested_and_special_key_json_refused_without_crashing() {
+        let (p, core, url) = serving();
+        let host = url.trim_start_matches("http://");
+
+        // Deeply nested JSON object beyond serde_json's recursion limit must be refused with 400.
+        let depth = 256;
+        let nested_body = format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+        let r_nested = raw(
+            &url,
+            &format!(
+                "POST /summonr/v1/signed HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n{nested_body}",
+                nested_body.len()
+            ),
+        );
+        assert!(
+            r_nested.starts_with("HTTP/1.1 400"),
+            "deeply nested JSON must be refused with 400: {r_nested}"
+        );
+
+        // Special internal serde_json key must be refused cleanly without crashing.
+        let mut special_body = String::from("{\"signed\":{}}");
+        for _ in 0..8 {
+            let escaped = serde_json::to_string(&special_body).unwrap();
+            special_body = format!("{{\"$serde_json::private::RawValue\":{escaped}}}");
+        }
+        assert!(special_body.len() < MAX_BODY);
+        let r_special = raw(
+            &url,
+            &format!(
+                "POST /summonr/v1/signed HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n{special_body}",
+                special_body.len()
+            ),
+        );
+        assert!(
+            r_special.starts_with("HTTP/1.1 400"),
+            "special-key JSON must be refused with 400: {r_special}"
+        );
+
+        // Confirm the listener process/thread is still healthy and serves a valid signed request.
+        let key = crate::keys::load(&p.config.join("familiars/alpha.key")).unwrap();
+        let target = url.clone();
+        let mut link = crate::link::SignedLink::new(
+            key,
+            core.key.public(),
+            Box::new(move |f: &Value| crate::link::http_send(&target, f)),
+        );
+        use crate::link::CoreLink;
+        let listed = link.call("rituals", json!({})).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+
+        done(&p, &core);
+    }
+
 }
