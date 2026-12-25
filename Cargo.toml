@@ -19,7 +19,7 @@ unicode-width = "0.2"
 sha2 = "0.10"
 libc = "0.2"
 url = "2"
-ed25519-dalek = { version = "2.1", features = ["pkcs8", "pem", "rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["pkcs8", "pem"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = "0.22"
 ring = "0.17"
