@@ -5,7 +5,7 @@
 
 use marain::{
     decode, try_encode, CutoverState, EditFrame, Frame, FrameBody, Header, Marker, StagedCutover,
-    Tally, TallyKind,
+    Tally, TallyKind, MARAIN1_VERSION,
 };
 use summonr_authority::biba::{
     detect_header_overtrust, require_verified_marain_endorsement, IntegritySink, OvertrustSignal,
@@ -210,10 +210,13 @@ fn tally_markers(rng: &mut Rng) -> Vec<Marker> {
 }
 
 fn frame(rng: &mut Rng, v1: bool, body: FrameBody) -> Frame {
+    // Name each wire version explicitly. Since marain 81a8148 `Header::new`
+    // emits the default version, Marain-1; v0.3 is opt-in through
+    // `Header::v03`.
     let header = if v1 {
         Header::v1(atom(rng))
     } else {
-        Header::new(atom(rng))
+        Header::v03(atom(rng))
     };
     Frame {
         header,
@@ -264,6 +267,13 @@ fn every_encoded_marain1_header_and_tally_line_is_flagged() {
         decode(&wire)
             .unwrap_or_else(|e| panic!("case {case}: encoder output does not decode: {e}\n{wire}"));
         let expected_hdr = if v1 { "@1.0" } else { "@ok/0.3" };
+        // The encoder must have written the version this case asked for, so
+        // both wire versions are exercised and a header miss is a Biba miss.
+        let first = wire.lines().next().unwrap_or_default();
+        assert!(
+            first == expected_hdr || first.starts_with(&format!("{expected_hdr} ")),
+            "case {case}: encoder wrote {first:?}, expected a {expected_hdr} header\n{wire}"
+        );
         assert!(
             has_header(&wire, |h| h == expected_hdr),
             "case {case}: frame header {expected_hdr} not flagged\n{wire}"
@@ -329,6 +339,44 @@ fn every_encoded_marain1_header_and_tally_line_is_flagged() {
         v03_tally_lines >= CASES / 2,
         "only {v03_tally_lines} v0.3 @tally lines encoded"
     );
+}
+
+/// marain 81a8148 made Marain-1 the default wire version: a frame built with
+/// `Header::new` encodes with the Marain-1 header. Text from the default encoder, including
+/// quoted args holding newlines, is flagged and refused like an explicit
+/// `Header::v1` frame.
+#[test]
+fn default_version_frames_are_flagged_as_marain1() {
+    let mut rng = Rng(0x5eed_b1ba_0000_0002);
+    let v1_hdr = format!("@{MARAIN1_VERSION}");
+    for case in 0..200 {
+        let body = match case % 3 {
+            0 => FrameBody::Empty,
+            1 => FrameBody::Edit(edit_frame(&mut rng)),
+            _ => {
+                let sym = atom(&mut rng);
+                let sig = digest(&mut rng);
+                let body_h = digest(&mut rng);
+                FrameBody::Cutover(cutover(&mut rng, sym, sig, body_h))
+            }
+        };
+        let frame = Frame {
+            header: Header::new(atom(&mut rng)),
+            body,
+            markers: tally_markers(&mut rng),
+        };
+        let wire = try_encode(&frame).unwrap_or_else(|e| panic!("case {case}: {e}: {frame:?}"));
+        decode(&wire).unwrap_or_else(|e| panic!("case {case}: does not decode: {e}\n{wire}"));
+        assert!(
+            wire.starts_with(&format!("{v1_hdr} ")),
+            "case {case}: default header is not Marain-1\n{wire}"
+        );
+        assert!(
+            has_header(&wire, |h| h == v1_hdr),
+            "case {case}: default {v1_hdr} header not flagged\n{wire}"
+        );
+        assert_refused(&wire);
+    }
 }
 
 /// Round 2 H1: canonical tally lines whose id is a quoted string holding
