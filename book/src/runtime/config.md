@@ -97,7 +97,7 @@ peer_tls:
     ca: /etc/summonr/office.pem
 ```
 
-- `ca` is the absolute path of a PEM file that holds exactly one certificate and nothing else. A second certificate, or a key beside it, is an error. The file holds no secret.
+- `ca` is the absolute path of a file with exactly one PEM block, which must be a certificate. A second certificate, or a key beside it, is an error. The file holds no secret.
 - Name the peer's own self-signed certificate and the peer must show one made with that certificate's key. Name the certificate of an authority and the peer may show any certificate that authority issued for its host, so do that only for an authority you run.
 - For that peer it replaces the public authorities. Every other peer, and every other HTTPS request, is checked as before.
 - The certificate must be in date and name the host in the peer's URL. A peer reached by IP address needs that address as an `IP:` alternative name.
