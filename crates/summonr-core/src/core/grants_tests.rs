@@ -432,7 +432,7 @@ fn concurrent_grant_migration_admits_both_openers() {
     let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
     std::thread::scope(|scope| {
         let migrate = || {
-            let db = Connection::open(&path).unwrap();
+            let mut db = Connection::open(&path).unwrap();
             db.busy_handler(Some(|attempt| {
                 if attempt == 0 {
                     BLOCKED.fetch_add(1, Ordering::SeqCst);

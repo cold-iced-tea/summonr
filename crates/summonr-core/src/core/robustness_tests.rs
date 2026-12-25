@@ -549,7 +549,7 @@ fn sqlite_refuses_late_events_and_drops_do_not_reach_subscribers() {
         [id],
     );
     assert!(matches!(insert().unwrap_err(), rusqlite::Error::SqliteFailure(e, _)
-        if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER));
+        if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER));
 
     let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_SUB_QUEUE);
     home.core.event_subs.lock().unwrap().push(EventSub {
@@ -565,7 +565,7 @@ fn sqlite_refuses_late_events_and_drops_do_not_reach_subscribers() {
     db.execute("DELETE FROM summons WHERE id=?1", [id]).unwrap();
     db.execute("DELETE FROM events WHERE summon=?1", [id]).unwrap();
     assert!(matches!(insert().unwrap_err(), rusqlite::Error::SqliteFailure(e, _)
-        if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER));
+        if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER));
 }
 
 #[test]

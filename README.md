@@ -77,7 +77,7 @@ On 300 pre-registered arithmetic questions from [TAT-QA](https://github.com/NExT
 
 ## Quick start
 
-Requires **Rust 1.88+** (install or update via [rustup](https://rustup.rs/): `rustup update stable`), a **C compiler and linker** (for bundled SQLite), and **Git**, plus a real model backend: local Ollama (`ollama serve`, then `ollama pull qwen3:4b`), any OpenAI-compatible server, or Anthropic ([model setup & `config.yaml`](book/src/start/install.md#connect-a-model)). **Linux** is supported; **macOS** is untested; **Windows** is unsupported.
+Requires **Rust 1.89+** (install or update via [rustup](https://rustup.rs/): `rustup update stable`), a **C compiler and linker** (for bundled SQLite), and **Git**, plus a real model backend: local Ollama (`ollama serve`, then `ollama pull qwen3:4b`), any OpenAI-compatible server, or Anthropic ([model setup & `config.yaml`](book/src/start/install.md#connect-a-model)). **Linux** is supported; **macOS** is untested; **Windows** is unsupported.
 
 ```bash
 git clone https://github.com/cold-iced-tea/summonr && cd summonr
