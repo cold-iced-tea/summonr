@@ -1770,6 +1770,37 @@ pub(crate) fn verify_mcp_retrieval_shadow(
     }))
 }
 
+fn format_http_startup_banner(
+    scheme: &str,
+    addr: &str,
+    token_file: &std::path::Path,
+    has_auth: bool,
+) -> String {
+    let mut lines = vec!["Summonr MCP server (Streamable HTTP)".to_string()];
+    if has_auth {
+        lines.push(format!("  url   {scheme}://{addr}/mcp"));
+        lines.push(format!(
+            "  auth  OAuth 2.1 Bearer JWT required; metadata at {scheme}://{addr}/.well-known/oauth-protected-resource"
+        ));
+    } else {
+        lines.push(format!("  url   {scheme}://{addr}/mcp/<token>"));
+        lines.push(format!(
+            "  token stored in {} (omitted from stdout)",
+            token_file.display()
+        ));
+        lines.push(
+            "  The token in the URL is a secret. Anyone who can reach this address and knows it can run your rituals.".to_string(),
+        );
+    }
+    lines.push(
+        "  Every caller here is the same anonymous agent. To give agents their own identities, use `summonr listen` with familiars (see the Identity page of the book).".to_string(),
+    );
+    lines.push(
+        "  Callers can discover, preview, run, check and stop. They cannot grant authority or approve held actions.".to_string(),
+    );
+    lines.join("\n")
+}
+
 /// Streamable HTTP on `addr`, at a path that includes the secret token
 /// (or `/mcp` when `mcp_auth` OAuth 2.1 Bearer JWT verification is configured).
 pub fn http(paths: &Paths, addr: &str) -> i32 {
@@ -1792,6 +1823,10 @@ pub fn http(paths: &Paths, addr: &str) -> i32 {
         },
         None => None,
     };
+    if let Err(e) = crate::tls::require_tls_for_bind_addr(addr, tls.is_some()) {
+        eprintln!("summonr mcp: {e}");
+        return 2;
+    }
     let token = match token(paths) {
         Ok(t) => t,
         Err(e) => {
@@ -1806,18 +1841,17 @@ pub fn http(paths: &Paths, addr: &str) -> i32 {
             return 8;
         }
     };
+    if let Err(e) = crate::tls::require_tls_for_listener(&listener, addr, tls.is_some()) {
+        eprintln!("summonr mcp: {e}");
+        return 2;
+    }
     let scheme = if tls.is_some() { "https" } else { "http" };
     let path = format!("/mcp/{token}");
-    println!("Summonr MCP server (Streamable HTTP)");
-    if auth.is_some() {
-        println!("  url   {scheme}://{addr}/mcp (and {scheme}://{addr}{path})");
-        println!("  auth  OAuth 2.1 Bearer JWT required; metadata at {scheme}://{addr}/.well-known/oauth-protected-resource");
-    } else {
-        println!("  url   {scheme}://{addr}{path}");
-        println!("  The URL contains a secret. Anyone who can reach this address and knows it can run your rituals.");
-    }
-    println!("  Every caller here is the same anonymous agent. To give agents their own identities, use `summonr listen` with familiars (see the Identity page of the book).");
-    println!("  Callers can discover, preview, run, check and stop. They cannot grant authority or approve held actions.");
+    let token_file = paths.config.join("mcp_token");
+    println!(
+        "{}",
+        format_http_startup_banner(scheme, addr, &token_file, auth.is_some())
+    );
     let link = crate::link::factory(paths, None, None).expect("an unsigned link always builds");
     let in_flight = Arc::new(AtomicUsize::new(0));
     crate::listen::serve_tcp(listener, tls, crate::listen::REQUEST_DEADLINE, move |net, local| {

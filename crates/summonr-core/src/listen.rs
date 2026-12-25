@@ -88,6 +88,10 @@ pub fn listen(paths: &Paths, addr: &str) -> i32 {
         },
         None => None,
     };
+    if let Err(e) = crate::tls::require_tls_for_bind_addr(addr, tls.is_some()) {
+        eprintln!("summonr listen: {e}");
+        return 2;
+    }
     let identity = match Client::connect(paths).and_then(|mut c| c.call("identity", json!({}))) {
         Ok(v) => v,
         Err(e) => {
@@ -102,6 +106,10 @@ pub fn listen(paths: &Paths, addr: &str) -> i32 {
             return 8;
         }
     };
+    if let Err(e) = crate::tls::require_tls_for_listener(&listener, addr, tls.is_some()) {
+        eprintln!("summonr listen: {e}");
+        return 2;
+    }
     let scheme = if tls.is_some() { "https" } else { "http" };
     println!("Summonr is listening for signed requests");
     println!("  url          {scheme}://{addr}");
@@ -111,7 +119,7 @@ pub fn listen(paths: &Paths, addr: &str) -> i32 {
     if tls.is_some() {
         println!("  TLS is enabled on this listener.");
     } else {
-        println!("  Requests and replies are signed but not encrypted; use only on a network you trust.");
+        println!("  Requests and replies are signed but not encrypted (loopback only); configure `tls: {{cert, key}}` in config.yaml for remote listeners.");
     }
     serve_with_tls(listener, paths.clone(), REQUEST_DEADLINE, tls);
     0
