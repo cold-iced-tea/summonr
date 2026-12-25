@@ -77,8 +77,11 @@ impl fmt::Display for PublicKey {
 }
 
 pub fn generate() -> Keypair {
+    use rand_core::RngCore;
+    let mut seed = ZeroizingArray([0u8; 32]);
+    rand_core::OsRng.fill_bytes(&mut seed.0);
     Keypair {
-        signing: SigningKey::generate(&mut rand_core::OsRng),
+        signing: SigningKey::from_bytes(&seed.0),
     }
 }
 
@@ -822,5 +825,37 @@ mod tests {
             decrypt_pem(&over_limit, "passphrase").unwrap_err(),
             "encrypted key payload exceeds maximum size"
         );
+    }
+
+    #[test]
+    fn verifies_signatures_pem_and_grants_from_current_release() {
+        // Golden vectors captured from Summonr v0.6.0 (ed25519-dalek 2.1.1 / curve25519-dalek 4.1.3).
+        let root_secret = [0x11u8; 32];
+        let root = Keypair::from_secret(&root_secret);
+        let root_pub_text = "ed25519:0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc";
+        let fam_pub_text = "ed25519:oJql9HpnWYAv-VX43C0qFKXJnSO-l_hkEn_5ODRVpPA";
+        let root_pem_v2 = "-----BEGIN PRIVATE KEY-----\nMFECAQEwBQYDK2VwBCIEIBERERERERERERERERERERERERERERERERERERERERER\ngSEA0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\n-----END PRIVATE KEY-----\n";
+        let req_sig_v2 = unhex("9cfe15e1400cc5cc529ddde8fb0feb7f192b0426f1b8779227e835d590893fe4495e15c18cb389d187ad06241806b11888bf324c9e2eaa243a07fd8d3d1a5a0a");
+        let rep_sig_v2 = unhex("470d71e55559bb7c7bda18b9be91dc7c2f809640d4c8849a881ecdb9b5db42112db41126ba04b74961fc7df62535ade7ba6ea376b649ccd742f0ee367fbb1a09");
+        let grant_json_v2 = r#"{"version":1,"name":"agent-compat","public_key":"ed25519:oJql9HpnWYAv-VX43C0qFKXJnSO-l_hkEn_5ODRVpPA","rituals":["total-receipt"],"pacts":["deploy"],"issued_at_ms":1700000000000,"expires_at_ms":1800000000000,"root_key_id":"10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d","signature":"1r7iTiygKn6CvsVk4NQSJqehIQNY8z_f2NixL-tWIR5kvLMKA6w95KuaR2UP3nQMon12mTG1Gf0VurX26LR5Cg"}"#;
+
+        // Public key encoding and PEM decoding match v0.6.0.
+        assert_eq!(root.public().text(), root_pub_text);
+        let decoded = Keypair::from_pkcs8_pem(root_pem_v2).expect("v0.6.0 PKCS#8 PEM must decode");
+        assert_eq!(decoded.public(), root.public());
+
+        // Signatures produced by v0.6.0 verify strictly and match deterministic re-signing.
+        let req_payload = b"{\"method\":\"rituals\",\"params\":{}}";
+        let rep_payload = b"{\"ok\":true}";
+        let parsed_root = PublicKey::parse(root_pub_text).unwrap();
+        assert!(parsed_root.verify(REQUEST_DOMAIN, req_payload, &req_sig_v2));
+        assert!(parsed_root.verify(REPLY_DOMAIN, rep_payload, &rep_sig_v2));
+        assert_eq!(root.sign(REQUEST_DOMAIN, req_payload).as_slice(), req_sig_v2.as_slice());
+        assert_eq!(root.sign(REPLY_DOMAIN, rep_payload).as_slice(), rep_sig_v2.as_slice());
+
+        // FamiliarGrant signed by v0.6.0 verifies identically.
+        let grant: FamiliarGrant = serde_json::from_str(grant_json_v2).unwrap();
+        let verified_fam = grant.verify(&parsed_root, 1_750_000_000_000).unwrap();
+        assert_eq!(verified_fam.text(), fam_pub_text);
     }
 }
