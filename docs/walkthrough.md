@@ -6,7 +6,7 @@ All CLI transcripts below were executed on Linux against a clean build of `maste
 
 ## 1. Run `summonr demo` (offline replay or live local model)
 
-When `summonr demo` is called without `--model`, `--repo`, or `--since` and model discovery finds neither a reachable `default_model` in `config.yaml` nor a reachable Ollama model (`src/cli/release_demo.rs`, `src/cli/work.rs`), it replays a bundled 5-question financial arithmetic cassette ([`examples/tatqa/sample-5.json`](../examples/tatqa/sample-5.json), [`examples/tatqa/gemma-4-26b-sample.cassette.json`](../examples/tatqa/gemma-4-26b-sample.cassette.json); requires **Python 3** on `PATH` for the embedded calculator). Setting a fresh `SUMMONR_HOME` and an unreachable `SUMMONR_OLLAMA_URL` forces this offline replay even if Ollama is running locally:
+When `summonr demo` is called without `--model`, `--repo`, or `--since` and model discovery finds neither a reachable `default_model` in `config.yaml` nor a reachable Ollama model (`src/cli/release_demo.rs`, `src/cli/work.rs`), it replays a bundled 5-question financial arithmetic cassette ([`examples/tatqa/sample-5.json`](../examples/tatqa/sample-5.json), [`examples/tatqa/gemma-4-26b-sample.cassette.json`](../examples/tatqa/gemma-4-26b-sample.cassette.json)). Setting a fresh `SUMMONR_HOME` and an unreachable `SUMMONR_OLLAMA_URL` forces this offline replay even if Ollama is running locally:
 
 ```console
 $ export SUMMONR_HOME="$(mktemp -d)"
@@ -237,11 +237,16 @@ $ summonr familiar new claude
 It may call nothing yet: summonr familiar allow NAME RITUAL...
 $ summonr familiar allow claude total-receipt
 claude may call: ["total-receipt"]
-$ summonr core stop
-The core is stopping.
 ```
 
 Point your MCP client at `summonr --home "$SUMMONR_HOME" mcp --name claude` over stdio (passing `--home` explicitly ensures a client launched outside this shell reaches the same temporary home; omit `--home` when using your default user home). Over MCP, a familiar can invoke only rituals allowed to it and submit draft definitions via `propose_ritual`; it cannot issue grants, accept proposals, or approve held petitions. Accepted proposals for **new rituals** start with zero grants; accepted **revision proposals** (on unreleased `master`, [`crates/summonr-core/src/core/proposals.rs`](../crates/summonr-core/src/core/proposals.rs)) keep active grants only if the prepared content hash is unchanged, or reactivate grants bound to a matching older hash when accepted with `--confirm` ([Tutorial Chapter 3](../book/src/tutorial/03-your-agent-writes-one.md), [MCP reference](../book/src/cli-mcp/mcp.md)).
+
+When finished with the MCP session, stop the temporary core:
+
+```console
+$ summonr core stop
+The core is stopping.
+```
 
 ## 4. Worked example: an on-call responder (`examples/on-call/`)
 
@@ -312,7 +317,7 @@ $ summonr core stop
 The core is stopping.
 ```
 
-Every write step carries `hold: true` and `digest_command: svc-digest` (which reads `{{.Image}}`, the container's image ID). Before running a permitted write, `summonr petition permit` re-runs `svc-digest` and refuses with exit `5` (`stale`) if that image ID changed—though redeploying the identical image ID, or a change in the narrow window between the digest command and the write command, is not detected ([`crates/summonr-reagents/src/reagents/cmd_reagent.rs`](../crates/summonr-reagents/src/reagents/cmd_reagent.rs)). Full container setup, prompt-injection log test, and Kubernetes equivalent: **[An AI on-call engineer](../book/src/examples/on-call.md)**.
+Each write step sets `hold: true` in `on-call.yaml`, while its command definition in `config.yaml` sets `digest_command: svc-digest` (which reads `{{.Image}}`, the container's image ID). Before running a permitted write, `summonr petition permit` re-runs `svc-digest` and refuses with exit `5` (`stale`) if that image ID changed—though redeploying the identical image ID, or a change in the narrow window between the digest command and the write command, is not detected ([`crates/summonr-reagents/src/reagents/cmd_reagent.rs`](../crates/summonr-reagents/src/reagents/cmd_reagent.rs)). Full container setup, prompt-injection log test, and Kubernetes equivalent: **[An AI on-call engineer](../book/src/examples/on-call.md)**.
 
 ## 5. Benchmark: letting code do the arithmetic (TAT-QA)
 
