@@ -12,6 +12,8 @@
 >
 > 🎵 [Buffy Sainte-Marie — God Is Alive, Magic Is Afoot](https://youtu.be/dJynaL4gON8)
 
+**Write exactly what your AI processes do. Summonr makes sure that's all they do.**
+
 ## What this is
 
 AI language models are good at reading messy text and making judgment calls, and unreliable at following strict rules or doing exact arithmetic. Handing an AI direct control over your files, email, or servers is risky: a bad guess—or a hidden instruction planted inside a document it reads—can change or delete things you never meant it to touch.
