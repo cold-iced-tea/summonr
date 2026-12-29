@@ -21,7 +21,7 @@ Include:
 - Escaping `cmd` parameter allowlists, flag-injection checks, or child-process `env_clear()` secret isolation
 - Exceeding per-run **mana** ceilings (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`)
 - Forging or tampering with Ed25519-signed **epitaphs**, `audit_log`, or offline bundles without `summonr verify` / `summonr audit verify` failing
-- Familiar / MCP / RBAC / org-charter privilege escalation
+- Familiar / MCP / operator-scope / org-charter privilege escalation
 
 ### Out of scope (not claimed as boundaries)
 Summonr is explicit about what it does **not** enforce; see [What Summonr does not claim](book/src/schools/abjuration/limits.md) for the full list:

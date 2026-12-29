@@ -1,6 +1,6 @@
 # Summonr: Out-of-Process Capability Confinement, Non-Classical Control Flow, and Cryptographic Provenance for Hybrid Deterministic–Probabilistic Execution
 
-**Implementation examined** · Local working tree on `master`, based on `30aded7c773f53b60e26990a75ab208ed415478d`. The hardening changes described below are uncommitted. Paths are relative to the working tree. Section 8.2 is a separate proposal.
+**Implementation examined** · `master` (hardening changes committed in `fcc2f849c40a83bafce7a5b879dfdf229a084e9d`, based on `30aded7c773f53b60e26990a75ab208ed415478d`). Paths are relative to the repository root. Section 8.2 is a separate proposal.
 
 ## Abstract
 
@@ -555,7 +555,7 @@ A caller must inspect the outcome before consuming a result. A request rejected 
 
 #### Implementation checks for the working tree
 
-The [hardening report](astra-hardening-report.md) records workspace counts, regressions and remaining limitations. The following checks exercise the claims above in the inspected workspace. They use test fixtures. The subscription and demo tests require permission to create local sockets. No live provider is required for these commands.
+The following checks exercise the claims above in the inspected workspace. They use test fixtures. The subscription and demo tests require permission to create local sockets. No live provider is required for these commands.
 
 ```sh
 cargo test --offline --locked -p summonr-ritual --lib
