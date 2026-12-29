@@ -14,21 +14,23 @@
 
 **Write exactly what your AI processes do. Summonr makes sure that's all they do.**
 
+That holds for work run through Summonr; an assistant sharing your computer login and command line can still act on its own outside Summonr ([isolating an agent](book/src/start/agent-isolation.md), [exact boundaries](docs/status-and-boundaries.md)).
+
 ## What this is
 
 AI language models are good at reading messy text and making judgment calls, and unreliable at following strict rules or doing exact arithmetic. Handing an AI direct control over your files, email, or servers is risky: a bad guess—or a hidden instruction planted inside a document it reads—can change or delete things you never meant it to touch.
 
-Summonr is a guardrail and workflow program that sits between an AI model and a computer. Instead of giving an AI open-ended access and hoping it behaves, you write a short checklist for a specific job: which folders or tools may be read, which steps are done by ordinary computer code, where the AI is asked one bounded question, the maximum time or tokens a run may spend, and which changes must pause for a human to approve. Summonr enforces those rules outside the AI and signs a tamper-evident receipt for every run.
+Summonr is a guardrail and workflow program that sits between an AI model and a computer. Instead of giving an AI open-ended access and hoping it behaves, you write a short checklist for a specific job: which folders or tools Summonr may use, which steps are done by ordinary computer code, where the AI is asked one bounded question, a budget for model calls, time, and token use ([limits](docs/status-and-boundaries.md#what-summonr-enforcesand-what-it-does-not)), and which changes must pause for a human to approve. Summonr enforces those rules outside the AI and signs a tamper-evident receipt for every run.
 
 ### A small example
 
 Suppose you want an AI to proofread a rough note in a `notes` folder and save a clean copy in a `tidy` folder:
 
-1. Summonr refuses to start until you explicitly grant that workflow permission to read `notes` and write `tidy`. No other folder on the computer can be opened.
+1. Summonr refuses to start until you explicitly grant that workflow permission to read `notes` and write `tidy`. Summonr's file step will not open any other folder.
 2. Ordinary code reads the file, and the AI gets one budgeted request to return corrected text matching a fixed shape.
-3. Before anything is written to `tidy`, Summonr pauses and holds the proposed file for your review. Nothing is saved until you approve it—and if the target file changed while waiting, approval fails safely rather than overwriting newer work.
+3. Before writing to `tidy`, Summonr pauses and holds the proposed file for your review. When you approve, it re-checks that target file first and refuses if it detects a newer change ([boundaries](docs/status-and-boundaries.md#what-summonr-enforcesand-what-it-does-not)).
 
-Splitting judgment from calculation also helps accuracy: on 300 pre-registered financial arithmetic questions from the public TAT-QA benchmark ([`book/src/examples/tatqa.md`](book/src/examples/tatqa.md)), having a local Gemma 4 26B model pick the numbers and write the formula while code checked every number against the report and computed the result scored **78.0%** exact match, compared with **53.0%** when the same model answered directly (method and caveats in [`docs/walkthrough.md`](docs/walkthrough.md#5-benchmark-letting-code-do-the-arithmetic-tat-qa)).
+Splitting judgment from calculation also helps accuracy: on 300 pre-registered financial arithmetic questions from the public TAT-QA benchmark ([`book/src/examples/tatqa.md`](book/src/examples/tatqa.md)), having a local Gemma 4 26B model write the formula while code rejected numbers absent from the report (outside seven common scale/period constants, [`examples/tatqa/tatqa-calc.py`](examples/tatqa/tatqa-calc.py)) and computed the result scored **78.0%** exact match, compared with **53.0%** when the same model answered directly ([method and caveats](docs/walkthrough.md#5-benchmark-letting-code-do-the-arithmetic-tat-qa)).
 
 ### State today
 
@@ -42,22 +44,24 @@ Splitting judgment from calculation also helps accuracy: on 300 pre-registered f
 
 ## For programmers
 
-Summonr is **not a library** imported into an agent's process. It runs as a local background service (the **core**) listening on a mode-`0600` Unix socket (`core.sock`, [`crates/summonr-core/src/core/server.rs`](crates/summonr-core/src/core/server.rs)) so permission checks, budgets, and held writes stay outside the client being checked. Note that `core.sock` authenticates by OS user ID: an agent with shell access running under your own Linux account can reach `core.sock` as you, so shell-capable agents need a separate OS user over `agent.sock` or a container ([`book/src/start/agent-isolation.md`](book/src/start/agent-isolation.md)).
+Summonr is **not a library** imported into an agent's process. It runs as a local background service (the **core**) listening on a mode-`0600` Unix socket (`core.sock`, [`crates/summonr-core/src/core/server.rs`](crates/summonr-core/src/core/server.rs)) so permission checks, budgets, and held writes stay outside the client being checked. Because `core.sock` authenticates by OS user ID, shell-capable agents need a separate Linux user over `agent.sock` or a container ([`book/src/start/agent-isolation.md`](book/src/start/agent-isolation.md)).
 
 ### Install
 
-On **Linux**, download a prebuilt `x86_64` or `aarch64` archive (and verify `SHA256SUMS`) from **[GitHub Releases (`v0.5.0`)](https://github.com/cold-iced-tea/summonr/releases/tag/v0.5.0)**, or build from source. Building from source requires **Git**, a **C compiler and linker** (for bundled SQLite), and **Rust 1.89+** on `master` ([`Cargo.toml`](Cargo.toml); `v0.5.0` requires Rust 1.88+):
+- **Build from a repository checkout on Linux** (includes `examples/` and test fixtures; requires **Git**, a **C compiler and linker** for bundled SQLite, and **Rust 1.89+** on `master` per [`Cargo.toml`](Cargo.toml), or Rust 1.88+ at `v0.5.0`):
 
-```bash
-git clone https://github.com/cold-iced-tea/summonr
-cd summonr
-git checkout v0.5.0          # latest published release; omit for unreleased master
-cargo build --release --locked
-```
+  ```bash
+  git clone https://github.com/cold-iced-tea/summonr
+  cd summonr
+  git checkout v0.5.0          # latest published release; omit for unreleased master
+  cargo build --release --locked
+  ```
+
+- **Or download a prebuilt `v0.5.0` Linux binary** (`x86_64` or `aarch64`, with `SHA256SUMS`) from **[GitHub Releases (`v0.5.0`)](https://github.com/cold-iced-tea/summonr/releases/tag/v0.5.0)**. The release archive contains only `summonr`, `LICENSE`, and `README.md`: put its extracted directory on `PATH` (and clone the repository as above if you want the `examples/` files below, or run the self-contained demo noted after the block).
 
 ### First run
 
-Point `SUMMONR_HOME` at a temporary directory so your personal state is untouched. The zero-inference example in [`examples/01-check-manifest/`](examples/01-check-manifest/check-manifest.yaml) runs offline (`mana.requests: 0`), validates a JSON manifest, records a signed receipt, and verifies the receipt chain (output below from `master`, `0.6.0-dev`):
+From the `summonr` repository root (with `$PWD/target/release`—or your extracted release directory—on `PATH`), point `SUMMONR_HOME` at a temporary directory so your personal state is untouched. [`examples/01-check-manifest/check-manifest.yaml`](examples/01-check-manifest/check-manifest.yaml) runs offline (`mana.requests: 0`), validates a JSON manifest, and records a signed receipt (output from `master`, `0.6.0-dev`):
 
 ```console
 $ export PATH="$PWD/target/release:$PATH"
@@ -80,8 +84,8 @@ The core is stopping.
 
 Next steps to run locally:
 
-- Run `summonr demo` with no model installed to replay the recorded 5-question TAT-QA run offline, or pass `--model ollama/qwen3:4b` with [Ollama](https://ollama.com) running to draft held release notes from Git history.
-- Follow **[`docs/walkthrough.md`](docs/walkthrough.md)** to write a model-backed ritual (`tidy-note.yaml`), see the exit-`4` refusal before granting permissions, approve a held write (`petition permit`), rehearse the Podman on-call example, and connect an MCP coding agent as a `familiar`.
+- **Self-contained demo (works from the standalone binary too; requires Python 3):** when neither a configured `default_model` nor a reachable Ollama model is found—for example `SUMMONR_HOME="$(mktemp -d)" SUMMONR_OLLAMA_URL=http://127.0.0.1:1 summonr demo`—Summonr replays the bundled 5-question TAT-QA run offline. With [Ollama](https://ollama.com) serving `qwen3:4b`, `summonr demo --model ollama/qwen3:4b` drafts held release notes from Git history.
+- **Hands-on walkthroughs:** follow **[`docs/walkthrough.md`](docs/walkthrough.md)** to write a model-backed ritual (`tidy-note.yaml`), see the exit-`4` refusal before granting permissions, approve a held write (`petition permit`), rehearse the Podman on-call example, and connect an MCP coding agent as a `familiar`.
 
 ### How Summonr fits with Kash's other projects
 

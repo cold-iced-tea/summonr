@@ -27,6 +27,7 @@ Include:
 Summonr is explicit about what it does **not** enforce; see [What Summonr does not claim](book/src/schools/abjuration/limits.md) for the full list:
 - **Same-user agents with shell access:** `core.sock` authenticates by OS user credentials. An agent running as your OS user with a shell can talk to `core.sock` directly; isolate the agent via MCP-only or a separate OS user/container ([Isolating your agent](book/src/start/agent-isolation.md)).
 - **Model output bias:** Summonr enforces schemas, grants, holds, and mana outside the model, but cannot stop prompt injection from biasing free-form text a model writes.
-- **Unisolated `trial.run` / `cmd` programs:** `trial.run` runs the repository's configured test command as your OS user without an OS sandbox.
-- **Whole-DB rollback or simultaneous tail truncation without external anchors:** detecting full SQLite rollback requires `summonr chain mark`, peer `witness`, or RFC 3161 TSA.
+- **Post-inference prompt token accounting:** generation is capped and overruns stop dependent steps, but providers report prompt token counts after inference, so one in-flight request can exceed `mana.tokens`.
+- **Unisolated `trial.run` / `cmd` programs:** `trial.run` and configured `cmd` programs run as the core's OS user without an OS sandbox.
+- **Whole-DB rollback or unanchored tail loss without external anchors:** detecting full SQLite rollback or loss of an unanchored tail requires `summonr chain mark`, peer `witness`, or RFC 3161 TSA.
 - **Third-party audit:** Summonr has not undergone a third-party security audit or compliance certification.

@@ -2,14 +2,15 @@
 
 This guide collects the hands-on walkthroughs, worked production example, benchmark summary, and MCP agent setup linked from [`README.md`](../README.md).
 
-All CLI transcripts below were executed on Linux against a clean build of `master` (`0.6.0-dev`, commit `2cd5bd6`, [`Cargo.toml`](../Cargo.toml)); differences from the published **`v0.5.0`** release are noted inline (see [`CHANGELOG.md`](../CHANGELOG.md)).
+All CLI transcripts below were executed on Linux against a clean build of `master` (`0.6.0-dev`, [`Cargo.toml`](../Cargo.toml)) with `summonr` on `PATH`; differences from the published **`v0.5.0`** release are noted inline (see [`CHANGELOG.md`](../CHANGELOG.md)). Every walkthrough uses `mktemp -d` so repeated runs never collide or touch personal state.
 
-## 1. Run `summonr demo` (offline or with a local model)
+## 1. Run `summonr demo` (offline replay or live local model)
 
-With no model server running, `summonr demo` replays a recorded 5-question financial arithmetic cassette ([`examples/tatqa/sample-5.json`](../examples/tatqa/sample-5.json) and [`examples/tatqa/gemma-4-26b-sample.cassette.json`](../examples/tatqa/gemma-4-26b-sample.cassette.json)), verifies the receipt chain with zero live model calls, and removes its temporary `SUMMONR_HOME`:
+When `summonr demo` is called without `--model`, `--repo`, or `--since` and model discovery finds neither a reachable `default_model` in `config.yaml` nor a reachable Ollama model (`src/cli/release_demo.rs`, `src/cli/work.rs`), it replays a bundled 5-question financial arithmetic cassette ([`examples/tatqa/sample-5.json`](../examples/tatqa/sample-5.json), [`examples/tatqa/gemma-4-26b-sample.cassette.json`](../examples/tatqa/gemma-4-26b-sample.cassette.json); requires **Python 3** on `PATH` for the embedded calculator). Setting a fresh `SUMMONR_HOME` and an unreachable `SUMMONR_OLLAMA_URL` forces this offline replay even if Ollama is running locally:
 
 ```console
-$ summonr demo
+$ export SUMMONR_HOME="$(mktemp -d)"
+$ SUMMONR_OLLAMA_URL=http://127.0.0.1:1 summonr demo
 No model found: replaying a real recorded run (Gemma 4 26B, 2026-12-05). Get a model to run it live: https://github.com/cold-iced-tea/summonr/blob/master/book/src/start/install.md#connect-a-model
 
 [1/5] What is the change in balance between 2017 and 2018 at January 1?
@@ -68,10 +69,11 @@ Method & caveats: https://github.com/cold-iced-tea/summonr/blob/master/book/src/
 Receipt: verified (1 epitaphs). Cassette: verified (0 live model calls).
 ```
 
-With a real model available—for example local Ollama with `qwen3:4b` ([model setup](../book/src/start/install.md#connect-a-model))—`summonr demo --model ollama/qwen3:4b` inspects recent Git commits (or creates a temporary Git playground when run outside a repository), counts commits in deterministic `data` steps, asks one model step to draft release notes, holds `RELEASE-NOTES.draft.md` for interactive approval (**Enter** declines; `--yes` approves), verifies the signed receipt, and cleans up its temporary `SUMMONR_HOME`:
+With a real model available—for example local Ollama serving `qwen3:4b` ([model setup](../book/src/start/install.md#connect-a-model))—`summonr demo --model ollama/qwen3:4b` inspects recent Git commits (or seeds a disposable Git playground when run outside a repository), counts commits in deterministic `data` steps, asks one model step to draft release notes, holds `RELEASE-NOTES.draft.md` for interactive approval (**Enter** declines; `--yes` approves), verifies the signed receipt, and deletes its ephemeral workspace:
 
 ```console
-$ summonr demo --model ollama/qwen3:4b
+$ PLAY="$(mktemp -d)"
+$ (cd "$PLAY" && summonr demo --model ollama/qwen3:4b)
 SUMMONR DEMO · temporary Git playground
 Run this inside one of your own repos to get real notes.
 3 commits, 1 author, 2 files (counted in code)
@@ -103,7 +105,7 @@ Next: have your agent write a ritual for you → https://github.com/cold-iced-te
 
 ## 2. Write a ritual: refusal, grant, held write, and receipt
 
-Save `tidy-note.yaml` to read one note from `/tmp/notes`, have `ollama/qwen3:4b` fix typos into a schema-checked JSON field, and hold the write to `/tmp/tidy` for human approval (`file` roots must be real absolute paths and do not expand `~`):
+Save `tidy-note.yaml` in a scratch folder. `file` roots must be real absolute paths (`~` is not expanded), so the snippet below uses `/path/to/notes` and `/path/to/tidy` placeholders that we substitute with a unique `mktemp -d` directory before inscribing:
 
 ```yaml
 language_version: 1
@@ -115,13 +117,13 @@ model: ollama/qwen3:4b
 reagents:
   file: {select: [read_text, write_text]}
 requires:
-  - {reagent: file, action: read_text, on: {root: /tmp/notes}}
-  - {reagent: file, action: write_text, on: {root: /tmp/tidy}}
+  - {reagent: file, action: read_text, on: {root: /path/to/notes}}
+  - {reagent: file, action: write_text, on: {root: /path/to/tidy}}
 mana: {requests: 1, tokens: 8000, time: 2m}
 steps:
   - id: note
     operation: file.read_text
-    arguments: {root: /tmp/notes, path: "${inputs.name}"}
+    arguments: {root: /path/to/notes, path: "${inputs.name}"}
   - id: tidy
     model:
       instructions: Proofread the text. Fix every typo, capitalize the start of each sentence, and change no facts.
@@ -133,18 +135,23 @@ steps:
         properties: {corrected_text: {type: string}}
   - id: save
     operation: file.write_text
-    arguments: {root: /tmp/tidy, path: "${inputs.name}", text: "${steps.tidy.output.corrected_text}"}
+    arguments: {root: /path/to/tidy, path: "${inputs.name}", text: "${steps.tidy.output.corrected_text}"}
     hold: true
 return:
   saved: "${inputs.name}"
 ```
 
-Save the ritual to an isolated `SUMMONR_HOME` and try running it **before** granting any permission:
+Create a fresh workspace with `mktemp -d`, substitute its paths into `tidy-note.yaml`, inscribe it, and try running it **before** granting any permission:
 
 ```console
-$ summonr inscribe tidy-note.yaml
+$ WORKDIR="$(mktemp -d)"
+$ export SUMMONR_HOME="$WORKDIR/home"
+$ mkdir -p "$WORKDIR/notes" "$WORKDIR/tidy"
+$ sed -e "s|/path/to/notes|$WORKDIR/notes|g" -e "s|/path/to/tidy|$WORKDIR/tidy|g" \
+    tidy-note.yaml > "$WORKDIR/tidy-note.yaml"
+$ summonr inscribe "$WORKDIR/tidy-note.yaml"
 Inscribed tidy-note as version 1.
-  hash       28b97c2426563c27873a5be7f8690d18243d68773b538b060b2f1ad69dc4b683
+  hash       e3a11e86193515a9673c7bb7f033c5a744f29e5795c4b1ad1c329eef2b3cd60d
   note                                   read              file.read_text · deterministic over live state
   tidy                                   read              ollama/qwen3:4b · probabilistic
                                          ↳ output is a model's claim; its structure is checked
@@ -153,24 +160,23 @@ Inscribed tidy-note as version 1.
                                          ↳ held as a petition until approved
 $ summonr run tidy-note --arg name=monday.md --wait
 summonr: ritual `tidy-note` requires authority it has not been granted:
-  file.read_text on root=/tmp/notes
-  file.write_text on root=/tmp/tidy
+  file.read_text on root=/tmp/tmp.P0zZSk6gqF/notes
+  file.write_text on root=/tmp/tmp.P0zZSk6gqF/tidy
   to grant it:
-    summonr allow tidy-note --from file --select read_text --on root=/tmp/notes
-    summonr allow tidy-note --from file --select write_text --on root=/tmp/tidy
+    summonr allow tidy-note --from file --select read_text --on root=/tmp/tmp.P0zZSk6gqF/notes
+    summonr allow tidy-note --from file --select write_text --on root=/tmp/tmp.P0zZSk6gqF/tidy
 ```
 
 That ungranted invocation exits `4` (`not_authorized`, [`book/src/language/outcomes.md`](../book/src/language/outcomes.md)) before reading files or calling the model.
 
-Now create `/tmp/notes/monday.md` and `/tmp/tidy`, grant both scopes, run again, inspect and permit the held **petition**, and verify the receipt chain:
+Now write a sample note into `"$WORKDIR/notes/monday.md"`, issue both grants, run again (with Ollama serving `qwen3:4b`), inspect and permit the held **petition**, and verify the receipt chain:
 
 ```console
-$ mkdir -p /tmp/notes /tmp/tidy
-$ printf 'hte server crashed at 2am after the deploy. rolback needed.\n' > /tmp/notes/monday.md
-$ summonr allow tidy-note --from file --select read_text --on root=/tmp/notes
-Granted tidy-note file.read_text on root=/tmp/notes
-$ summonr allow tidy-note --from file --select write_text --on root=/tmp/tidy
-Granted tidy-note file.write_text on root=/tmp/tidy hold=always
+$ printf 'hte server crashed at 2am after the deploy. rolback needed.\n' > "$WORKDIR/notes/monday.md"
+$ summonr allow tidy-note --from file --select read_text --on "root=$WORKDIR/notes"
+Granted tidy-note file.read_text on root=/tmp/tmp.P0zZSk6gqF/notes
+$ summonr allow tidy-note --from file --select write_text --on "root=$WORKDIR/tidy"
+Granted tidy-note file.write_text on root=/tmp/tmp.P0zZSk6gqF/tidy hold=always
   lower with: summonr allow tidy-note … --hold never (needs presence)
 $ summonr run tidy-note --arg name=monday.md --wait
 {
@@ -180,37 +186,41 @@ $ summonr run tidy-note --arg name=monday.md --wait
   release    ollama/qwen3:4b: unload requested
 $ summonr petition
 * 1 PETITIONS AWAIT
-  p-5eac078dfee0e8c9acbbfdeaceb6cac1  ·  0s ago
-    One held action by "tidy-note" in run "s-b9519ab4d1aef83d0176e1c282e28fc4": file.write_text
-    Arguments: /tmp/tidy/monday.md (60 bytes): The server crashed at 2am after the deploy. Rollback needed.
+  p-823beba67eaefd743cb09991ac3903ef  ·  0s ago
+    One held action by "tidy-note" in run "s-1c096ea75dc60d482b49c2e15fea2ab5": file.write_text
+    Arguments: /tmp/tmp.P0zZSk6gqF/tidy/monday.md (60 bytes): The server crashed at 2am after the deploy. Rollback needed.
     Permitting authorizes this request only. The core checks the recorded and current grants before acting.
              bound to new file (target does not exist yet)
              held by: the owner's floor, step hold
              tidy: {"corrected_text":"The server crashed at 2am after the deploy. Rollback needed."}
 
-  permit: summonr petition permit ID...   or   summonr petition permit all through p-5eac078dfee0e8c9acbbfdeaceb6cac1
+  permit: summonr petition permit ID...   or   summonr petition permit all through p-823beba67eaefd743cb09991ac3903ef
   deny:   summonr petition deny ID...     or   summonr petition deny all
   emend:  summonr petition emend ID... FIELD=VALUE...   (deny, and record the right answer)
-$ summonr petition permit p-5eac078dfee0e8c9acbbfdeaceb6cac1
-  ✓ p-5eac078dfee0e8c9acbbfdeaceb6cac1 applied file.write_text {"path":"monday.md","root":"/tmp/tidy","text":"The server crashed at 2am after the deploy. Rollback needed."} reported by the tool
-$ cat /tmp/tidy/monday.md
+$ summonr petition permit p-823beba67eaefd743cb09991ac3903ef
+  ✓ p-823beba67eaefd743cb09991ac3903ef applied file.write_text {"path":"monday.md","root":"/tmp/tmp.P0zZSk6gqF/tidy","text":"The server crashed at 2am after the deploy. Rollback needed."} reported by the tool
+$ cat "$WORKDIR/tidy/monday.md"
 The server crashed at 2am after the deploy. Rollback needed.
 $ summonr verify
 ✓ Verified 2 epitaphs.
+$ summonr core stop
+The core is stopping.
 ```
 
 *(Note on versions: on unreleased `master`, a root run ending with a pending held write exits `6` with outcome `held`, [`crates/summonr-proto/src/outcome.rs`](../crates/summonr-proto/src/outcome.rs). In published `v0.5.0`, it exited `0` with outcome `returned` while holding the petition.)*
 
-Grants bind to both the ritual's name and its prepared content hash: editing a ritual and running `summonr inscribe tidy-note.yaml --replace` suspends existing grants until you review the structural diff and confirm with `summonr allow tidy-note --confirm`.
+Grants bind to both the ritual's name and its prepared content hash: editing a ritual and running `summonr inscribe "$WORKDIR/tidy-note.yaml" --replace` suspends existing grants until you inspect the diff with `summonr allow tidy-note --confirm` (review-only) and approve the printed hash with `summonr allow tidy-note --confirm --hash HASH` ([`crates/summonr-core/src/core/grants.rs`](../crates/summonr-core/src/core/grants.rs)). If `--replace` restores an earlier version's exact content hash, grants previously bound to that hash reactivate immediately with a warning.
 
 ## 3. Connect an MCP coding agent as a `familiar`
 
 A named **familiar** gives an MCP client its own Ed25519 key and a closed list of rituals it is allowed to invoke:
 
-> **Same-user shell boundary:** `core.sock` authenticates local callers by OS user credentials. If an agent with shell access (such as Claude Code, Codex, or Gemini CLI) runs as your Linux user, it can open `core.sock` directly and act as you—including approving its own held writes. Familiar bounds are OS-enforced when the client speaks **MCP only (no shell)**, or runs as a **separate Linux user** connecting through `agent.sock` (`summonr mcp --socket /run/summonr-agents/agent.sock`). See **[Isolating your agent](../book/src/start/agent-isolation.md)**.
+> **Same-user shell boundary:** `core.sock` authenticates local callers by OS user credentials. If an agent with shell access (such as Claude Code, Codex, or Gemini CLI) runs as your Linux user, it can open `core.sock` directly and act as you—including approving its own held writes. In an **MCP-only setup** (no shell or host-file tools enabled), the MCP client host confines the model to the `summonr mcp` bridge. For **OS-kernel enforcement** against a shell-capable agent on Linux, run the agent as a **separate Linux user** connecting through `agent.sock` (`summonr mcp --socket /run/summonr-agents/agent.sock`), where `SO_PEERCRED` maps its UID to the familiar. See **[Isolating your agent](../book/src/start/agent-isolation.md)**.
+
+From the `summonr` repository root, test creating a familiar in a fresh `mktemp -d` home:
 
 ```console
-$ export SUMMONR_HOME=/tmp/summonr-home
+$ export SUMMONR_HOME="$(mktemp -d)"
 $ summonr inscribe tests/fixtures/rituals/total-receipt.yaml
 Inscribed total-receipt as version 1.
   hash       800bae56f3c25e7ec7398004f80b5a598d503059f94f15b3bf1bbf1ab9c78866
@@ -218,26 +228,32 @@ Inscribed total-receipt as version 1.
   total                                  pure              data.sum_integers · deterministic
 $ summonr familiar new claude
 * FAMILIAR · claude
-  key        ed25519:rrFizGG7hqf0UFT6ZSCV9_z2n-qO98U6TnFwahEuwpk
-  fingerprint d391 523e 1d9b 9b0b 670b 5771 3540 652d e112 db41 6871 8b23 e0d4 0a84 407a 66a0
-              ##. ..# .#.
-              #.. ... .#.
-              ### #.# ..#
-  key file   /tmp/summonr-home/config/familiars/claude.key
+  key        ed25519:JnAAIO7tur_WCE95MQtlyvxDnwOHf3utVbJ7d82GyyY
+  fingerprint 3f99 95e6 03be 9fa8 1fa5 58e5 cd86 9518 5016 6697 22b5 775e 0067 06b4 8b39 b728
+              ..# ..# .#.
+              ### #.. #.#
+              ### ##. ###
+  key file   /tmp/tmp.1299DJM5bs/config/familiars/claude.key
 It may call nothing yet: summonr familiar allow NAME RITUAL...
 $ summonr familiar allow claude total-receipt
 claude may call: ["total-receipt"]
+$ summonr core stop
+The core is stopping.
 ```
 
-Point your MCP client at `summonr mcp --name claude` over stdio. Over MCP, a familiar can invoke only rituals allowed to it and submit draft definitions via `propose_ritual`; it cannot issue grants, accept proposals, or approve held petitions. Accepted proposals start with zero grants ([Tutorial Chapter 3](../book/src/tutorial/03-your-agent-writes-one.md), [MCP reference](../book/src/cli-mcp/mcp.md)).
+Point your MCP client at `summonr --home "$SUMMONR_HOME" mcp --name claude` over stdio (passing `--home` explicitly ensures a client launched outside this shell reaches the same temporary home; omit `--home` when using your default user home). Over MCP, a familiar can invoke only rituals allowed to it and submit draft definitions via `propose_ritual`; it cannot issue grants, accept proposals, or approve held petitions. Accepted proposals for **new rituals** start with zero grants; accepted **revision proposals** (on unreleased `master`, [`crates/summonr-core/src/core/proposals.rs`](../crates/summonr-core/src/core/proposals.rs)) keep active grants only if the prepared content hash is unchanged, or reactivate grants bound to a matching older hash when accepted with `--confirm` ([Tutorial Chapter 3](../book/src/tutorial/03-your-agent-writes-one.md), [MCP reference](../book/src/cli-mcp/mcp.md)).
 
 ## 4. Worked example: an on-call responder (`examples/on-call/`)
 
-Instead of giving a language model `podman` or `kubectl` in a shell, [`examples/on-call/config.yaml`](../examples/on-call/config.yaml) allowlists five non-shell commands (`svc-status`, `svc-digest`, `svc-logs`, `svc-restart`, `svc-rollback`) with closed `enum` parameters, and [`examples/on-call/on-call.yaml`](../examples/on-call/on-call.yaml) caps the run to `1` model request, `4000` tokens, `12` tool calls, and `2m`.
+Instead of giving a language model `podman` or `kubectl` in a shell, [`examples/on-call/config.yaml`](../examples/on-call/config.yaml) allowlists five non-shell commands (`svc-status`, `svc-digest`, `svc-logs`, `svc-restart`, `svc-rollback`) with closed `enum` parameters, and [`examples/on-call/on-call.yaml`](../examples/on-call/on-call.yaml) sets `mana: {requests: 1, tokens: 4000, tool_calls: 12, time: 2m}` (generation is capped and overruns stop dependent steps, though a single request's prompt tokens are reported after inference).
 
-`summonr rehearse` inspects the static effect plan and deterministic/probabilistic boundary before any command or model runs:
+Because `on-call.yaml` holds `cmd.write` steps bound via `digest_command: svc-digest`, `$SUMMONR_HOME/config/config.yaml` must declare those commands before `summonr inscribe` validates target bindings—and on `master`, a `cmd.write` command's `cwd` may not enclose `$SUMMONR_HOME`. From the repository root, stage `SUMMONR_HOME` and a sibling `run` working directory inside `mktemp -d`, then rehearse the static effect plan:
 
 ```console
+$ WORKDIR="$(mktemp -d)"
+$ export SUMMONR_HOME="$WORKDIR/home"
+$ mkdir -p "$SUMMONR_HOME/config" "$WORKDIR/run"
+$ sed "s|cwd: /tmp|cwd: $WORKDIR/run|" examples/on-call/config.yaml > "$SUMMONR_HOME/config/config.yaml"
 $ summonr inscribe examples/on-call/on-call.yaml
 Inscribed on-call as version 1.
   hash       69c0522775dca6aae3c41a536cb7bc754f5c682df811b5037edb41acfbea24cc
@@ -292,9 +308,11 @@ $ summonr rehearse on-call
 * AUTHORITY
   every required permission is granted
   No inference, tool call, or external action was performed. Model decisions and live tool results stay unresolved.
+$ summonr core stop
+The core is stopping.
 ```
 
-Every write step carries `hold: true` and `digest_command: svc-digest`. If another operator deploys or rolls back while the petition waits, `summonr petition permit` fails with exit `5` (`stale`). Full container setup, prompt-injection log test, and Kubernetes equivalent: **[An AI on-call engineer](../book/src/examples/on-call.md)**.
+Every write step carries `hold: true` and `digest_command: svc-digest` (which reads `{{.Image}}`, the container's image ID). Before running a permitted write, `summonr petition permit` re-runs `svc-digest` and refuses with exit `5` (`stale`) if that image ID changed—though redeploying the identical image ID, or a change in the narrow window between the digest command and the write command, is not detected ([`crates/summonr-reagents/src/reagents/cmd_reagent.rs`](../crates/summonr-reagents/src/reagents/cmd_reagent.rs)). Full container setup, prompt-injection log test, and Kubernetes equivalent: **[An AI on-call engineer](../book/src/examples/on-call.md)**.
 
 ## 5. Benchmark: letting code do the arithmetic (TAT-QA)
 
@@ -304,8 +322,9 @@ From **[TAT-QA: let code do the arithmetic](../book/src/examples/tatqa.md)** ([`
 | --- | --- | --- | --- |
 | Direct answer | 53.0% (47.7–58.7) | 657 | 0.5 s |
 | Chain of thought | 57.3% (52.0–63.0) | 2,912 | 16.3 s |
-| **Summonr** (model picks cells & expression; code checks grounding & computes) | **78.0% (73.0–82.3)** | **874** | **0.7 s** |
+| **Summonr** (model writes expression & scale; code checks literals & computes) | **78.0% (73.0–82.3)** | **874** | **0.7 s** |
 
-**Caveats** ([`book/src/examples/tatqa.md`](../book/src/examples/tatqa.md)):
+**Caveats** ([`book/src/examples/tatqa.md`](../book/src/examples/tatqa.md), [`examples/tatqa/tatqa-calc.py`](../examples/tatqa/tatqa-calc.py)):
 - Tested on one local model (Gemma 4 26B) on TAT-QA's arithmetic subset only; other models and non-arithmetic tasks will differ.
 - Summonr's ritual was tuned once on a separate 150-question dev sample before freezing for test 300, whereas direct and chain-of-thought prompts were not tuned on dev.
+- [`examples/tatqa/tatqa-calc.py`](../examples/tatqa/tatqa-calc.py) checks only that each number in the expression appears somewhere in the report text or is one of seven auxiliary constants (`1, 2, 3, 4, 12, 100, 1000`); it does not verify that the model picked the right cell, row, or period.
