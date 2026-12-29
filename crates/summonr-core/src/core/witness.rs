@@ -542,8 +542,8 @@ impl Core {
         )?;
         let peer_key = PublicKey::parse(&peer_key).map_err(RpcErr::invalid)?;
         let me = crate::keys::load(&self.paths.config.join("core.key")).map_err(RpcErr::storage)?;
-        let target = url.clone();
-        let link = SignedLink::new(me, peer_key, Box::new(move |f: &Value| crate::link::http_send(&target, f)));
+        let route = crate::link::PeerRoute::new(&self.cfg, peer, &url)?;
+        let link = SignedLink::new(me, peer_key, Box::new(move |f: &Value| route.send(f)));
         Ok((url, peer_key, link))
     }
 

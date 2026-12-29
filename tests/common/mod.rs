@@ -32,6 +32,7 @@ impl CliHome {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_summonr"));
         cmd.env("SUMMONR_HOME", &self.0)
             .env("HOME", &self.0)
+            .env("PATH", path_without_summonr(std::env::var_os("PATH").as_deref()))
             .current_dir(&self.0)
             .env_remove("SUMMONR_SOCKET")
             .env_remove("XDG_RUNTIME_DIR")
@@ -78,6 +79,15 @@ impl CliHome {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.yaml"), yaml).unwrap();
     }
+}
+
+/// `path` without the directories that hold a `summonr`. `self-install` replaces
+/// every copy on `PATH` with a link to the binary it installs; a test installs
+/// into a temporary directory, so with the caller's own `PATH` it would leave
+/// the real `~/.local/bin/summonr` pointing at a directory that is then deleted.
+pub fn path_without_summonr(path: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    let dirs = path.map(std::env::split_paths).into_iter().flatten();
+    std::env::join_paths(dirs.filter(|d| d.join("summonr").symlink_metadata().is_err())).unwrap()
 }
 
 impl Drop for CliHome {
